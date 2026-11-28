@@ -5,7 +5,6 @@ import { assertMonorepoPublishersStopped } from './require-monorepo-runtime-publ
 const artifacts = [
   { artifactId: 'pipelineframework' },
   { artifactId: 'pipelineframework-deployment' },
-  { artifactId: 'pipelineframework-runtime-spring' },
   { artifactId: 'persistence-plugin' },
   { artifactId: 'cache-plugin' },
   { artifactId: 'repository-plugin' },
