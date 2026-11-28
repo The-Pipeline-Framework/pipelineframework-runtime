@@ -67,6 +67,47 @@ class CompiledTransitionBoundaryCodecTest {
         });
     }
 
+    @Test void branchingAwaitResumeAcceptsPrecedingStepOutputAcrossSiblingBranchBoundary() throws Exception {
+        withOrder(List.of(
+            edge("java.lang.String", "InputAlias", "Pending"),
+            edge("java.lang.Integer", "Approved", "OutputAlias"),
+            edge("java.lang.Long", "OutputAlias", "OutputAlias")), List.of(), () -> {
+            var contract = contract();
+            // Resuming at step 1 after step 0 (Pending) precedes sibling branch step 1 (Approved).
+            var resumedFromPrevBranch = codec(contract, "Pending").encode(new Value("branch-a-await-output"));
+            var resumedBoundary = new CompiledTransitionBoundaryCodec(framing, contract, command(1, -1, resumedFromPrevBranch));
+            assertEquals(new Value("branch-a-await-output"), resumedBoundary.decode(resumedFromPrevBranch));
+
+            // Entering step 1 directly on its own branch input still works.
+            var directSiblingBranch = codec(contract, "Approved").encode(new Value("branch-b-input"));
+            var directBoundary = new CompiledTransitionBoundaryCodec(framing, contract, command(1, -1, directSiblingBranch));
+            assertEquals(new Value("branch-b-input"), directBoundary.decode(directSiblingBranch));
+
+            // Unrelated canonical types are still rejected at step 1.
+            var unrelated = codec(contract, "InputAlias").encode(new Value("forged-unrelated"));
+            var unrelatedBoundary = new CompiledTransitionBoundaryCodec(framing, contract, command(1, -1, unrelated));
+            assertThrows(IllegalArgumentException.class, () -> unrelatedBoundary.decode(unrelated));
+        });
+    }
+
+    @Test void nestedBranchingAwaitResumeAcceptsPrecedingNestedStepOutput() throws Exception {
+        var nested = Map.<String,Object>of("invocationClass", "java.lang.String", "definitionId", "child", "callsiteId", "Call",
+            "stepBoundaries", List.of(edge("java.lang.Integer", "InputAlias", "Pending"), edge("java.lang.Long", "Approved", "OutputAlias")));
+        withOrder(List.of(edge("java.lang.String", "InputAlias", "OutputAlias")), List.of(nested), () -> {
+            var contract = contract();
+            var value = framing.decode(codec(contract, "Pending").encode(new Value("nested-branch-resumed")));
+            var path = new PipelineInvocationPath(2, List.of(new PipelineInvocationPath.Frame("child", "Call", 1, 0, false)), 1);
+            var input = framing.encode(new ExecutionInputSnapshot(ExecutionInputShape.UNI, value, Optional.empty(), Optional.of(path)));
+            var boundary = new CompiledTransitionBoundaryCodec(framing, contract, command(0, -1, input));
+            assertEquals(new Value("nested-branch-resumed"), ((ExecutionInputSnapshot) boundary.decode(input)).payload());
+
+            var unrelatedValue = framing.decode(codec(contract, "Root").encode(new Value("nested-forged")));
+            var unrelatedInput = framing.encode(new ExecutionInputSnapshot(ExecutionInputShape.UNI, unrelatedValue, Optional.empty(), Optional.of(path)));
+            var unrelatedBoundary = new CompiledTransitionBoundaryCodec(framing, contract, command(0, -1, unrelatedInput));
+            assertThrows(IllegalArgumentException.class, () -> unrelatedBoundary.decode(unrelatedInput));
+        });
+    }
+
     private CompiledCanonicalTransitionPayloadCodec codec(PipelineContractDescriptor contract, String type) {
         return new CompiledCanonicalTransitionPayloadCodec(framing, contract, type, type);
     }
