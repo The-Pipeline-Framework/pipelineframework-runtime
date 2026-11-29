@@ -5,7 +5,6 @@ import { fileURLToPath } from 'node:url';
 export const publishedArtifacts = [
   { artifactId: 'pipelineframework', mirrorPath: 'framework/runtime/pom.xml' },
   { artifactId: 'pipelineframework-deployment', mirrorPath: 'framework/deployment/pom.xml' },
-  { artifactId: 'pipelineframework-runtime-spring', mirrorPath: 'framework/runtime-spring/pom.xml' },
   { artifactId: 'persistence-plugin', mirrorPath: 'framework/plugins/foundational/persistence/pom.xml' },
   { artifactId: 'cache-plugin', mirrorPath: 'framework/plugins/foundational/cache/pom.xml' },
   { artifactId: 'repository-plugin', mirrorPath: 'framework/plugins/foundational/repository/pom.xml' },

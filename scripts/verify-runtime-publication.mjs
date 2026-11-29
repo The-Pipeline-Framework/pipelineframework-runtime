@@ -7,7 +7,6 @@ export const expectedDeployability = new Map([
   ['pipelineframework-runtime-parent', true],
   ['pipelineframework', true],
   ['pipelineframework-deployment', true],
-  ['pipelineframework-runtime-spring', true],
   ['pipelineframework-spring-host-starter', true],
   ['pipelineframework-release-maven-plugin', true],
   ['pipelineframework-release-producer', true],
@@ -19,8 +18,6 @@ export const expectedDeployability = new Map([
   ['persistence-plugin', true],
   ['cache-plugin', true],
   ['repository-plugin', true],
-  ['pipelineframework-spring-grpc-smoke-tests', false],
-  ['pipelineframework-spring-grpc-client-smoke-tests', false],
   ['framework-plugins', false],
   ['framework-foundational-plugins', false],
 ]);
