@@ -277,6 +277,86 @@ class AwaitDurablePayloadResolverTest {
             AwaitDurablePayloadResolver.Slot.RESPONSE, typed.replace("decision-fingerprint", "wrong")));
     }
 
+    @Test
+    void nonSerializedAwaitSlotsUseCompiledUnionDiscriminatorsAndKeepLegacyReadCompatibility() {
+        ExecutionStateStore executionStore = mock(ExecutionStateStore.class);
+        PipelineReleaseRegistry releases = mock(PipelineReleaseRegistry.class);
+        @SuppressWarnings("unchecked")
+        ExecutionRecord<Object, Object> execution = mock(ExecutionRecord.class);
+        when(execution.pipelineId()).thenReturn("payments");
+        when(execution.contractVersion()).thenReturn("3");
+        when(execution.releaseVersion()).thenReturn("release-union");
+        when(executionStore.getExecution("tenant", "execution")).thenReturn(Uni.createFrom().item(Optional.of(execution)));
+
+        Map<String, Map<String, Object>> canonicalTypes = Map.of(
+            "Request", binding(Request.class, "request-fingerprint"),
+            "ExecuteLocal", binding(ExecuteLocal.class, "execute-local-fingerprint"),
+            "Outcome", Map.of(
+                "runtimeClass", Outcome.class.getName(),
+                "definitionFingerprint", "outcome-fingerprint",
+                "definition", Map.of(
+                    "kind", "union",
+                    "id", "Outcome",
+                    "variants", java.util.List.of(Map.of(
+                        "discriminator", "executeLocal",
+                        "payload", Map.of("kind", "named", "id", "ExecuteLocal"))))));
+        PipelineContractDescriptor contract = new PipelineContractDescriptor(
+            2, "payments", "3", "contract-hash", null, null, null, false, null,
+            java.util.List.of(new PipelineBundleStepDescriptor(2, "decision", "internal", "ONE_TO_ONE",
+                "Request", "Outcome", null, null, Map.of())),
+            PipelineBundleCapabilities.defaults(), canonicalTypes, "catalog-fingerprint");
+        PipelineReleaseRecord release = mock(PipelineReleaseRecord.class);
+        when(release.tenantId()).thenReturn("tenant");
+        when(release.pipelineId()).thenReturn("payments");
+        when(release.contractVersion()).thenReturn("3");
+        when(release.releaseVersion()).thenReturn("release-union");
+        when(release.contract()).thenReturn(contract);
+        when(releases.get("tenant", "payments", "release-union")).thenReturn(Uni.createFrom().item(Optional.of(release)));
+
+        AwaitDurablePayloadResolver resolver = new AwaitDurablePayloadResolver();
+        resolver.executionStateStore = executionStore;
+        resolver.releaseRegistry = releases;
+        resolver.descriptors = mock(AwaitCompletionDescriptorRegistry.class);
+        when(resolver.descriptors.descriptorByStepIdNow("await")).thenReturn(new AwaitCompletionDescriptor(
+            "await", Request.class.getName(), Outcome.class.getName(), "ONE_TO_ONE",
+            Duration.ofSeconds(30), "correlation", "kafka", Map.of(), java.util.List.of()));
+        resolver.codec = new JsonDurablePayloadCodec();
+
+        AwaitInteractionRecord interaction = new AwaitInteractionRecord("tenant", "execution", "await", 2,
+            Outcome.class.getName(), "interaction", "correlation", null, "idem", 0, AwaitInteractionStatus.WAITING,
+            null, null, "unit", 0, null, null, null, "kafka", Map.of(), 100_000L, 1L, 1L, 1_000L,
+            Outcome.class.getName());
+
+        ExecuteLocal value = new ExecuteLocal("approved");
+        String encoded = resolver.encode(interaction, AwaitDurablePayloadResolver.Slot.RESPONSE, value);
+        var encodedEnvelope = org.pipelineframework.orchestrator.TypedDurablePayload.fromSerializedBytes(
+            encoded.getBytes(java.nio.charset.StandardCharsets.UTF_8)).orElseThrow();
+        assertTrue(new String(encodedEnvelope.payload(), java.nio.charset.StandardCharsets.UTF_8)
+            .contains("\"discriminator\":\"executeLocal\""));
+        var compiledBinding = new org.pipelineframework.orchestrator.CanonicalPayloadBinding(
+            "Outcome", "outcome-fingerprint", "catalog-fingerprint", Outcome.class);
+        var workerEnvelope = resolver.codec.encode(
+            value, org.pipelineframework.orchestrator.CompiledDurablePayloadPlan.compile(compiledBinding, canonicalTypes));
+        assertTrue(new String(workerEnvelope.payload(), java.nio.charset.StandardCharsets.UTF_8)
+            .contains("\"discriminator\":\"executeLocal\""));
+        assertEquals(value, resolver.decode(interaction, AwaitDurablePayloadResolver.Slot.RESPONSE, encoded));
+        assertEquals(value, resolver.decodeEnvelope(interaction, AwaitDurablePayloadResolver.Slot.RESPONSE, workerEnvelope));
+
+        var legacyEnvelope = resolver.codec.encode(value, compiledBinding);
+        assertTrue(new String(legacyEnvelope.payload(), java.nio.charset.StandardCharsets.UTF_8)
+            .contains("\"discriminator\":\"ExecuteLocal\""));
+        assertEquals(value, resolver.decodeEnvelope(interaction, AwaitDurablePayloadResolver.Slot.RESPONSE, legacyEnvelope));
+
+        var forgedEnvelope = new org.pipelineframework.orchestrator.TypedDurablePayload(
+            workerEnvelope.canonicalTypeId(), workerEnvelope.typeExpressionFingerprint(), workerEnvelope.catalogFingerprint(),
+            workerEnvelope.encoding(), workerEnvelope.encodingVersion(),
+            new String(workerEnvelope.payload(), java.nio.charset.StandardCharsets.UTF_8)
+                .replace("\"discriminator\":\"executeLocal\"", "\"discriminator\":\"forged\"")
+                .getBytes(java.nio.charset.StandardCharsets.UTF_8));
+        assertThrows(IllegalStateException.class,
+            () -> resolver.decodeEnvelope(interaction, AwaitDurablePayloadResolver.Slot.RESPONSE, forgedEnvelope));
+    }
+
     private static Map<String, Object> pinnedDescriptorMetadata() {
         return Map.of("schemaVersion", 1, "stepId", "await",
             "inputTypeId", Request.class.getName(), "outputTypeId", Decision.class.getName(),
@@ -307,4 +387,6 @@ class AwaitDurablePayloadResolverTest {
     private record Request(String id) { }
     private record NewRequest(String id, String extra) { }
     private record Decision(String status) { }
+    public sealed interface Outcome permits ExecuteLocal { }
+    public record ExecuteLocal(String status) implements Outcome { }
 }
