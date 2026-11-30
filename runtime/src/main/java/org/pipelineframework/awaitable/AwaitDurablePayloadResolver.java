@@ -315,7 +315,7 @@ public class AwaitDurablePayloadResolver {
         }
         CanonicalPayloadBinding binding = new CanonicalPayloadBinding(canonicalTypeId, expression,
             catalog, runtimeClass);
-        plans.activate(coordinate, Map.of(expression, binding));
+        plans.activate(coordinate, Map.of(expression, binding), release.contract().canonicalTypes());
         return plans.plan(coordinate, expression);
     }
 

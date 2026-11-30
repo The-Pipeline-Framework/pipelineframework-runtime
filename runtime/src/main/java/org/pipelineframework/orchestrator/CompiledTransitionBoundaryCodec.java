@@ -58,6 +58,15 @@ public final class CompiledTransitionBoundaryCodec implements TransitionPayloadC
         if (initial) selectedInput = rootInput;
         else if (current == root.size() && path.filter(value -> !value.frames().isEmpty()).isEmpty()
             && storedIdentity(framed).filter(rootOutput::equals).isPresent()) selectedInput = rootOutput;
+        else if (inputIndex > 0 && inputIndex < receiving.size()) {
+            // In a branching pipeline, resuming after step (inputIndex - 1) delivers that step's
+            // canonical output across sibling-branch steps that pass unmatched types through.
+            String previousOutput = canonicalIdentity(contract, receiving.get(inputIndex - 1).outputTypeId());
+            if (!canonicalIdentity(contract, selectedInput).equals(previousOutput)
+                && storedIdentity(framed).filter(previousOutput::equals).isPresent()) {
+                selectedInput = previousOutput;
+            }
+        }
         input = selectedInput;
         String output = stop == root.size() ? rootOutput : stop == current ? input : root.get(stop - 1).outputTypeId();
         values = new CompiledCanonicalTransitionPayloadCodec(framing, contract, input, output);
@@ -126,6 +135,13 @@ public final class CompiledTransitionBoundaryCodec implements TransitionPayloadC
     private static boolean hasCanonicalIdentity(PipelineContractDescriptor contract, String id) {
         return contract.canonicalTypes().containsKey(id) || contract.canonicalTypes().values().stream()
             .filter(definition -> id.equals(definition.get("runtimeClass"))).limit(2).count() == 1;
+    }
+
+    private static String canonicalIdentity(PipelineContractDescriptor contract, String id) {
+        if (contract.canonicalTypes().containsKey(id)) return id;
+        var matches = contract.canonicalTypes().entrySet().stream()
+            .filter(entry -> id.equals(entry.getValue().get("runtimeClass"))).toList();
+        return matches.size() == 1 ? matches.getFirst().getKey() : id;
     }
 
     private static boolean loadableStep(String name) {
