@@ -48,10 +48,10 @@ public final class AwsDurableHostServices {
     }
 
     public AwsDurableAwaitStreamProcessor streamProcessor() {
-        return new AwsDurableAwaitStreamProcessor(bindings(), actions(), wakeups(),
+        return AwsDurableAwaitStreamProcessor.withSemanticObservation(bindings(), actions(), wakeups(),
             requiredEnvironment("TPF_AWS_DURABLE_AWAIT_STREAM_ARN"),
-            requiredEnvironment("TPF_AWS_DURABLE_BINDING_STREAM_ARN"), this::observeAwaitStream, terminalCallbacks()::settle,
-            this::terminalWithoutRegistration);
+            requiredEnvironment("TPF_AWS_DURABLE_BINDING_STREAM_ARN"), this::observeAwaitStreamOutcome,
+            terminalCallbacks()::settle, this::terminalWithoutRegistration);
     }
 
     boolean terminalWithoutRegistration(AwsDurableAwaitCheckpoint checkpoint) {
@@ -71,6 +71,15 @@ public final class AwsDurableHostServices {
     Optional<AwsDurableAwaitCheckpoint> observeAwaitStream(
         com.amazonaws.services.lambda.runtime.events.DynamodbEvent.DynamodbStreamRecord record
     ) {
+        return observeAwaitStreamOutcome(record) instanceof AwsDurableAwaitStreamProcessor.SemanticObservation.Observed(
+            AwsDurableAwaitCheckpoint checkpoint)
+            ? Optional.of(checkpoint)
+            : Optional.empty();
+    }
+
+    AwsDurableAwaitStreamProcessor.SemanticObservation observeAwaitStreamOutcome(
+        com.amazonaws.services.lambda.runtime.events.DynamodbEvent.DynamodbStreamRecord record
+    ) {
         var keys = Optional.ofNullable(record.getDynamodb())
             .map(com.amazonaws.services.lambda.runtime.events.models.dynamodb.StreamRecord::getKeys)
             .orElseThrow(() -> new IllegalArgumentException("DynamoDB Stream keys are unavailable"));
@@ -78,9 +87,20 @@ public final class AwsDurableHostServices {
             .collect(Collectors.toMap(java.util.Map.Entry::getKey,
                 entry -> Optional.ofNullable(entry.getValue().getS())
                     .orElseThrow(() -> new IllegalArgumentException("DynamoDB key must be a string")))));
-        return checkpointReader().read(locator.tenantId(), locator.interactionId())
-            .filter(checkpoint -> locator.tenantId().equals(checkpoint.tenantId())
-                && locator.interactionId().equals(checkpoint.interactionId()));
+        Optional<AwsDurableAwaitCheckpoint> observed = checkpointReader().read(locator.tenantId(), locator.interactionId());
+        if (observed.isEmpty()) {
+            // DynamoDB Streams emits INSERT/MODIFY only after the write commits, and the semantic
+            // control plane performs strongly consistent primary-key reads. An empty observation
+            // therefore means the interaction or its parent execution is already TTL-expired or
+            // deleted (for example, duework retiring an expired deadline index projection).
+            return new AwsDurableAwaitStreamProcessor.SemanticObservation.Absent();
+        }
+        AwsDurableAwaitCheckpoint checkpoint = observed.orElseThrow();
+        if (!locator.tenantId().equals(checkpoint.tenantId())
+            || !locator.interactionId().equals(checkpoint.interactionId())) {
+            return new AwsDurableAwaitStreamProcessor.SemanticObservation.Unresolved();
+        }
+        return new AwsDurableAwaitStreamProcessor.SemanticObservation.Observed(checkpoint);
     }
 
     public AwsDurableTerminalCallbackSettler terminalCallbacks() {

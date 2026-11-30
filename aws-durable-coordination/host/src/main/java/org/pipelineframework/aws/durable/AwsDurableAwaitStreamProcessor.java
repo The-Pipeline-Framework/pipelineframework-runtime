@@ -18,12 +18,26 @@ import org.pipelineframework.aws.durable.model.AwsDurableCallbackRegistration;
  * Either side may arrive first; registration records repair the TPF-first crash window.
  */
 public final class AwsDurableAwaitStreamProcessor {
+    sealed interface SemanticObservation {
+        record Observed(AwsDurableAwaitCheckpoint checkpoint) implements SemanticObservation {
+            public Observed {
+                Objects.requireNonNull(checkpoint, "checkpoint");
+            }
+        }
+
+        record Absent() implements SemanticObservation {
+        }
+
+        record Unresolved() implements SemanticObservation {
+        }
+    }
+
     private final AwsDurableCallbackBindingRepository bindings;
     private final AwsDurableActionInvoker actions;
     private final AwsDurableWakeupService wakeups;
     private final String awaitStreamArn;
     private final String bindingStreamArn;
-    private final Function<DynamodbEvent.DynamodbStreamRecord, Optional<AwsDurableAwaitCheckpoint>> observations;
+    private final Function<DynamodbEvent.DynamodbStreamRecord, SemanticObservation> observations;
     private final Function<AwsDurableCallbackRegistration, Optional<AwsDurableWakeupDisposition>> terminalSettlements;
     private final Predicate<AwsDurableAwaitCheckpoint> terminalWithoutRegistration;
 
@@ -51,6 +65,35 @@ public final class AwsDurableAwaitStreamProcessor {
         Function<DynamodbEvent.DynamodbStreamRecord, Optional<AwsDurableAwaitCheckpoint>> observations,
         Function<AwsDurableCallbackRegistration, Optional<AwsDurableWakeupDisposition>> terminalSettlements,
         Predicate<AwsDurableAwaitCheckpoint> terminalWithoutRegistration) {
+        this(optionalObservations(Objects.requireNonNull(observations, "observations")),
+            bindings, actions, wakeups, awaitStreamArn, bindingStreamArn,
+            terminalSettlements, terminalWithoutRegistration);
+    }
+
+    static AwsDurableAwaitStreamProcessor withSemanticObservation(
+        AwsDurableCallbackBindingRepository bindings,
+        AwsDurableActionInvoker actions,
+        AwsDurableWakeupService wakeups,
+        String awaitStreamArn,
+        String bindingStreamArn,
+        Function<DynamodbEvent.DynamodbStreamRecord, SemanticObservation> observations,
+        Function<AwsDurableCallbackRegistration, Optional<AwsDurableWakeupDisposition>> terminalSettlements,
+        Predicate<AwsDurableAwaitCheckpoint> terminalWithoutRegistration
+    ) {
+        return new AwsDurableAwaitStreamProcessor(observations, bindings, actions, wakeups,
+            awaitStreamArn, bindingStreamArn, terminalSettlements, terminalWithoutRegistration);
+    }
+
+    private AwsDurableAwaitStreamProcessor(
+        Function<DynamodbEvent.DynamodbStreamRecord, SemanticObservation> observations,
+        AwsDurableCallbackBindingRepository bindings,
+        AwsDurableActionInvoker actions,
+        AwsDurableWakeupService wakeups,
+        String awaitStreamArn,
+        String bindingStreamArn,
+        Function<AwsDurableCallbackRegistration, Optional<AwsDurableWakeupDisposition>> terminalSettlements,
+        Predicate<AwsDurableAwaitCheckpoint> terminalWithoutRegistration
+    ) {
         this.bindings = Objects.requireNonNull(bindings, "bindings");
         this.actions = Objects.requireNonNull(actions, "actions");
         this.wakeups = Objects.requireNonNull(wakeups, "wakeups");
@@ -63,6 +106,14 @@ public final class AwsDurableAwaitStreamProcessor {
         this.terminalSettlements = Objects.requireNonNull(terminalSettlements, "terminalSettlements");
         this.terminalWithoutRegistration = Objects.requireNonNull(terminalWithoutRegistration,
             "terminalWithoutRegistration");
+    }
+
+    private static Function<DynamodbEvent.DynamodbStreamRecord, SemanticObservation> optionalObservations(
+        Function<DynamodbEvent.DynamodbStreamRecord, Optional<AwsDurableAwaitCheckpoint>> observations
+    ) {
+        return record -> observations.apply(record)
+            .<SemanticObservation>map(SemanticObservation.Observed::new)
+            .orElseGet(SemanticObservation.Unresolved::new);
     }
 
     public AwsDurableWakeupDisposition process(DynamodbEvent.DynamodbStreamRecord record) {
@@ -78,7 +129,11 @@ public final class AwsDurableAwaitStreamProcessor {
             throw new IllegalArgumentException("unsupported DynamoDB Stream event");
         }
         if (semantic) {
-            return observations.apply(record).map(this::processAwait).orElse(AwsDurableWakeupDisposition.RETRY);
+            return switch (Objects.requireNonNull(observations.apply(record), "semanticObservation")) {
+                case SemanticObservation.Observed(AwsDurableAwaitCheckpoint checkpoint) -> processAwait(checkpoint);
+                case SemanticObservation.Absent ignored -> AwsDurableWakeupDisposition.ACKNOWLEDGE;
+                case SemanticObservation.Unresolved ignored -> AwsDurableWakeupDisposition.RETRY;
+            };
         }
         Map<String, AttributeValue> image = Optional.ofNullable(record.getDynamodb())
             .map(com.amazonaws.services.lambda.runtime.events.models.dynamodb.StreamRecord::getNewImage)
@@ -100,6 +155,13 @@ public final class AwsDurableAwaitStreamProcessor {
         Optional<AwsDurableCallbackRegistration> registration = bindings.findLatestRegistration(
             semantic.tenantId(), semantic.executionId());
         if (registration.isEmpty()) {
+            // Non-completed Await writes (WAITING, DISPATCHING, DISPATCHED, TIMED_OUT, etc.)
+            // cannot wake a provider callback. When the Durable coordinator later registers its
+            // callback, the CallbackBindingTable registration stream binds and repairs wakeup if
+            // the interaction completes in the meantime; completion also emits its own stream event.
+            if (!"COMPLETED".equals(semantic.status())) {
+                return AwsDurableWakeupDisposition.ACKNOWLEDGE;
+            }
             // A completed execution need not ever have suspended its provider on a callback.
             // Retrying its scheduling projections can starve unrelated live callbacks.
             // A late registration still repairs itself from its own retained stream record.

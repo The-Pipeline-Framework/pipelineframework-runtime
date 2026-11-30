@@ -93,6 +93,73 @@ class AwsDurableHostServicesStreamTest {
             .thenReturn(Uni.createFrom().item(Optional.of(checkpoint("other-tenant"))));
         assertThat(services.observeAwaitStream(record(Map.of(
             "tenant_id", string("tenant"), "interaction_id", string("interaction"))))).isEmpty();
+        assertThat(services.observeAwaitStreamOutcome(record(Map.of(
+            "tenant_id", string("tenant"), "interaction_id", string("interaction")))))
+            .isInstanceOf(AwsDurableAwaitStreamProcessor.SemanticObservation.Unresolved.class);
+    }
+
+    @Test
+    void expiredOrDeletedAwaitRecordReturnsAbsentObservationAndAcknowledgesBatch() {
+        var services = services();
+        when(services.controlPlane.getAwaitSemanticCheckpoint("tenant", "interaction"))
+            .thenReturn(Uni.createFrom().item(Optional.empty()));
+        var bindings = mock(AwsDurableCallbackBindingRepository.class);
+        var processor = AwsDurableAwaitStreamProcessor.withSemanticObservation(bindings,
+            mock(AwsDurableActionInvoker.class), mock(AwsDurableWakeupService.class),
+            "arn:await-stream", "arn:binding-stream", services::observeAwaitStreamOutcome,
+            ignoredRegistration -> Optional.empty(), services::terminalWithoutRegistration);
+        var streamRecord = record(Map.of("tenant_id", string("tenant"), "interaction_id", string("interaction")));
+        streamRecord.setEventSourceARN("arn:await-stream");
+        streamRecord.setEventName("MODIFY");
+        streamRecord.getDynamodb().setSequenceNumber("ttl-expired-sequence");
+        var event = new DynamodbEvent();
+        event.setRecords(java.util.List.of(streamRecord));
+
+        assertThat(new AwsDurableAwaitStreamBatchAdapter().handle(event, processor::process).getBatchItemFailures())
+            .isEmpty();
+        verifyNoInteractions(bindings);
+    }
+
+    @Test
+    void mismatchedSemanticIdentityRetriesThroughSemanticObservationPath() {
+        var services = services();
+        when(services.controlPlane.getAwaitSemanticCheckpoint("tenant", "interaction"))
+            .thenReturn(Uni.createFrom().item(Optional.of(checkpoint("other-tenant"))));
+        var processor = AwsDurableAwaitStreamProcessor.withSemanticObservation(
+            mock(AwsDurableCallbackBindingRepository.class), mock(AwsDurableActionInvoker.class),
+            mock(AwsDurableWakeupService.class), "arn:await-stream", "arn:binding-stream",
+            services::observeAwaitStreamOutcome, ignoredRegistration -> Optional.empty(),
+            services::terminalWithoutRegistration);
+        var streamRecord = record(Map.of("tenant_id", string("tenant"), "interaction_id", string("interaction")));
+        streamRecord.setEventSourceARN("arn:await-stream");
+        streamRecord.setEventName("MODIFY");
+        streamRecord.getDynamodb().setSequenceNumber("mismatch-sequence");
+        var event = new DynamodbEvent();
+        event.setRecords(java.util.List.of(streamRecord));
+
+        assertThat(new AwsDurableAwaitStreamBatchAdapter().handle(event, processor::process).getBatchItemFailures())
+            .extracting(item -> item.getItemIdentifier()).containsExactly("mismatch-sequence");
+    }
+
+    @Test
+    void semanticReadFailureKeepsTheSameStreamSequenceRetryableThroughSemanticObservationPath() {
+        var services = services();
+        when(services.controlPlane.getAwaitSemanticCheckpoint("tenant", "interaction"))
+            .thenReturn(Uni.createFrom().failure(new IllegalStateException("semantic store unavailable")));
+        var processor = AwsDurableAwaitStreamProcessor.withSemanticObservation(
+            mock(AwsDurableCallbackBindingRepository.class), mock(AwsDurableActionInvoker.class),
+            mock(AwsDurableWakeupService.class), "arn:await-stream", "arn:binding-stream",
+            services::observeAwaitStreamOutcome, ignoredRegistration -> Optional.empty(),
+            services::terminalWithoutRegistration);
+        var streamRecord = record(Map.of("tenant_id", string("tenant"), "interaction_id", string("interaction")));
+        streamRecord.setEventSourceARN("arn:await-stream");
+        streamRecord.setEventName("MODIFY");
+        streamRecord.getDynamodb().setSequenceNumber("transient-read-sequence");
+        var event = new DynamodbEvent();
+        event.setRecords(java.util.List.of(streamRecord));
+
+        assertThat(new AwsDurableAwaitStreamBatchAdapter().handle(event, processor::process).getBatchItemFailures())
+            .extracting(item -> item.getItemIdentifier()).containsExactly("transient-read-sequence");
     }
 
     @Test

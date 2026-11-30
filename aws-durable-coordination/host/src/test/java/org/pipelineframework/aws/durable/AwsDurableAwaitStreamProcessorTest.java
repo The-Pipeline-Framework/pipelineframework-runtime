@@ -146,6 +146,128 @@ class AwsDurableAwaitStreamProcessorTest {
         assertThat(processor.process(record(AWAIT_STREAM, Map.of()))).isEqualTo(AwsDurableWakeupDisposition.RETRY);
     }
 
+    @org.junit.jupiter.params.ParameterizedTest
+    @org.junit.jupiter.params.provider.ValueSource(
+        strings = {"WAITING", "DISPATCHING", "DISPATCHED", "COMPLETION_OBSERVED", "TIMED_OUT", "FAILED", "CANCELLED", "EXPIRED"})
+    void nonCompletedAwaitWithoutRegistrationIsAcknowledgedWithoutRetrying(String status) {
+        var bindings = mock(AwsDurableCallbackBindingRepository.class);
+        var actions = mock(AwsDurableActionInvoker.class);
+        var wakeups = mock(AwsDurableWakeupService.class);
+        var processor = new AwsDurableAwaitStreamProcessor(bindings, actions, wakeups, AWAIT_STREAM, BINDING_STREAM,
+            ignored -> Optional.of(semantic(status)), ignored -> Optional.empty(),
+            ignored -> { throw new AssertionError("non-completed await should not query execution terminal status"); });
+
+        var streamRecord = record(AWAIT_STREAM, Map.of());
+        streamRecord.setEventName("INSERT");
+        streamRecord.getDynamodb().setSequenceNumber("waiting-before-registration");
+        var event = new DynamodbEvent();
+        event.setRecords(List.of(streamRecord));
+
+        assertThat(new AwsDurableAwaitStreamBatchAdapter().handle(event, processor::process).getBatchItemFailures())
+            .isEmpty();
+        verify(bindings, org.mockito.Mockito.never()).bind(org.mockito.ArgumentMatchers.any());
+        org.mockito.Mockito.verifyNoInteractions(actions, wakeups);
+    }
+
+    @Test
+    void absentSemanticObservationAcknowledgesExpiredOrDeletedAwaitWithoutRetrying() {
+        var bindings = mock(AwsDurableCallbackBindingRepository.class);
+        var actions = mock(AwsDurableActionInvoker.class);
+        var wakeups = mock(AwsDurableWakeupService.class);
+        var processor = AwsDurableAwaitStreamProcessor.withSemanticObservation(bindings, actions, wakeups,
+            AWAIT_STREAM, BINDING_STREAM, ignored -> new AwsDurableAwaitStreamProcessor.SemanticObservation.Absent(),
+            ignored -> Optional.empty(), ignored -> false);
+
+        var expiredModify = record(AWAIT_STREAM, Map.of());
+        expiredModify.setEventName("MODIFY");
+        expiredModify.getDynamodb().setSequenceNumber("ttl-expired-modify");
+        var event = new DynamodbEvent();
+        event.setRecords(List.of(expiredModify));
+
+        assertThat(new AwsDurableAwaitStreamBatchAdapter().handle(event, processor::process).getBatchItemFailures())
+            .isEmpty();
+        org.mockito.Mockito.verifyNoInteractions(bindings, actions, wakeups);
+    }
+
+    @Test
+    void unresolvedSemanticObservationStillReturnsBatchItemFailure() {
+        var bindings = mock(AwsDurableCallbackBindingRepository.class);
+        var processor = AwsDurableAwaitStreamProcessor.withSemanticObservation(bindings,
+            mock(AwsDurableActionInvoker.class), mock(AwsDurableWakeupService.class),
+            AWAIT_STREAM, BINDING_STREAM, ignored -> new AwsDurableAwaitStreamProcessor.SemanticObservation.Unresolved(),
+            ignored -> Optional.empty(), ignored -> false);
+
+        var unresolved = record(AWAIT_STREAM, Map.of());
+        unresolved.getDynamodb().setSequenceNumber("unresolved-observation");
+        var event = new DynamodbEvent();
+        event.setRecords(List.of(unresolved));
+
+        assertThat(new AwsDurableAwaitStreamBatchAdapter().handle(event, processor::process).getBatchItemFailures())
+            .extracting(item -> item.getItemIdentifier()).containsExactly("unresolved-observation");
+        org.mockito.Mockito.verifyNoInteractions(bindings);
+    }
+
+    @Test
+    void transientWakeupAndBindingFailuresStillReturnBatchItemFailures() {
+        var bindings = mock(AwsDurableCallbackBindingRepository.class);
+        var wakeups = mock(AwsDurableWakeupService.class);
+        when(bindings.findLatestRegistration("tenant", "execution"))
+            .thenThrow(new IllegalStateException("dynamodb throttled"))
+            .thenReturn(Optional.of(registration()));
+        when(wakeups.wake(org.mockito.ArgumentMatchers.any()))
+            .thenReturn(AwsDurableWakeupDisposition.RETRY);
+        var processor = new AwsDurableAwaitStreamProcessor(bindings, mock(AwsDurableActionInvoker.class), wakeups,
+            AWAIT_STREAM, BINDING_STREAM, ignored -> Optional.of(semantic("COMPLETED")));
+
+        var throttled = record(AWAIT_STREAM, Map.of());
+        throttled.getDynamodb().setSequenceNumber("transient-dynamo");
+        var retryWakeup = record(AWAIT_STREAM, Map.of());
+        retryWakeup.getDynamodb().setSequenceNumber("transient-wakeup");
+        var event = new DynamodbEvent();
+        event.setRecords(List.of(throttled, retryWakeup));
+
+        assertThat(new AwsDurableAwaitStreamBatchAdapter().handle(event, processor::process).getBatchItemFailures())
+            .extracting(item -> item.getItemIdentifier())
+            .containsExactly("transient-dynamo", "transient-wakeup");
+    }
+
+    @Test
+    void waitingAwaitAcknowledgedBeforeRegistrationStillWakesAfterRegistrationAndCompletion() {
+        var bindings = mock(AwsDurableCallbackBindingRepository.class);
+        var actions = mock(AwsDurableActionInvoker.class);
+        var wakeups = mock(AwsDurableWakeupService.class);
+        var reg = registration();
+        var identity = reg.awaitIdentity().orElseThrow();
+
+        when(bindings.findLatestRegistration("tenant", "execution"))
+            .thenReturn(Optional.empty())
+            .thenReturn(Optional.of(reg));
+        when(actions.invoke(org.mockito.ArgumentMatchers.any()))
+            .thenReturn(AwsDurableActionResponse.awaitCheckpoint(semantic("WAITING")));
+        when(wakeups.wake(identity)).thenReturn(AwsDurableWakeupDisposition.ACKNOWLEDGE);
+
+        var status = new java.util.concurrent.atomic.AtomicReference<>("WAITING");
+        var processor = new AwsDurableAwaitStreamProcessor(bindings, actions, wakeups, AWAIT_STREAM, BINDING_STREAM,
+            ignored -> Optional.of(semantic(status.get())));
+
+        // 1. Initial WAITING INSERT arrives before durable coordinator registers callback -> acknowledged immediately.
+        var insertWaiting = record(AWAIT_STREAM, Map.of());
+        insertWaiting.setEventName("INSERT");
+        assertThat(processor.process(insertWaiting)).isEqualTo(AwsDurableWakeupDisposition.ACKNOWLEDGE);
+
+        // 2. Durable coordinator registers callback -> binds without waking because interaction is still WAITING.
+        assertThat(processor.process(record(BINDING_STREAM, registrationImage(reg))))
+            .isEqualTo(AwsDurableWakeupDisposition.ACKNOWLEDGE);
+        verify(bindings).bind(reg.bind(identity));
+        org.mockito.Mockito.verifyNoInteractions(wakeups);
+
+        // 3. Human completes the await -> COMPLETED MODIFY wakes the callback.
+        status.set("COMPLETED");
+        assertThat(processor.process(record(AWAIT_STREAM, Map.of())))
+            .isEqualTo(AwsDurableWakeupDisposition.ACKNOWLEDGE);
+        verify(wakeups).wake(identity);
+    }
+
     @Test
     void terminalExecutionWithoutRegistrationDoesNotBlockTheSharedStream() {
         var bindings = mock(AwsDurableCallbackBindingRepository.class);
