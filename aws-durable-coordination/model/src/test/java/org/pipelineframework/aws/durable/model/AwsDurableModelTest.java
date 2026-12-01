@@ -115,7 +115,30 @@ class AwsDurableModelTest {
         assertThat(new AwsDurableExecutionStatusPoll("FAILED").terminal()).isTrue();
         assertThat(new AwsDurableExecutionStatusPoll("DLQ").terminal()).isTrue();
         assertThat(new AwsDurableExecutionStatusPoll("REMOTE_OUTCOME_UNKNOWN").terminal()).isTrue();
+        assertThat(new AwsDurableExecutionStatusPoll("CANCELLED").terminal()).isTrue();
+        assertThat(new AwsDurableExecutionStatusPoll("CANCELLED").succeeded()).isFalse();
         assertThat(new AwsDurableExecutionStatusPoll("WAIT_RETRY").terminal()).isFalse();
         assertThat(new AwsDurableExecutionStatusPoll("WAITING_EXTERNAL").terminal()).isFalse();
+    }
+
+    @Test
+    void cancelRequestPinsExecutionAndValidatesInputs() {
+        AwsDurableExecutionCheckpoint pin = new AwsDurableExecutionCheckpoint(
+            "tenant-a", "execution-a", "pipeline-a", "contract-a", "release-a");
+        AwsDurableActionRequest request = AwsDurableActionRequest.cancel(pin, 3L, "operator cancel");
+        assertThat(request.operation()).isEqualTo(AwsDurableOperation.CANCEL);
+        assertThat(request.tenantId()).isEqualTo("tenant-a");
+        assertThat(request.executionId()).contains("execution-a");
+        assertThat(request.pipelineId()).contains("pipeline-a");
+        assertThat(request.contractVersion()).contains("contract-a");
+        assertThat(request.releaseVersion()).contains("release-a");
+        assertThat(request.expectedVersion()).contains(3L);
+        assertThat(request.reason()).contains("operator cancel");
+        assertThatThrownBy(() -> AwsDurableActionRequest.cancel(pin, -1L, "reason"))
+            .isInstanceOf(IllegalArgumentException.class)
+            .hasMessageContaining("expectedVersion");
+        assertThatThrownBy(() -> AwsDurableActionRequest.cancel(pin, 1L, " "))
+            .isInstanceOf(IllegalArgumentException.class)
+            .hasMessageContaining("reason");
     }
 }

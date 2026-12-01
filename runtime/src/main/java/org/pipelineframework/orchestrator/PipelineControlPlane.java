@@ -122,6 +122,24 @@ public interface PipelineControlPlane {
             "Pipeline control plane does not support targeted Command reissue"));
     }
 
+    /**
+     * Cancels a non-terminal execution under optimistic concurrency control.
+     *
+     * @param tenantId tenant identifier
+     * @param executionId execution identifier
+     * @param expectedVersion expected execution version
+     * @param reason cancellation reason
+     * @return cancellation result
+     */
+    default Uni<ExecutionCancelResult> cancelExecution(
+        String tenantId,
+        String executionId,
+        Long expectedVersion,
+        String reason) {
+        return Uni.createFrom().failure(new UnsupportedOperationException(
+            "Pipeline control plane does not support execution cancellation"));
+    }
+
     Uni<AwaitCompletionResult> completeAwait(AwaitCompletionCommand command);
 
     /** Explicit trusted human completion, scoped to an original execution and Release. */

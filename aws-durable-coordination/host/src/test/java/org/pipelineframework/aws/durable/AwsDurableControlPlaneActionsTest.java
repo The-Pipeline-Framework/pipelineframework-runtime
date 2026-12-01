@@ -202,6 +202,73 @@ class AwsDurableControlPlaneActionsTest {
         assertThat(result.get("providerExecutionName").asText()).isEqualTo("original-name");
     }
 
+    @Test
+    void cancelVerifiesSemanticPinBeforeCancellingAndSerializesResult() throws Exception {
+        PipelineControlPlane controlPlane = mock(PipelineControlPlane.class);
+        var pin = new AwsDurableExecutionCheckpoint("tenant-1", "execution-1", "pipeline-1", "contract-1", "release-1");
+        when(controlPlane.getExecutionSemanticCheckpoint("tenant-1", "execution-1"))
+            .thenReturn(Uni.createFrom().item(new ExecutionSemanticCheckpoint(
+                "tenant-1", "execution-1", "pipeline-1", "contract-1", "release-1", ExecutionStatus.WAITING_EXTERNAL)));
+        var cancelResult = new org.pipelineframework.orchestrator.ExecutionCancelResult(
+            "tenant-1", "execution-1", ExecutionStatus.WAITING_EXTERNAL, ExecutionStatus.CANCELLED,
+            4L, false, 2, "operator cancel");
+        when(controlPlane.cancelExecution("tenant-1", "execution-1", 3L, "operator cancel"))
+            .thenReturn(Uni.createFrom().item(cancelResult));
+
+        var response = actions(controlPlane).invoke(AwsDurableActionRequest.cancel(pin, 3L, "operator cancel"));
+        var parsed = new ObjectMapper().readValue(
+            response.resultJson().orElseThrow(),
+            org.pipelineframework.orchestrator.ExecutionCancelResult.class);
+        assertThat(parsed).isEqualTo(cancelResult);
+        verify(controlPlane).cancelExecution("tenant-1", "execution-1", 3L, "operator cancel");
+
+        var wrongReleasePin = new AwsDurableExecutionCheckpoint(
+            "tenant-1", "execution-1", "pipeline-1", "contract-1", "foreign-release");
+        assertThatThrownBy(() -> actions(controlPlane).invoke(
+            AwsDurableActionRequest.cancel(wrongReleasePin, 3L, "operator cancel")))
+            .isInstanceOf(IllegalStateException.class)
+            .hasMessageContaining("Release pin");
+        verify(controlPlane, never()).cancelExecution("tenant-1", "execution-1", 3L, "wrong");
+    }
+
+    @Test
+    void redriveVerifiesSemanticPinWhenPresentAndRemainsBackwardCompatibleWhenAbsent() {
+        PipelineControlPlane controlPlane = mock(PipelineControlPlane.class);
+        when(controlPlane.getExecutionSemanticCheckpoint("tenant-1", "execution-1"))
+            .thenReturn(Uni.createFrom().item(new ExecutionSemanticCheckpoint(
+                "tenant-1", "execution-1", "pipeline-1", "contract-1", "release-1", ExecutionStatus.DLQ)));
+        var redriven = new org.pipelineframework.orchestrator.ExecutionRedriveResult(
+            "tenant-1", "execution-1", ExecutionStatus.DLQ, ExecutionStatus.QUEUED, 5L, 0, 2,
+            "pipeline-1", "contract-1", "release-1", 1_700_000_000_000L);
+        when(controlPlane.redriveExecution("tenant-1", "execution-1", 4L, true, "retry reason"))
+            .thenReturn(Uni.createFrom().item(redriven));
+
+        var wrongPin = new AwsDurableDriverCheckpoint(new AwsDurableExecutionCheckpoint(
+            "tenant-1", "execution-1", "pipeline-1", "contract-1", "wrong-release"), 1);
+        assertThatThrownBy(() -> actions(controlPlane).invoke(
+            AwsDurableActionRequest.redrive(wrongPin, 4L, "retry reason")))
+            .isInstanceOf(IllegalStateException.class)
+            .hasMessageContaining("Release pin");
+        verify(controlPlane, never()).redriveExecution("tenant-1", "execution-1", 4L, true, "retry reason");
+
+        var matchingPin = new AwsDurableDriverCheckpoint(new AwsDurableExecutionCheckpoint(
+            "tenant-1", "execution-1", "pipeline-1", "contract-1", "release-1"), 1);
+        var pinnedResponse = actions(controlPlane).invoke(
+            AwsDurableActionRequest.redrive(matchingPin, 4L, "retry reason"));
+        assertThat(pinnedResponse.executionStatus()).contains("QUEUED");
+
+        var legacyRequest = new AwsDurableActionRequest(
+            AwsDurableOperation.REDRIVE, "tenant-1", Optional.of("execution-1"),
+            Optional.empty(), Optional.empty(), Optional.empty(), Optional.empty(),
+            Optional.empty(), Optional.empty(), Optional.empty(), Optional.empty(), Optional.empty(),
+            Optional.of(4L), Optional.of("retry reason"), 1);
+        PipelineControlPlane legacyControlPlane = mock(PipelineControlPlane.class);
+        when(legacyControlPlane.redriveExecution("tenant-1", "execution-1", 4L, true, "retry reason"))
+            .thenReturn(Uni.createFrom().item(redriven));
+        assertThat(actions(legacyControlPlane).invoke(legacyRequest).executionStatus()).contains("QUEUED");
+        verify(legacyControlPlane, never()).getExecutionSemanticCheckpoint("tenant-1", "execution-1");
+    }
+
     private static AwsDurableControlPlaneActions pinnedActions(PipelineControlPlane controlPlane, SerializedTransitionPayload payload) {
         var semantic = semanticCheckpoint();
         var repository = mock(AwsDurableCallbackBindingRepository.class);

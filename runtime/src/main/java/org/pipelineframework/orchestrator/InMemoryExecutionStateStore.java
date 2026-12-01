@@ -1065,6 +1065,64 @@ public class InMemoryExecutionStateStore implements ExecutionStateStore, NativeE
     }
 
     @Override
+    public Uni<Optional<ExecutionRecord<Object, Object>>> cancelExecution(
+        String tenantId,
+        String executionId,
+        long expectedVersion,
+        String reason,
+        long nowEpochMs) {
+        String normalizedReason = reason == null || reason.isBlank() ? "operator" : reason.trim();
+        return Uni.createFrom().item(() -> {
+            synchronized (lock) {
+                String scopedId = scopedExecutionId(tenantId, executionId);
+                ExecutionRecord<Object, Object> current = getActiveRecord(scopedId, nowEpochMs);
+                if (current == null
+                    || current.version() != expectedVersion
+                    || !cancellable(current.status())) {
+                    return Optional.empty();
+                }
+                ExecutionRecord<Object, Object> updated = new ExecutionRecord<>(
+                    current.tenantId(),
+                    current.executionId(),
+                    current.executionKey(),
+                    current.pipelineId(),
+                    current.contractVersion(),
+                    current.releaseVersion(),
+                    current.resultShape(),
+                    ExecutionStatus.CANCELLED,
+                    current.version() + 1,
+                    current.currentStepIndex(),
+                    current.attempt(),
+                    null,
+                    0L,
+                    0L,
+                    current.lastTransitionKey(),
+                    current.inputPayload(),
+                    current.awaitUnitId(),
+                    null,
+                    ExecutionStatus.CANCELLED.name(),
+                    truncate(normalizedReason),
+                    current.createdAtEpochMs(),
+                    nowEpochMs,
+                    current.ttlEpochS(),
+                    current.firstCircuitDeferredAtEpochMs(),
+                    current.circuitDeferralCount(),
+                    current.circuitIdentity(),
+                    current.redriveIntent(),
+                    current.failedStepIndex(),
+                    current.failedCommandId(),
+                    current.redriveTargetCommandId(),
+                    current.redriveReason(),
+                    current.pagingState(),
+                    current.awaitOccurrenceCause(),
+                    current.dispatchPin());
+                executionsByScopedId.put(scopedId, updated);
+                return Optional.of(updated);
+            }
+        });
+    }
+
+    @Override
     public Uni<List<ExecutionRecord<Object, Object>>> findDueExecutions(long nowEpochMs, int limit) {
         return Uni.createFrom().item(() -> {
             synchronized (lock) {
@@ -1121,6 +1179,13 @@ public class InMemoryExecutionStateStore implements ExecutionStateStore, NativeE
         return status == ExecutionStatus.DLQ
             || (allowFailed && (status == ExecutionStatus.FAILED
                 || status == ExecutionStatus.REMOTE_OUTCOME_UNKNOWN));
+    }
+
+    private static boolean cancellable(ExecutionStatus status) {
+        return status == ExecutionStatus.QUEUED
+            || status == ExecutionStatus.RUNNING
+            || status == ExecutionStatus.WAITING_EXTERNAL
+            || status == ExecutionStatus.WAIT_RETRY;
     }
 
     private ExecutionRecord<Object, Object> getActiveRecord(String scopedId, long nowEpochMs) {

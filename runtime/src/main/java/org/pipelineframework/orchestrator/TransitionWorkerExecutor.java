@@ -12,6 +12,7 @@ import jakarta.enterprise.context.ApplicationScoped;
 import jakarta.inject.Inject;
 
 import io.smallrye.mutiny.Uni;
+import org.jboss.logging.Logger;
 import org.pipelineframework.invocation.PipelineInvocationRuntime;
 import org.pipelineframework.telemetry.observation.TransitionObservation;
 import org.pipelineframework.telemetry.derivation.TransitionTelemetryDerivation;
@@ -21,6 +22,8 @@ import org.pipelineframework.telemetry.derivation.TransitionTelemetryDerivation;
  */
 @ApplicationScoped
 public class TransitionWorkerExecutor {
+
+    private static final Logger LOG = Logger.getLogger(TransitionWorkerExecutor.class);
 
     @Inject
     PipelineOrchestratorConfig orchestratorConfig;
@@ -88,23 +91,32 @@ public class TransitionWorkerExecutor {
             duration -> record(new TransitionObservation.DurationRecorded(duration, Instant.now())),
             () -> {
                 record(new TransitionObservation.Dispatched(Instant.now()));
+                int stepIndex = command == null ? -1 : command.currentStepIndex();
+                TransitionLoggingContext.Snapshot previousMdc = TransitionLoggingContext.enter(command);
                 try {
                     Uni<TransitionResultEnvelope> result = worker.executeTransition(command);
                     if (result == null) {
+                        IllegalStateException failure = new IllegalStateException("PipelineTransitionWorker returned null");
+                        TransitionLoggingContext.logTransitionFailure(LOG, command, stepIndex, failure);
                         record(new TransitionObservation.OutcomeRecorded(
                             TransitionWorkerOutcome.FAILED.name(), Instant.now()));
-                        return Uni.createFrom().item(TransitionResultEnvelope.failed(
-                            new IllegalStateException("PipelineTransitionWorker returned null")));
+                        return Uni.createFrom().item(TransitionResultEnvelope.failed(failure));
                     }
                     return result
                         .onItem().invoke(item -> record(new TransitionObservation.OutcomeRecorded(
                             item.outcome().name(), Instant.now())))
-                        .onFailure().invoke(failure -> record(new TransitionObservation.OutcomeRecorded(
-                            TransitionWorkerOutcome.FAILED.name(), Instant.now())));
+                        .onFailure().invoke(failure -> {
+                            TransitionLoggingContext.logTransitionFailure(LOG, command, stepIndex, failure);
+                            record(new TransitionObservation.OutcomeRecorded(
+                                TransitionWorkerOutcome.FAILED.name(), Instant.now()));
+                        });
                 } catch (Exception failure) {
+                    TransitionLoggingContext.logTransitionFailure(LOG, command, stepIndex, failure);
                     record(new TransitionObservation.OutcomeRecorded(
                         TransitionWorkerOutcome.FAILED.name(), Instant.now()));
                     return Uni.createFrom().item(TransitionResultEnvelope.failed(failure));
+                } finally {
+                    TransitionLoggingContext.restore(previousMdc);
                 }
             });
         if (executionMode() == TransitionWorkerExecutionMode.VIRTUAL_THREAD) {

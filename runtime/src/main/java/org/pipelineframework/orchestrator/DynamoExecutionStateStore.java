@@ -677,6 +677,22 @@ public class DynamoExecutionStateStore implements ExecutionStateStore, NativeExe
     }
 
     @Override
+    public Uni<Optional<ExecutionRecord<Object, Object>>> cancelExecution(
+        String tenantId,
+        String executionId,
+        long expectedVersion,
+        String reason,
+        long nowEpochMs
+    ) {
+        return blocking(() -> cancelExecutionBlocking(
+            tenantId,
+            executionId,
+            expectedVersion,
+            reason,
+            nowEpochMs));
+    }
+
+    @Override
     public Uni<List<ExecutionRecord<Object, Object>>> findDueExecutions(long nowEpochMs, int limit) {
         if (limit <= 0) {
             return Uni.createFrom().item(List.of());
@@ -931,6 +947,7 @@ public class DynamoExecutionStateStore implements ExecutionStateStore, NativeExe
             Map.entry(":waitingExternal", avS(ExecutionStatus.WAITING_EXTERNAL.name())),
             Map.entry(":failed", avS(ExecutionStatus.FAILED.name())),
             Map.entry(":dlq", avS(ExecutionStatus.DLQ.name())),
+            Map.entry(":cancelled", avS(ExecutionStatus.CANCELLED.name())),
             Map.entry(":remoteOutcomeUnknown", avS(ExecutionStatus.REMOTE_OUTCOME_UNKNOWN.name())),
             Map.entry(":nowSec", avN(Instant.ofEpochMilli(nowEpochMs).getEpochSecond())));
 
@@ -941,7 +958,7 @@ public class DynamoExecutionStateStore implements ExecutionStateStore, NativeExe
                 "#nextDue <= :now " +
                     "AND (attribute_not_exists(#leaseOwner) OR #leaseExpires <= :now) " +
                     "AND #status <> :succeeded AND #status <> :waitingExternal AND #status <> :failed AND #status <> :dlq " +
-                    "AND #status <> :remoteOutcomeUnknown " +
+                    "AND #status <> :cancelled AND #status <> :remoteOutcomeUnknown " +
                     "AND (attribute_not_exists(#ttl) OR #ttl > :nowSec)")
             .updateExpression(
                 "SET #status = :running, #leaseOwner = :leaseOwner, #leaseExpires = :leaseExpires, " +
@@ -1909,6 +1926,63 @@ public class DynamoExecutionStateStore implements ExecutionStateStore, NativeExe
     private record InitialInputRestore(String setClause, List<String> removeNames) {
     }
 
+    private Optional<ExecutionRecord<Object, Object>> cancelExecutionBlocking(
+        String tenantId,
+        String executionId,
+        long expectedVersion,
+        String reason,
+        long nowEpochMs
+    ) {
+        String normalizedReason = reason == null || reason.isBlank() ? "operator" : reason.trim();
+        Map<String, String> names = Map.ofEntries(
+            Map.entry("#status", STATUS),
+            Map.entry("#version", VERSION),
+            Map.entry("#updatedAt", UPDATED_AT_EPOCH_MS),
+            Map.entry("#errorCode", ERROR_CODE),
+            Map.entry("#errorMessage", ERROR_MESSAGE),
+            Map.entry("#leaseOwner", LEASE_OWNER),
+            Map.entry("#leaseExpires", LEASE_EXPIRES_EPOCH_MS),
+            Map.entry("#nextDue", NEXT_DUE_EPOCH_MS),
+            Map.entry("#ttl", TTL_EPOCH_S));
+        Map<String, AttributeValue> values = Map.ofEntries(
+            Map.entry(":expectedVersion", avN(expectedVersion)),
+            Map.entry(":nextVersion", avN(expectedVersion + 1)),
+            Map.entry(":queued", avS(ExecutionStatus.QUEUED.name())),
+            Map.entry(":running", avS(ExecutionStatus.RUNNING.name())),
+            Map.entry(":waitingExternal", avS(ExecutionStatus.WAITING_EXTERNAL.name())),
+            Map.entry(":waitRetry", avS(ExecutionStatus.WAIT_RETRY.name())),
+            Map.entry(":cancelled", avS(ExecutionStatus.CANCELLED.name())),
+            Map.entry(":now", avN(nowEpochMs)),
+            Map.entry(":errorCode", avS(ExecutionStatus.CANCELLED.name())),
+            Map.entry(":reason", avS(truncate(normalizedReason))),
+            Map.entry(":nowSec", avN(Instant.ofEpochMilli(nowEpochMs).getEpochSecond())));
+        UpdateItemRequest request = UpdateItemRequest.builder()
+            .tableName(executionTable())
+            .key(executionPrimaryKey(tenantId, executionId))
+            .conditionExpression(
+                "attribute_exists(tenant_id) AND attribute_exists(execution_id) "
+                    + "AND #version = :expectedVersion "
+                    + "AND #status IN (:queued, :running, :waitingExternal, :waitRetry) "
+                    + "AND (attribute_not_exists(#ttl) OR #ttl > :nowSec)")
+            .updateExpression(
+                "SET #status = :cancelled, #version = :nextVersion, #updatedAt = :now, "
+                    + "#errorCode = :errorCode, #errorMessage = :reason "
+                    + "REMOVE #leaseOwner, #leaseExpires, #nextDue")
+            .expressionAttributeNames(names)
+            .expressionAttributeValues(values)
+            .returnValues(ReturnValue.ALL_NEW)
+            .build();
+        try {
+            Map<String, AttributeValue> attributes = dynamoClient().updateItem(request).attributes();
+            if (attributes == null || attributes.isEmpty()) {
+                return Optional.empty();
+            }
+            return Optional.of(toRecord(attributes));
+        } catch (ConditionalCheckFailedException ignored) {
+            return Optional.empty();
+        }
+    }
+
     private List<ExecutionRecord<Object, Object>> findDueExecutionsBlocking(long nowEpochMs, int limit) {
         Map<String, String> names = Map.of(
             "#status", STATUS,
@@ -1922,6 +1996,7 @@ public class DynamoExecutionStateStore implements ExecutionStateStore, NativeExe
             ":waitingExternal", avS(ExecutionStatus.WAITING_EXTERNAL.name()),
             ":failed", avS(ExecutionStatus.FAILED.name()),
             ":dlq", avS(ExecutionStatus.DLQ.name()),
+            ":cancelled", avS(ExecutionStatus.CANCELLED.name()),
             ":remoteOutcomeUnknown", avS(ExecutionStatus.REMOTE_OUTCOME_UNKNOWN.name()),
             ":nowSec", avN(Instant.ofEpochMilli(nowEpochMs).getEpochSecond()));
 
@@ -1936,7 +2011,7 @@ public class DynamoExecutionStateStore implements ExecutionStateStore, NativeExe
                     "#nextDue <= :now " +
                         "AND (attribute_not_exists(#leaseOwner) OR #leaseExpires <= :now) " +
                     "AND #status <> :succeeded AND #status <> :waitingExternal AND #status <> :failed AND #status <> :dlq " +
-                    "AND #status <> :remoteOutcomeUnknown " +
+                    "AND #status <> :cancelled AND #status <> :remoteOutcomeUnknown " +
                         "AND (attribute_not_exists(#ttl) OR #ttl > :nowSec)")
                 .expressionAttributeNames(names)
                 .expressionAttributeValues(values)

@@ -25,7 +25,7 @@ public record AwsDurableExecutionStatusPoll(String status, Optional<AwsDurableAw
 
     public boolean terminal() {
         return switch (status) {
-            case "SUCCEEDED", "FAILED", "DLQ", "REMOTE_OUTCOME_UNKNOWN" -> true;
+            case "SUCCEEDED", "FAILED", "DLQ", "REMOTE_OUTCOME_UNKNOWN", "CANCELLED" -> true;
             default -> false;
         };
     }
