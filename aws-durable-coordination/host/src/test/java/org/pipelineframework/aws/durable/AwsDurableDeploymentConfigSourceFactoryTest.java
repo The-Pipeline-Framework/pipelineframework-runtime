@@ -557,6 +557,132 @@ class AwsDurableDeploymentConfigSourceFactoryTest {
         assertThat(parameters).isEmpty();
     }
 
+    @Test
+    void pinnedWorkerLoadsAppConfigAndSecretsIntoSmallRyeConfigAndBlocksReservedKeys() {
+        var values = pinnedParameterWorkerValues();
+        String configArn = "arn:aws:ssm:us-east-1:123456789012:parameter/tpf/app-config/example/env1/v2";
+        String secretsArn = "arn:aws:ssm:us-east-1:123456789012:parameter/tpf/app-secrets/example/env1/v3";
+        values.put("tpf.aws.durable.app-config-parameter-arn", configArn);
+        values.put("tpf.aws.durable.app-config-parameter-version", "1");
+        values.put("tpf.aws.durable.app-secrets-parameter-arn", secretsArn);
+        values.put("tpf.aws.durable.app-secrets-parameter-version", "1");
+
+        String configJson = "{\"app.api.base-url\":\"https://api.example.com\",\"DEFAULT_MODEL\":\"gpt-4.1\"}";
+        String secretsJson = "{\"OPENAI_API_KEY\":\"sk-live-secret-999\",\"stripe.webhook.secret\":\"whsec_abc123\"}";
+        var requests = new ArrayList<GetParameterRequest>();
+        var config = buildSsm(values, new ArrayList<>(), requests, req -> {
+            if (req.name().startsWith(configArn + ":")) {
+                return parameterResponse(configArn, 1L, ParameterType.STRING, configJson);
+            }
+            if (req.name().startsWith(secretsArn + ":")) {
+                return parameterResponse(secretsArn, 1L, ParameterType.SECURE_STRING, secretsJson);
+            }
+            return validParameterResponse(req);
+        });
+
+        assertThat(requests).containsExactly(
+            GetParameterRequest.builder().name(values.get("tpf.aws.durable.worker-parameter-arn") + ":7").withDecryption(true).build(),
+            GetParameterRequest.builder().name(configArn + ":1").withDecryption(false).build(),
+            GetParameterRequest.builder().name(secretsArn + ":1").withDecryption(true).build());
+        assertThat(config.getValue("app.api.base-url", String.class)).isEqualTo("https://api.example.com");
+        assertThat(config.getValue("DEFAULT_MODEL", String.class)).isEqualTo("gpt-4.1");
+        assertThat(config.getValue("default.model", String.class)).isEqualTo("gpt-4.1");
+        assertThat(config.getValue("OPENAI_API_KEY", String.class)).isEqualTo("sk-live-secret-999");
+        assertThat(config.getValue("openai.api-key", String.class)).isEqualTo("sk-live-secret-999");
+        assertThat(config.getValue("stripe.webhook.secret", String.class)).isEqualTo("whsec_abc123");
+        assertThat(config.getValue("tpf.aws.durable.worker-signing-key", String.class)).isEqualTo(SECRET);
+
+        // Reject reserved platform keys (dotted, dashed, uppercase env-var)
+        for (String reserved : List.of("pipeline.orchestrator.mode", "PIPELINE_ORCHESTRATOR_STATE_PROVIDER",
+            "tpf.aws.durable.worker-signing-key", "quarkus.lambda.handler", "AWS_ACCESS_KEY_ID", "_handler")) {
+            String badJson = "{\"" + reserved + "\":\"hijacked\"}";
+            assertThatThrownBy(() -> buildSsm(values, new ArrayList<>(), new ArrayList<>(), req -> {
+                if (req.name().startsWith(configArn + ":")) {
+                    return parameterResponse(configArn, 1L, ParameterType.STRING, badJson);
+                }
+                if (req.name().startsWith(secretsArn + ":")) {
+                    return parameterResponse(secretsArn, 1L, ParameterType.SECURE_STRING, secretsJson);
+                }
+                return validParameterResponse(req);
+            })).isInstanceOf(IllegalStateException.class)
+                .hasMessageNotContaining("hijacked")
+                .hasMessageNotContaining("sk-live-secret-999");
+        }
+
+        // Reject wrong ParameterType (String passed where SecureString required)
+        assertThatThrownBy(() -> buildSsm(values, new ArrayList<>(), new ArrayList<>(), req -> {
+            if (req.name().startsWith(configArn + ":")) {
+                return parameterResponse(configArn, 1L, ParameterType.STRING, configJson);
+            }
+            if (req.name().startsWith(secretsArn + ":")) {
+                return parameterResponse(secretsArn, 1L, ParameterType.STRING, secretsJson);
+            }
+            return validParameterResponse(req);
+        })).isInstanceOf(IllegalStateException.class);
+
+        // Reject overlapping normalized keys between config and secrets
+        assertThatThrownBy(() -> buildSsm(values, new ArrayList<>(), new ArrayList<>(), req -> {
+            if (req.name().startsWith(configArn + ":")) {
+                return parameterResponse(configArn, 1L, ParameterType.STRING, "{\"openai.api-key\":\"not-a-secret\"}");
+            }
+            if (req.name().startsWith(secretsArn + ":")) {
+                return parameterResponse(secretsArn, 1L, ParameterType.SECURE_STRING, secretsJson);
+            }
+            return validParameterResponse(req);
+        })).isInstanceOf(IllegalStateException.class);
+
+        // Reject partial pair (ARN without version) before any SSM call
+        var partial = pinnedParameterWorkerValues();
+        partial.put("tpf.aws.durable.app-secrets-parameter-arn", secretsArn);
+        assertNoProviderRead(partial);
+
+        // Reject ARN collision with worker signing parameter before any SSM call
+        var collision = pinnedParameterWorkerValues();
+        collision.put("tpf.aws.durable.app-secrets-parameter-arn", collision.get("tpf.aws.durable.worker-parameter-arn"));
+        collision.put("tpf.aws.durable.app-secrets-parameter-version", "7");
+        assertNoProviderRead(collision);
+
+        // Reject app-secrets on shared REST Coordinator before any SSM call
+        var coordinator = validConfiguration();
+        coordinator.put("tpf.aws.durable.shared-rest-coordination", "true");
+        coordinator.put("tpf.aws.durable.rest-signing-region", "us-east-1");
+        coordinator.put("pipeline.orchestrator.control-plane.enabled", "true");
+        coordinator.put("pipeline.orchestrator.control-plane.require-remote-worker", "true");
+        coordinator.put("pipeline.orchestrator.control-plane.payload-materialization", "SERIALIZED");
+        coordinator.put("pipeline.orchestrator.worker.targeting-mode", "registered-rest");
+        coordinator.put("tpf.aws.durable.app-secrets-parameter-arn", secretsArn);
+        coordinator.put("tpf.aws.durable.app-secrets-parameter-version", "1");
+        assertNoProviderRead(coordinator);
+    }
+
+    private Map<String, String> pinnedParameterWorkerValues() {
+        var values = validConfiguration();
+        values.keySet().removeIf(key -> key.startsWith("pipeline.orchestrator.dynamo.")
+            || key.startsWith("pipeline.orchestrator.releases.")
+            || key.contains("resume-token") || key.equals("tpf.aws.durable.binding-table")
+            || key.equals("pipeline.orchestrator.state-provider"));
+        values.put("tpf.aws.durable.pinned-rest-worker", "true");
+        values.put("tpf.aws.durable.rest-signing-region", "us-east-1");
+        values.put("pipeline.orchestrator.worker.rest.server-enabled", "true");
+        values.put("pipeline.orchestrator.worker.artifact-id", "artifact");
+        values.put("pipeline.orchestrator.worker.artifact-digest", "digest");
+        values.put("pipeline.orchestrator.state-provider", "memory");
+        values.put("pipeline.orchestrator.releases.registry.provider", "memory");
+        values.put("pipeline.orchestrator.releases.storage.provider", "local");
+        values.put("pipeline.orchestrator.mode", "SYNC");
+        values.remove("tpf.aws.durable.worker-secret-arn");
+        values.remove("tpf.aws.durable.worker-secret-version");
+        values.put("tpf.aws.durable.worker-parameter-arn", "arn:aws:ssm:us-east-1:123456789012:parameter/tpf/worker-signing/example/worker");
+        values.put("tpf.aws.durable.worker-parameter-version", "7");
+        return values;
+    }
+
+    private GetParameterResponse parameterResponse(String arn, long version, ParameterType type, String value) {
+        String name = "/" + arn.substring(arn.indexOf(":parameter/") + ":parameter/".length());
+        return GetParameterResponse.builder().parameter(Parameter.builder().arn(arn).name(name)
+            .version(version).type(type).value(value).build()).build();
+    }
+
     private SmallRyeConfig build(Map<String, String> values, List<GetSecretValueRequest> requests, org.eclipse.microprofile.config.spi.ConfigSource... overrides) {
         return new SmallRyeConfigBuilder().withMapping(PipelineOrchestratorConfig.class).withSources(new PropertiesConfigSource(values, "deployment", 300))
             .withSources(overrides)

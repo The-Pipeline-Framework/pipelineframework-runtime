@@ -19,6 +19,13 @@ Parameters:
   WorkerSecretVersion: {Type: String, Default: ''}
   WorkerParameterArn: {Type: String, Default: ''}
   WorkerParameterVersion: {Type: String, Default: '', AllowedPattern: '^$|^[1-9][0-9]*$'}
+  AppConfigParameterArn: {Type: String, Default: ''}
+  AppConfigParameterVersion: {Type: String, Default: '', AllowedPattern: '^$|^[1-9][0-9]*$'}
+  AppSecretsParameterArn: {Type: String, Default: ''}
+  AppSecretsParameterVersion: {Type: String, Default: '', AllowedPattern: '^$|^[1-9][0-9]*$'}
+  DependencyBindingsJson: {Type: String, Default: ''}
+  DependencyBindingsDigest: {Type: String, Default: ''}
+  DependencyParameterArnsCsv: {Type: String, Default: ''}
 Rules:
   ExactWorkerSigningSource:
     Assertions:
@@ -26,8 +33,43 @@ Rules:
           - !And [!Not [!Equals [!Ref WorkerParameterArn, '']], !Not [!Equals [!Ref WorkerParameterVersion, '']], !Equals [!Ref WorkerSecretArn, ''], !Equals [!Ref WorkerSecretVersion, '']]
           - !And [!Not [!Equals [!Ref WorkerSecretArn, '']], !Not [!Equals [!Ref WorkerSecretVersion, '']], !Equals [!Ref WorkerParameterArn, ''], !Equals [!Ref WorkerParameterVersion, '']]
         AssertDescription: Supply exactly one complete version-pinned signing source
+  CompleteAppConfigSource:
+    Assertions:
+      - Assert: !Or
+          - !And [!Equals [!Ref AppConfigParameterArn, ''], !Equals [!Ref AppConfigParameterVersion, '']]
+          - !And
+              - !Not [!Equals [!Ref AppConfigParameterArn, '']]
+              - !Not [!Equals [!Ref AppConfigParameterVersion, '']]
+              - !Not [!Equals [!Ref AppConfigParameterArn, !Ref WorkerParameterArn]]
+        AssertDescription: Supply both AppConfigParameterArn and numeric AppConfigParameterVersion distinct from WorkerParameterArn, or omit both
+  CompleteAppSecretsSource:
+    Assertions:
+      - Assert: !Or
+          - !And [!Equals [!Ref AppSecretsParameterArn, ''], !Equals [!Ref AppSecretsParameterVersion, '']]
+          - !And
+              - !Not [!Equals [!Ref AppSecretsParameterArn, '']]
+              - !Not [!Equals [!Ref AppSecretsParameterVersion, '']]
+              - !Not [!Equals [!Ref AppSecretsParameterArn, !Ref WorkerParameterArn]]
+              - !Not [!Equals [!Ref AppSecretsParameterArn, !Ref AppConfigParameterArn]]
+        AssertDescription: Supply both AppSecretsParameterArn and numeric AppSecretsParameterVersion distinct from WorkerParameterArn and AppConfigParameterArn, or omit both
+  CompleteDependencyBindingsSource:
+    Assertions:
+      - Assert: !Or
+          - !And [!Equals [!Ref DependencyBindingsJson, ''], !Equals [!Ref DependencyBindingsDigest, ''], !Equals [!Ref DependencyParameterArnsCsv, '']]
+          - !And
+              - !Not [!Equals [!Ref DependencyBindingsJson, '']]
+              - !Not [!Equals [!Ref DependencyBindingsDigest, '']]
+              - !Not [!Equals [!Ref DependencyParameterArnsCsv, '']]
+        AssertDescription: Supply DependencyBindingsJson, DependencyBindingsDigest, and DependencyParameterArnsCsv together, or omit all three
 Conditions:
   WorkerUsesParameter: !Not [!Equals [!Ref WorkerParameterArn, '']]
+  HasAppConfigParameter: !Not [!Equals [!Ref AppConfigParameterArn, '']]
+  HasAppSecretsParameter: !Not [!Equals [!Ref AppSecretsParameterArn, '']]
+  HasDependencyBindings: !Not [!Equals [!Ref DependencyParameterArnsCsv, '']]
+  HasAppRuntimeParameters: !Or
+    - !Condition HasAppConfigParameter
+    - !Condition HasAppSecretsParameter
+    - !Condition HasDependencyBindings
 Resources:
   WorkerLogs:
     Type: AWS::Logs::LogGroup
@@ -68,6 +110,25 @@ Resources:
                 Resource: !Ref CoordinatorLifecycleAliasArn
                 Condition:
                   Bool: {lambda:InvokedViaFunctionUrl: 'true'}
+        - !If
+          - HasAppRuntimeParameters
+          - PolicyName: worker-app-runtime-parameters
+            PolicyDocument:
+              Version: '2012-10-17'
+              Statement:
+                - !If
+                  - HasAppConfigParameter
+                  - {Effect: Allow, Action: 'ssm:GetParameter', Resource: !Ref AppConfigParameterArn}
+                  - !Ref 'AWS::NoValue'
+                - !If
+                  - HasAppSecretsParameter
+                  - {Effect: Allow, Action: 'ssm:GetParameter', Resource: !Ref AppSecretsParameterArn}
+                  - !Ref 'AWS::NoValue'
+                - !If
+                  - HasDependencyBindings
+                  - {Effect: Allow, Action: 'ssm:GetParameter', Resource: !Split [',', !Ref DependencyParameterArnsCsv]}
+                  - !Ref 'AWS::NoValue'
+          - !Ref 'AWS::NoValue'
   WorkerFunction:
     Type: AWS::Lambda::Function
     Properties:
@@ -103,6 +164,12 @@ Resources:
           TPF_AWS_DURABLE_WORKER_SECRET_VERSION: !If [WorkerUsesParameter, !Ref 'AWS::NoValue', !Ref WorkerSecretVersion]
           TPF_AWS_DURABLE_WORKER_PARAMETER_ARN: !If [WorkerUsesParameter, !Ref WorkerParameterArn, !Ref 'AWS::NoValue']
           TPF_AWS_DURABLE_WORKER_PARAMETER_VERSION: !If [WorkerUsesParameter, !Ref WorkerParameterVersion, !Ref 'AWS::NoValue']
+          TPF_AWS_DURABLE_APP_CONFIG_PARAMETER_ARN: !If [HasAppConfigParameter, !Ref AppConfigParameterArn, !Ref 'AWS::NoValue']
+          TPF_AWS_DURABLE_APP_CONFIG_PARAMETER_VERSION: !If [HasAppConfigParameter, !Ref AppConfigParameterVersion, !Ref 'AWS::NoValue']
+          TPF_AWS_DURABLE_APP_SECRETS_PARAMETER_ARN: !If [HasAppSecretsParameter, !Ref AppSecretsParameterArn, !Ref 'AWS::NoValue']
+          TPF_AWS_DURABLE_APP_SECRETS_PARAMETER_VERSION: !If [HasAppSecretsParameter, !Ref AppSecretsParameterVersion, !Ref 'AWS::NoValue']
+          TPF_DEPENDENCY_BINDINGS_JSON: !If [HasDependencyBindings, !Ref DependencyBindingsJson, !Ref 'AWS::NoValue']
+          TPF_DEPENDENCY_BINDINGS_DIGEST: !If [HasDependencyBindings, !Ref DependencyBindingsDigest, !Ref 'AWS::NoValue']
   WorkerVersion:
     Type: AWS::Lambda::Version
     DeletionPolicy: Retain
