@@ -31,6 +31,14 @@ public final class AwsDurableDeploymentConfigSourceFactory implements ConfigSour
     private static final String PREFIX = "tpf.aws.durable.";
     private static final String ORCHESTRATOR = "pipeline.orchestrator.";
     private static final int PINNED_SOURCE_ORDINAL = 500;
+    private static final int APP_SECRETS_SOURCE_ORDINAL = 280;
+    private static final int APP_CONFIG_SOURCE_ORDINAL = 270;
+    private static final int MAX_APP_BUNDLE_ENTRIES = 64;
+    private static final int MAX_SSM_STANDARD_BYTES = 4096;
+    private static final String APP_KEY_PATTERN = "^[A-Za-z][A-Za-z0-9._-]{0,127}$";
+    private static final Set<String> RESERVED_APP_PREFIXES = Set.of(
+        "pipeline.orchestrator.", "tpf.aws.durable.", "tpf.dependency.",
+        "quarkus.lambda.", "quarkus.http.", "aws.", "lambda.", "java.", "jdk.");
     private final Function<GetSecretValueRequest, GetSecretValueResponse> secrets;
     private final Function<GetParameterRequest, GetParameterResponse> parameters;
 
@@ -87,6 +95,8 @@ public final class AwsDurableDeploymentConfigSourceFactory implements ConfigSour
             if (http || !settings.isEmpty() || List.of(PREFIX + "configuration", PREFIX + "shared-rest-coordination", PREFIX + "transition-worker-placement", PREFIX + "http.coordinator-function-family",
                 PREFIX + "command-effect-table", PREFIX + "query-capture-table", PREFIX + "signing-source", PREFIX + "resume-token-parameter-arn", PREFIX + "worker-parameter-arn",
                 PREFIX + "resume-token-parameter-version", PREFIX + "worker-parameter-version",
+                PREFIX + "app-config-parameter-arn", PREFIX + "app-config-parameter-version",
+                PREFIX + "app-secrets-parameter-arn", PREFIX + "app-secrets-parameter-version",
                 PREFIX + "resume-token-secret-arn", PREFIX + "worker-secret-arn",
                 PREFIX + "resume-token-secret-version", PREFIX + "worker-secret-version",
                 "pipeline.orchestrator.resume-token-secret", "pipeline.orchestrator.worker.sqs.shared-secret",
@@ -179,6 +189,8 @@ public final class AwsDurableDeploymentConfigSourceFactory implements ConfigSour
                 throw new IllegalArgumentException("Pinned deployment must not also configure " + property);
             }
         }
+        rejectConfigured(context, "app-config-parameter-arn", "app-config-parameter-version",
+            "app-secrets-parameter-arn", "app-secrets-parameter-version");
         var commandSettings = storeSettings(originalContext, "command-effect-table", "pipeline.command.effect-store");
         var querySettings = storeSettings(originalContext, "query-capture-table", "pipeline.query.capture-store");
         // Validate both references before the first network call; absent or floating versions fail closed.
@@ -227,7 +239,9 @@ public final class AwsDurableDeploymentConfigSourceFactory implements ConfigSour
             "retained-validation", "binding-table", "action-function-family", "continuation-entry-id",
             "command-effect-table", "query-capture-table", "signing-source", "resume-token-secret-arn",
             "resume-token-secret-version", "resume-token-parameter-arn", "resume-token-parameter-version",
-            "worker-secret-arn", "worker-secret-version", "worker-parameter-arn", "worker-parameter-version")) {
+            "worker-secret-arn", "worker-secret-version", "worker-parameter-arn", "worker-parameter-version",
+            "app-config-parameter-arn", "app-config-parameter-version",
+            "app-secrets-parameter-arn", "app-secrets-parameter-version")) {
             rejectTransitionWorkerSetting(context, PREFIX + suffix);
         }
         for (String suffix : List.of("queue-url", "dlq-url", "resume-token-secret", "worker.sqs.shared-secret",
@@ -250,7 +264,9 @@ public final class AwsDurableDeploymentConfigSourceFactory implements ConfigSour
         requireEqual(context, "pipeline.orchestrator.worker.targeting-mode", "registered-rest");
         required(context, PREFIX + "rest-signing-region");
         rejectConfigured(context, "release-isolation-mode", "entry-id", "continuation-entry-id",
-            "worker-secret-arn", "worker-secret-version", "worker-parameter-arn", "worker-parameter-version");
+            "worker-secret-arn", "worker-secret-version", "worker-parameter-arn", "worker-parameter-version",
+            "app-config-parameter-arn", "app-config-parameter-version",
+            "app-secrets-parameter-arn", "app-secrets-parameter-version");
         var resolved = new java.util.HashMap<>(settings);
         if (value(context, PREFIX + "refreshable-rest-targets").isPresent()) {
             requireEqual(context, PREFIX + "refreshable-rest-targets", "true");
@@ -351,9 +367,49 @@ public final class AwsDurableDeploymentConfigSourceFactory implements ConfigSour
         if (useParameter) {
             rejectConfigured(context, "worker-secret-arn", "worker-secret-version");
         }
-        resolved.put(PREFIX + "worker-signing-key", useParameter
-            ? resolve(parameterRequest(context, "worker")) : resolve(request(context, "worker")));
-        return List.of(new PinnedSecrets(resolved));
+        // Validate all SSM/Secrets requests before performing any network call.
+        PinnedParameter workerParameter = useParameter ? parameterRequest(context, "worker") : null;
+        GetSecretValueRequest workerSecret = useParameter ? null : request(context, "worker");
+        PinnedParameter appConfigParameter = optionalParameterRequest(context, "app-config", false);
+        PinnedParameter appSecretsParameter = optionalParameterRequest(context, "app-secrets", true);
+        if (workerParameter != null) {
+            if (appConfigParameter != null && workerParameter.arn().equals(appConfigParameter.arn())) {
+                throw new IllegalArgumentException("App config parameter must be distinct from worker signing parameter");
+            }
+            if (appSecretsParameter != null && workerParameter.arn().equals(appSecretsParameter.arn())) {
+                throw new IllegalArgumentException("App secrets parameter must be distinct from worker signing parameter");
+            }
+        }
+        if (appConfigParameter != null && appSecretsParameter != null
+            && appConfigParameter.arn().equals(appSecretsParameter.arn())) {
+            throw new IllegalArgumentException("App config and app secrets parameters must be distinct");
+        }
+        resolved.put(PREFIX + "worker-signing-key", workerParameter != null
+            ? resolve(workerParameter) : resolve(workerSecret));
+        var sources = new java.util.ArrayList<ConfigSource>(3);
+        sources.add(new PinnedSecrets(resolved));
+        Map<String, String> appConfigEntries = appConfigParameter == null ? Map.of()
+            : parseAppParameterBundle(resolveAppParameter(appConfigParameter, ParameterType.STRING), "app-config");
+        Map<String, String> appSecretEntries = appSecretsParameter == null ? Map.of()
+            : parseAppParameterBundle(resolveAppParameter(appSecretsParameter, ParameterType.SECURE_STRING), "app-secrets");
+        if (!appConfigEntries.isEmpty() && !appSecretEntries.isEmpty()) {
+            var configNormalized = new java.util.HashSet<String>();
+            for (String key : appConfigEntries.keySet()) {
+                configNormalized.add(normalizeAppKey(key));
+            }
+            for (String key : appSecretEntries.keySet()) {
+                if (configNormalized.contains(normalizeAppKey(key))) {
+                    throw new IllegalStateException("App config and app secrets must not define overlapping keys");
+                }
+            }
+        }
+        if (!appSecretEntries.isEmpty()) {
+            sources.add(new AppParameterConfigSource("aws-durable-app-secrets", appSecretEntries, APP_SECRETS_SOURCE_ORDINAL));
+        }
+        if (!appConfigEntries.isEmpty()) {
+            sources.add(new AppParameterConfigSource("aws-durable-app-config", appConfigEntries, APP_CONFIG_SOURCE_ORDINAL));
+        }
+        return List.copyOf(sources);
     }
 
     private void validateTransitionPlacement(ConfigSourceContext context, ConfigSourceContext original) {
@@ -454,10 +510,26 @@ public final class AwsDurableDeploymentConfigSourceFactory implements ConfigSour
 
     private PinnedParameter parameterRequest(ConfigSourceContext context, String purpose) {
         return parameterRequest(required(context, PREFIX + purpose + "-parameter-arn"),
-            required(context, PREFIX + purpose + "-parameter-version"), purpose);
+            required(context, PREFIX + purpose + "-parameter-version"), purpose, true);
+    }
+
+    private PinnedParameter optionalParameterRequest(ConfigSourceContext context, String purpose, boolean decrypt) {
+        Optional<String> arn = value(context, PREFIX + purpose + "-parameter-arn").filter(v -> !v.isBlank());
+        Optional<String> version = value(context, PREFIX + purpose + "-parameter-version").filter(v -> !v.isBlank());
+        if (arn.isEmpty() && version.isEmpty()) {
+            return null;
+        }
+        if (arn.isEmpty() || version.isEmpty()) {
+            throw new IllegalArgumentException("Both SSM parameter ARN and exact numeric version are required for " + purpose);
+        }
+        return parameterRequest(arn.get(), version.get(), purpose, decrypt);
     }
 
     static PinnedParameter parameterRequest(String arn, String versionText, String purpose) {
+        return parameterRequest(arn, versionText, purpose, true);
+    }
+
+    static PinnedParameter parameterRequest(String arn, String versionText, String purpose, boolean decrypt) {
         if (!arn.matches("arn:(aws|aws-us-gov|aws-cn):ssm:[a-z0-9-]+:[0-9]{12}:parameter/[A-Za-z0-9_.-]+(/[A-Za-z0-9_.-]+)*")
             || !versionText.matches("[1-9][0-9]*")) {
             throw new IllegalArgumentException("A full SSM parameter ARN and exact numeric version are required for " + purpose);
@@ -470,7 +542,81 @@ public final class AwsDurableDeploymentConfigSourceFactory implements ConfigSour
         }
         String name = arn.substring(arn.indexOf(":parameter/") + ":parameter/".length());
         return new PinnedParameter(arn, name, version,
-            GetParameterRequest.builder().name(arn + ":" + version).withDecryption(true).build());
+            GetParameterRequest.builder().name(arn + ":" + version).withDecryption(decrypt).build());
+    }
+
+    private String resolveAppParameter(PinnedParameter request, ParameterType expectedType) {
+        final GetParameterResponse response;
+        try {
+            response = parameters.apply(request.read());
+        } catch (RuntimeException failure) {
+            // AWS exceptions may include request context or response bodies; never attach them.
+            throw new IllegalStateException("Pinned application parameter could not be loaded");
+        }
+        var parameter = response == null ? null : response.parameter();
+        if (parameter == null || !request.arn().equals(parameter.arn())
+            || !matchesParameterName(request.name(), parameter.name()) || parameter.version() == null
+            || request.version() != parameter.version().longValue()
+            || parameter.type() != expectedType || parameter.value() == null
+            || parameter.value().isBlank()
+            || parameter.value().getBytes(StandardCharsets.UTF_8).length > MAX_SSM_STANDARD_BYTES) {
+            throw new IllegalStateException("Pinned application parameter response has invalid identity, version, type or length");
+        }
+        return parameter.value();
+    }
+
+    static Map<String, String> parseAppParameterBundle(String rawJson, String purpose) {
+        try {
+            var mapper = new ObjectMapper(JsonFactory.builder().enable(StreamReadFeature.STRICT_DUPLICATE_DETECTION).build());
+            var node = mapper.readTree(rawJson);
+            if (node == null || !node.isObject()) {
+                throw new IllegalStateException("Pinned application " + purpose + " bundle must be a JSON object");
+            }
+            var parsed = new java.util.LinkedHashMap<String, String>();
+            var normalizedSeen = new java.util.HashSet<String>();
+            var fields = node.fields();
+            while (fields.hasNext()) {
+                var entry = fields.next();
+                String key = entry.getKey();
+                if (parsed.size() >= MAX_APP_BUNDLE_ENTRIES) {
+                    throw new IllegalStateException("Pinned application " + purpose + " bundle exceeds maximum entry count");
+                }
+                if (key == null || !key.matches(APP_KEY_PATTERN) || isReservedAppKey(key)) {
+                    throw new IllegalStateException("Pinned application " + purpose + " contains an invalid or reserved key");
+                }
+                if (entry.getValue() == null || !entry.getValue().isTextual()) {
+                    throw new IllegalStateException("Pinned application " + purpose + " values must be strings");
+                }
+                if (!normalizedSeen.add(normalizeAppKey(key))) {
+                    throw new IllegalStateException("Pinned application " + purpose + " contains colliding key names");
+                }
+                parsed.put(key, entry.getValue().asText());
+            }
+            return Map.copyOf(parsed);
+        } catch (IllegalStateException invalid) {
+            throw invalid;
+        } catch (Exception invalid) {
+            // Never attach exception text that might quote secret JSON payloads.
+            throw new IllegalStateException("Pinned application " + purpose + " bundle is not valid JSON");
+        }
+    }
+
+    static boolean isReservedAppKey(String key) {
+        String lower = key.toLowerCase(java.util.Locale.ROOT);
+        if ("_handler".equals(lower)) {
+            return true;
+        }
+        String normalized = normalizeAppKey(key);
+        for (String prefix : RESERVED_APP_PREFIXES) {
+            if (normalized.startsWith(prefix)) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    static String normalizeAppKey(String key) {
+        return key.toLowerCase(java.util.Locale.ROOT).replace('_', '.').replace('-', '.');
     }
 
     private String resolve(PinnedParameter request) {
@@ -556,5 +702,35 @@ public final class AwsDurableDeploymentConfigSourceFactory implements ConfigSour
         @Override public String getName() { return "aws-durable-pinned-signing-keys"; }
         @Override public int getOrdinal() { return PINNED_SOURCE_ORDINAL; }
         @Override public String toString() { return getName(); }
+    }
+
+    private static final class AppParameterConfigSource implements ConfigSource {
+        private final String name;
+        private final Map<String, String> values;
+        private final Map<String, String> normalized;
+        private final int ordinal;
+
+        private AppParameterConfigSource(String name, Map<String, String> values, int ordinal) {
+            this.name = Objects.requireNonNull(name);
+            this.values = Map.copyOf(values);
+            var byNormalized = new java.util.HashMap<String, String>(values.size() * 2);
+            for (var entry : this.values.entrySet()) {
+                byNormalized.put(normalizeAppKey(entry.getKey()), entry.getValue());
+            }
+            this.normalized = Map.copyOf(byNormalized);
+            this.ordinal = ordinal;
+        }
+
+        @Override public Map<String, String> getProperties() { return values; }
+        @Override public Set<String> getPropertyNames() { return values.keySet(); }
+        @Override public String getValue(String propertyName) {
+            if (propertyName == null) return null;
+            String exact = values.get(propertyName);
+            if (exact != null) return exact;
+            return normalized.get(normalizeAppKey(propertyName));
+        }
+        @Override public String getName() { return name; }
+        @Override public int getOrdinal() { return ordinal; }
+        @Override public String toString() { return name; }
     }
 }

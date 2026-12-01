@@ -51,6 +51,35 @@ class AwsDurablePinnedWorkerDeploymentTest {
             assertEquals("CoordinatorLifecycleAliasArn", callbackPolicy.path("Resource").asText());
             assertEquals("true", callbackPolicy.path("Condition").path("Bool")
                 .path("lambda:InvokedViaFunctionUrl").asText());
+
+            var policies = resources.path("WorkerRole").path("Properties").required("Policies");
+            assertEquals(2, policies.size());
+            var appPolicyBranch = policies.get(1);
+            assertEquals("HasAppRuntimeParameters", appPolicyBranch.required(0).asText());
+            assertEquals("worker-app-runtime-parameters", appPolicyBranch.required(1).path("PolicyName").asText());
+            var appStatements = appPolicyBranch.required(1).path("PolicyDocument").required("Statement");
+            assertEquals(3, appStatements.size());
+            assertEquals("HasAppConfigParameter", appStatements.get(0).required(0).asText());
+            assertCredential(appStatements.get(0).required(1), "ssm:GetParameter", "AppConfigParameterArn");
+            assertEquals("HasAppSecretsParameter", appStatements.get(1).required(0).asText());
+            assertCredential(appStatements.get(1).required(1), "ssm:GetParameter", "AppSecretsParameterArn");
+            assertEquals("HasDependencyBindings", appStatements.get(2).required(0).asText());
+            assertEquals("Allow", appStatements.get(2).required(1).required("Effect").asText());
+            assertEquals("ssm:GetParameter", appStatements.get(2).required(1).required("Action").asText());
+            assertEquals("AWS::NoValue", appPolicyBranch.required(2).asText());
+
+            var envVars = resources.path("WorkerFunction").path("Properties").path("Environment").required("Variables");
+            assertTrue(envVars.has("TPF_AWS_DURABLE_APP_CONFIG_PARAMETER_ARN"));
+            assertTrue(envVars.has("TPF_AWS_DURABLE_APP_CONFIG_PARAMETER_VERSION"));
+            assertTrue(envVars.has("TPF_AWS_DURABLE_APP_SECRETS_PARAMETER_ARN"));
+            assertTrue(envVars.has("TPF_AWS_DURABLE_APP_SECRETS_PARAMETER_VERSION"));
+            assertTrue(envVars.has("TPF_DEPENDENCY_BINDINGS_JSON"));
+            assertTrue(envVars.has("TPF_DEPENDENCY_BINDINGS_DIGEST"));
+
+            var rules = template.required("Rules");
+            assertTrue(rules.has("CompleteAppConfigSource"));
+            assertTrue(rules.has("CompleteAppSecretsSource"));
+            assertTrue(rules.has("CompleteDependencyBindingsSource"));
         }
     }
 
