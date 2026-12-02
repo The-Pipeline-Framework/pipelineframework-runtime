@@ -29,14 +29,18 @@ public class HostedExecutionAdmissionResource {
     LocalPipelineControlPlane nativeControlPlane;
 
     public record Request(String clientKey, String contractVersion, String releaseVersion,
-        ExecutionInputShape inputShape, SerializedTransitionPayload inputPayload, boolean outputStreaming) {
+        ExecutionInputShape inputShape, SerializedTransitionPayload inputPayload, Boolean outputStreaming) {
+        boolean outputStreamingEnabled() {
+            return Boolean.TRUE.equals(outputStreaming);
+        }
+
         ExecutionAdmissionIntent intent(String tenant, String pipeline) {
             if (inputShape == null || inputPayload == null) {
                 throw new IllegalArgumentException("inputShape and inputPayload are required");
             }
             return new ExecutionAdmissionIntent(1, tenant, pipeline, clientKey, contractVersion, releaseVersion,
                 inputShape.name(), inputPayload.payloadTypeId(), inputPayload.payloadEncoding(),
-                NativeExecutionAdmission.utf8(inputPayload.payload()), outputStreaming);
+                NativeExecutionAdmission.utf8(inputPayload.payload()), outputStreamingEnabled());
         }
     }
 
@@ -92,7 +96,7 @@ public class HostedExecutionAdmissionResource {
                     Object input;
                     try {
                         input = hosted.executionInput(new HostedExecutionSubmitRequest(pipeline, request.inputShape(),
-                            request.inputPayload(), request.clientKey(), request.outputStreaming()), release);
+                            request.inputPayload(), request.clientKey(), request.outputStreamingEnabled()), release);
                     } catch (HostedPipelineControlPlaneResource.IngressPayloadTypeResolutionException unavailable) {
                         return Uni.createFrom().item(Response.status(503).build());
                     } catch (RuntimeException invalid) {

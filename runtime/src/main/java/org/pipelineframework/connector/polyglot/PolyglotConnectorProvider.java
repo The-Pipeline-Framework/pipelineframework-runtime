@@ -22,12 +22,12 @@ import java.util.concurrent.CompletionStage;
 import java.util.concurrent.Flow;
 import java.util.concurrent.atomic.AtomicReference;
 
-import com.fasterxml.jackson.core.JsonParser;
-import com.fasterxml.jackson.databind.DeserializationFeature;
-import com.fasterxml.jackson.databind.JsonNode;
-import com.fasterxml.jackson.databind.ObjectMapper;
-import com.fasterxml.jackson.databind.ObjectReader;
-import com.fasterxml.jackson.databind.node.ObjectNode;
+import tools.jackson.core.JsonParser;
+import tools.jackson.databind.DeserializationFeature;
+import tools.jackson.databind.JsonNode;
+import tools.jackson.databind.ObjectMapper;
+import tools.jackson.databind.ObjectReader;
+import tools.jackson.databind.node.ObjectNode;
 import org.pipelineframework.config.pipeline.PipelineJson;
 import org.pipelineframework.connector.CommandCapabilities;
 import org.pipelineframework.connector.CommandConfirmation;
@@ -215,7 +215,7 @@ public final class PolyglotConnectorProvider
         byte[] payload;
         try {
             payload = JSON.writeValueAsBytes(body);
-        } catch (IOException serializationError) {
+        } catch (tools.jackson.core.JacksonException serializationError) {
             return CompletableFuture.failedStage(serializationError);
         }
         String timestamp = Instant.now().toString();
@@ -319,7 +319,7 @@ public final class PolyglotConnectorProvider
         try {
             String canonicalJson = spec.catalogue().validateAndCanonicalize(canonicalTypeId, JSON.writeValueAsString(node));
             return strictReader().readTree(canonicalJson);
-        } catch (IOException parseFailure) {
+        } catch (tools.jackson.core.JacksonException parseFailure) {
             throw new IllegalArgumentException("invalid JSON for " + canonicalTypeId, parseFailure);
         }
     }
@@ -328,7 +328,12 @@ public final class PolyglotConnectorProvider
         if (body == null || body.length > spec.maxResponseBytes()) {
             throw new IOException("Polyglot connector response missing or exceeded " + spec.maxResponseBytes() + " bytes");
         }
-        JsonNode root = strictReader().readTree(body);
+        JsonNode root;
+        try {
+            root = strictReader().readTree(body);
+        } catch (tools.jackson.core.JacksonException e) {
+            throw new IOException("Polyglot connector response is not valid JSON", e);
+        }
         if (root == null || !root.isObject()) {
             throw new IOException("Polyglot connector response must be a JSON object");
         }
@@ -338,7 +343,7 @@ public final class PolyglotConnectorProvider
     private static ObjectReader strictReader() {
         return JSON.reader()
             .with(DeserializationFeature.FAIL_ON_TRAILING_TOKENS)
-            .with(JsonParser.Feature.STRICT_DUPLICATE_DETECTION);
+            .with(tools.jackson.core.StreamReadFeature.STRICT_DUPLICATE_DETECTION);
     }
 
     private final class PolyglotQueryOperation implements QueryOperation<JsonNode, OperationConfig, JsonNode> {

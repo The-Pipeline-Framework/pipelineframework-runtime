@@ -2,8 +2,8 @@ package org.pipelineframework.orchestrator;
 
 import java.util.Objects;
 
-import com.fasterxml.jackson.databind.JavaType;
-import com.fasterxml.jackson.databind.type.TypeFactory;
+import tools.jackson.databind.JavaType;
+import tools.jackson.databind.type.TypeFactory;
 
 /** Release-scoped canonical type definition and Java realization. */
 public record CanonicalPayloadBinding(
@@ -20,7 +20,7 @@ public record CanonicalPayloadBinding(
         Class<?> runtimeClass
     ) {
         this(canonicalTypeId, typeExpressionFingerprint, catalogFingerprint, runtimeClass,
-            TypeFactory.defaultInstance().constructType(runtimeClass));
+            TypeFactory.createDefaultInstance().constructType(runtimeClass));
     }
 
     public CanonicalPayloadBinding {

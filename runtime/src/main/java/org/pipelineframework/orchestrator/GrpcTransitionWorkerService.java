@@ -7,7 +7,7 @@ import jakarta.annotation.PostConstruct;
 import jakarta.inject.Inject;
 import jakarta.inject.Singleton;
 
-import com.fasterxml.jackson.databind.ObjectMapper;
+import tools.jackson.databind.ObjectMapper;
 import com.google.protobuf.ByteString;
 import io.grpc.Status;
 import io.grpc.StatusRuntimeException;
@@ -43,6 +43,9 @@ public class GrpcTransitionWorkerService
 
     @Inject
     ControlPlaneSecretResolver secretResolver;
+
+    @Inject
+    org.pipelineframework.runtime.PipelineShutdownCoordinator shutdownCoordinator;
 
     private final TransitionWorkerNonceReplayGuard nonceReplayGuard = new TransitionWorkerNonceReplayGuard();
 
@@ -88,15 +91,34 @@ public class GrpcTransitionWorkerService
         TransitionCommandEnvelope envelope;
         try {
             envelope = JSON.readValue(request.getCommandEnvelope().toByteArray(), TransitionCommandEnvelope.class);
-        } catch (IOException e) {
+        } catch (tools.jackson.core.JacksonException e) {
             return Uni.createFrom().failure(Status.INVALID_ARGUMENT
                 .withDescription("Malformed gRPC transition worker command envelope")
                 .withCause(e)
                 .asRuntimeException());
         }
-        return executionService.executePortableTransition(envelope)
-            .onItem().transform(this::response)
-            .onFailure().transform(this::toGrpcFailure);
+        org.pipelineframework.runtime.PipelineShutdownCoordinator.DrainPermit permit = null;
+        if (shutdownCoordinator != null) {
+            var permitOpt = shutdownCoordinator.tryAcquire();
+            if (permitOpt.isEmpty()) {
+                return Uni.createFrom().failure(Status.UNAVAILABLE
+                    .withDescription("Pipeline runtime is draining for shutdown")
+                    .asRuntimeException());
+            }
+            permit = permitOpt.orElseThrow();
+        }
+        final org.pipelineframework.runtime.PipelineShutdownCoordinator.DrainPermit activePermit = permit;
+        try {
+            Uni<TransitionWorkerResponse> result = executionService.executePortableTransition(envelope)
+                .onItem().transform(this::response)
+                .onFailure().transform(this::toGrpcFailure);
+            return activePermit == null ? result : result.onTermination().invoke(activePermit::close);
+        } catch (RuntimeException | Error failure) {
+            if (activePermit != null) {
+                activePermit.close();
+            }
+            throw failure;
+        }
     }
 
     @Override
@@ -155,7 +177,7 @@ public class GrpcTransitionWorkerService
                 .setPayloadEncoding(GrpcTransitionWorkerProtocol.PAYLOAD_ENCODING)
                 .setResultEnvelope(ByteString.copyFrom(body))
                 .build();
-        } catch (IOException e) {
+        } catch (tools.jackson.core.JacksonException e) {
             throw new IllegalStateException("Failed encoding gRPC transition worker result", e);
         }
     }
@@ -168,7 +190,7 @@ public class GrpcTransitionWorkerService
                 .setPayloadEncoding(GrpcTransitionWorkerProtocol.PAYLOAD_ENCODING)
                 .setCapabilityEnvelope(ByteString.copyFrom(body))
                 .build();
-        } catch (IOException e) {
+        } catch (tools.jackson.core.JacksonException e) {
             throw new IllegalStateException("Failed encoding gRPC transition worker capabilities", e);
         }
     }

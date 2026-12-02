@@ -11,7 +11,7 @@ import java.util.Map;
 import java.util.Objects;
 import java.util.Optional;
 
-import com.fasterxml.jackson.databind.JsonNode;
+import tools.jackson.databind.JsonNode;
 import io.smallrye.mutiny.Uni;
 import io.smallrye.mutiny.infrastructure.Infrastructure;
 import org.pipelineframework.context.PipelineContext;
@@ -228,7 +228,7 @@ public final class CanonicalFunctionHostStep extends ConfigurableStep
             });
             envelope.put("context", context);
             return CanonicalFunctionHostSupport.json().writeValueAsBytes(envelope);
-        } catch (IOException failure) {
+        } catch (tools.jackson.core.JacksonException failure) {
             throw new IllegalStateException("Failed serializing canonical function request for " + spec.stepId(), failure);
         }
     }

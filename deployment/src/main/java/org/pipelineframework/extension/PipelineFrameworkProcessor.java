@@ -16,13 +16,15 @@
 
 package org.pipelineframework.extension;
 
+import io.quarkus.arc.deployment.UnremovableBeanBuildItem;
 import io.quarkus.deployment.annotations.BuildStep;
-import io.quarkus.deployment.builditem.ConfigMappingBuildItem;
 import io.quarkus.deployment.builditem.FeatureBuildItem;
 import io.quarkus.deployment.builditem.IndexDependencyBuildItem;
+import io.quarkus.deployment.builditem.ShutdownListenerBuildItem;
 import org.pipelineframework.command.CommandEffectStoreConfig;
 import org.pipelineframework.orchestrator.PolyglotRuntimeConfig;
 import org.pipelineframework.query.QueryCaptureStoreConfig;
+import org.pipelineframework.runtime.PipelineShutdownListener;
 
 /**
  * The main Quarkus extension processor for the Pipeline Framework.
@@ -48,17 +50,15 @@ public class PipelineFrameworkProcessor {
     }
 
     @BuildStep
-    ConfigMappingBuildItem queryCaptureStoreConfig() {
-        return new ConfigMappingBuildItem(QueryCaptureStoreConfig.class, "pipeline.query.capture-store");
+    ShutdownListenerBuildItem pipelineShutdownListener() {
+        return new ShutdownListenerBuildItem(new PipelineShutdownListener());
     }
 
     @BuildStep
-    ConfigMappingBuildItem commandEffectStoreConfig() {
-        return new ConfigMappingBuildItem(CommandEffectStoreConfig.class, "pipeline.command.effect-store");
-    }
-
-    @BuildStep
-    ConfigMappingBuildItem polyglotRuntimeConfig() {
-        return new ConfigMappingBuildItem(PolyglotRuntimeConfig.class, "pipeline.polyglot");
+    UnremovableBeanBuildItem keepConfigMappingsUnremovable() {
+        return UnremovableBeanBuildItem.beanTypes(
+            QueryCaptureStoreConfig.class,
+            CommandEffectStoreConfig.class,
+            PolyglotRuntimeConfig.class);
     }
 }

@@ -16,7 +16,7 @@ import java.util.concurrent.TimeoutException;
 import java.util.regex.Matcher;
 import java.util.regex.Pattern;
 
-import com.fasterxml.jackson.core.JsonProcessingException;
+import tools.jackson.core.JacksonException;
 import io.grpc.Status;
 import io.grpc.StatusException;
 import io.grpc.StatusRuntimeException;
@@ -84,7 +84,11 @@ final class TransportBoundaryFailureClassifier {
         if (failure instanceof WebApplicationException webFailure && webFailure.getResponse() != null) {
             return classifyHttpStatus(webFailure.getResponse().getStatus());
         }
-        if (failure instanceof JsonProcessingException) {
+        if (failure instanceof tools.jackson.core.exc.JacksonIOException) {
+            // Unwrap Jackson 3 I/O wrapper so underlying socket timeouts and connection errors keep their category.
+            return null;
+        }
+        if (failure instanceof JacksonException) {
             return TransportBoundaryFailureCategory.MALFORMED;
         }
         if (failure instanceof ProcessingException processingFailure) {

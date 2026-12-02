@@ -3,14 +3,13 @@ package org.pipelineframework.extension;
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
-import java.net.URI;
 import java.net.http.HttpClient;
 import java.net.http.HttpRequest;
 import java.net.http.HttpResponse;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import io.quarkus.test.QuarkusExtensionTest;
-import io.quarkus.test.common.http.TestHTTPResource;
+import io.quarkus.vertx.http.HttpServer;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.extension.RegisterExtension;
 import org.junit.jupiter.api.parallel.Isolated;
@@ -31,6 +30,7 @@ class ActivationOperationHttpTest {
     static final QuarkusExtensionTest APPLICATION = new QuarkusExtensionTest()
         .withApplicationRoot(archive -> archive.addClass(Handler.class))
         .overrideConfigKey("quarkus.devservices.enabled", "false")
+        .overrideConfigKey("quarkus.lambda.mock-event-server.enabled", "false")
         .overrideConfigKey("quarkus.http.test-port", "0")
         .overrideConfigKey("pipeline.orchestrator.admin.enabled", "true")
         .overrideConfigKey("pipeline.orchestrator.admin.admin-token", "test-token")
@@ -40,8 +40,8 @@ class ActivationOperationHttpTest {
         .overrideConfigKey("pipeline.orchestrator.releases.storage.root", DIRECTORY.resolve("store").toString())
         .setAfterAllCustomizer(() -> deleteDirectory(DIRECTORY));
 
-    @TestHTTPResource
-    URI base;
+    @Inject
+    HttpServer httpServer;
 
     @Inject
     PipelineOrchestratorConfig config;
@@ -75,14 +75,14 @@ class ActivationOperationHttpTest {
     }
 
     private HttpResponse<String> post(HttpClient client, String path, String body, String token) throws Exception {
-        var builder = HttpRequest.newBuilder(base.resolve(path)).header("Content-Type", "application/json")
+        var builder = HttpRequest.newBuilder(httpServer.getLocalBaseUri().resolve(path)).header("Content-Type", "application/json")
             .POST(HttpRequest.BodyPublishers.ofString(body));
         if (token != null) builder.header("Authorization", "Bearer " + token);
         return client.send(builder.build(), HttpResponse.BodyHandlers.ofString());
     }
 
     private HttpResponse<String> get(HttpClient client, String path, String token) throws Exception {
-        return client.send(HttpRequest.newBuilder(base.resolve(path)).header("Authorization", "Bearer " + token).GET().build(),
+        return client.send(HttpRequest.newBuilder(httpServer.getLocalBaseUri().resolve(path)).header("Authorization", "Bearer " + token).GET().build(),
             HttpResponse.BodyHandlers.ofString());
     }
 

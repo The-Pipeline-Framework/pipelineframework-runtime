@@ -193,7 +193,7 @@ public final class CompiledTransitionBoundaryCodec implements TransitionPayloadC
             org.pipelineframework.type.CanonicalTypeCatalogue.fromCanonicalTypes(contract.canonicalTypes())
                 .validateAndCanonicalize(input, new String(bytes, java.nio.charset.StandardCharsets.UTF_8));
             return ExecutionDurablePayloadResolver.canonicalEnvelope(contract, input, false, bytes);
-        } catch (java.io.IOException failure) {
+        } catch (tools.jackson.core.JacksonException failure) {
             throw new IllegalArgumentException("Execution input is not canonical JSON", failure);
         }
     }

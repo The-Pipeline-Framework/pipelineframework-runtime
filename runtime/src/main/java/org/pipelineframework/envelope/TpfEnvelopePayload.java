@@ -19,7 +19,7 @@ package org.pipelineframework.envelope;
 import java.util.Map;
 import java.util.Objects;
 
-import com.fasterxml.jackson.databind.JsonNode;
+import tools.jackson.databind.JsonNode;
 
 /**
  * Loose payload region inside a strict TPF envelope.

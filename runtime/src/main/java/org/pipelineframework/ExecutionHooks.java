@@ -23,6 +23,7 @@ import io.smallrye.mutiny.subscription.Cancellable;
 import io.smallrye.mutiny.subscription.MultiSubscriber;
 import org.apache.commons.lang3.time.StopWatch;
 import org.jboss.logging.Logger;
+import org.pipelineframework.runtime.PipelineShutdownCoordinator;
 import org.pipelineframework.step.PipelineControlFlowException;
 import org.pipelineframework.telemetry.ApmCompatibilityMetrics;
 import org.pipelineframework.telemetry.PipelineRunContext;
@@ -47,6 +48,9 @@ class ExecutionHooks {
 
   @Inject
   RetryAmplificationTelemetry retryAmplification;
+
+  @Inject
+  PipelineShutdownCoordinator shutdownCoordinator;
 
   private final ScheduledExecutorService killSwitchExecutor = Executors.newSingleThreadScheduledExecutor(
       runnable -> {
@@ -75,9 +79,27 @@ class ExecutionHooks {
       Multi<T> multi,
       StopWatch watch,
       PipelineRunContext runContext) {
+    return attachMultiHooks(multi, watch, runContext, false);
+  }
+
+  <T> Multi<T> attachMultiHooks(
+      Multi<T> multi,
+      StopWatch watch,
+      PipelineRunContext runContext,
+      boolean alreadyAdmitted) {
     Multi<T> guarded = attachRetryAmplificationGuard(multi, runContext);
     long[] startTime = new long[1];
-    return guarded
+    AtomicReference<PipelineShutdownCoordinator.DrainPermit> permitRef = new AtomicReference<>();
+    return Multi.createFrom().deferred(() -> {
+      if (!alreadyAdmitted && shutdownCoordinator != null) {
+        var permit = shutdownCoordinator.tryAcquire();
+        if (permit.isEmpty()) {
+          return Multi.createFrom().failure(new IllegalStateException("Pipeline runtime is draining for shutdown"));
+        }
+        permitRef.set(permit.orElseThrow());
+      }
+      return guarded;
+    })
         .onSubscription().invoke(ignored -> {
           LOG.info("PIPELINE BEGINS processing");
           startTime[0] = System.nanoTime();
@@ -102,7 +124,8 @@ class ExecutionHooks {
               durationNanos);
           ApmCompatibilityMetrics.recordOrchestratorFailure(durationNanos / 1_000_000d);
           LOG.errorf(failure, "❌ PIPELINE FAILED after %s seconds", watch.getTime(TimeUnit.SECONDS));
-        });
+        })
+        .onTermination().invoke(() -> releasePermit(permitRef));
   }
 
   <T> Uni<T> attachUniHooks(Uni<T> uni, StopWatch watch) {
@@ -113,9 +136,22 @@ class ExecutionHooks {
       Uni<T> uni,
       StopWatch watch,
       PipelineRunContext runContext) {
-    Uni<T> guarded = attachRetryAmplificationGuard(uni, runContext);
     long[] startTime = new long[1];
-    return guarded
+    AtomicReference<PipelineShutdownCoordinator.DrainPermit> permitRef = new AtomicReference<>();
+    // Release the shutdown drain permit only once the upstream Uni actually terminates or confirms cancellation,
+    // even when retry amplification guard wraps the stream in an emitter.
+    Uni<T> permitTracked = uni.onTermination().invoke(() -> releasePermit(permitRef));
+    Uni<T> guarded = attachRetryAmplificationGuard(permitTracked, runContext);
+    return Uni.createFrom().deferred(() -> {
+      if (shutdownCoordinator != null) {
+        var permit = shutdownCoordinator.tryAcquire();
+        if (permit.isEmpty()) {
+          return Uni.createFrom().failure(new IllegalStateException("Pipeline runtime is draining for shutdown"));
+        }
+        permitRef.set(permit.orElseThrow());
+      }
+      return guarded;
+    })
         .onSubscription().invoke(ignored -> {
           LOG.info("PIPELINE BEGINS processing");
           startTime[0] = System.nanoTime();
@@ -138,6 +174,13 @@ class ExecutionHooks {
             LOG.errorf(failure, "❌ PIPELINE FAILED after %s seconds", watch.getTime(TimeUnit.SECONDS));
           }
         });
+  }
+
+  private static void releasePermit(AtomicReference<PipelineShutdownCoordinator.DrainPermit> permitRef) {
+    PipelineShutdownCoordinator.DrainPermit permit = permitRef.getAndSet(null);
+    if (permit != null) {
+      permit.close();
+    }
   }
 
   private <T> Multi<T> attachRetryAmplificationGuard(
@@ -206,6 +249,10 @@ class ExecutionHooks {
         ScheduledFuture<?> scheduled = futureRef.get();
         if (scheduled != null) {
           scheduled.cancel(false);
+        }
+        Cancellable active = cancellableRef.get();
+        if (active != null) {
+          active.cancel();
         }
       });
     });

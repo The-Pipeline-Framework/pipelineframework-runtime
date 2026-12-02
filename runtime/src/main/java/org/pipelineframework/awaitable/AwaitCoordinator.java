@@ -13,7 +13,7 @@ import jakarta.enterprise.context.ApplicationScoped;
 import jakarta.enterprise.inject.Instance;
 import jakarta.inject.Inject;
 
-import com.fasterxml.jackson.databind.JsonNode;
+import tools.jackson.databind.JsonNode;
 import io.smallrye.mutiny.Multi;
 import io.smallrye.mutiny.Uni;
 import io.smallrye.mutiny.infrastructure.Infrastructure;
@@ -594,7 +594,7 @@ public class AwaitCoordinator {
         JsonNode body;
         try {
             body = PipelineJson.mapper().readTree(canonicalRequest.payload());
-        } catch (java.io.IOException failure) {
+        } catch (tools.jackson.core.JacksonException failure) {
             return Uni.createFrom().failure(failure);
         }
         String idempotency = deriveIdempotencyKey(descriptor.stepId(), descriptor.idempotencyKeyFields(),
@@ -2354,7 +2354,13 @@ public class AwaitCoordinator {
         for (String field : fields) {
             builder.append(':').append(field).append('=');
             JsonNode value = node == null ? null : node.get(field);
-            builder.append(value == null || value.isNull() ? "<null>" : value.asText());
+            if (value == null || value.isNull()) {
+                builder.append("<null>");
+            } else if (value.isValueNode()) {
+                builder.append(value.asString(""));
+            } else {
+                builder.append(value.toString());
+            }
         }
         return builder.toString();
     }

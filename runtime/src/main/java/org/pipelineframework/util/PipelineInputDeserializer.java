@@ -1,6 +1,6 @@
 package org.pipelineframework.util;
 
-import com.fasterxml.jackson.databind.JsonNode;
+import tools.jackson.databind.JsonNode;
 import java.io.IOException;
 import java.util.ArrayList;
 import java.util.List;
@@ -10,7 +10,7 @@ import jakarta.inject.Inject;
 
 import com.google.protobuf.Message;
 import com.google.protobuf.util.JsonFormat;
-import com.fasterxml.jackson.databind.ObjectMapper;
+import tools.jackson.databind.ObjectMapper;
 import io.smallrye.mutiny.Multi;
 import io.smallrye.mutiny.Uni;
 
@@ -42,8 +42,12 @@ public class PipelineInputDeserializer {
         if (json == null || json.trim().isEmpty()) {
             throw new IllegalArgumentException("JSON input is required.");
         }
-        T value = objectMapper.readValue(json, type);
-        return Uni.createFrom().item(value);
+        try {
+            T value = objectMapper.readValue(json, type);
+            return Uni.createFrom().item(value);
+        } catch (tools.jackson.core.JacksonException e) {
+            throw new IOException("Failed to deserialize JSON input", e);
+        }
     }
 
     /**
@@ -59,10 +63,14 @@ public class PipelineInputDeserializer {
         if (json == null || json.trim().isEmpty()) {
             throw new IllegalArgumentException("JSON input list is required.");
         }
-        List<T> values = objectMapper.readValue(
-            json,
-            objectMapper.getTypeFactory().constructCollectionType(List.class, type));
-        return Multi.createFrom().iterable(values);
+        try {
+            List<T> values = objectMapper.readValue(
+                json,
+                objectMapper.getTypeFactory().constructCollectionType(List.class, type));
+            return Multi.createFrom().iterable(values);
+        } catch (tools.jackson.core.JacksonException e) {
+            throw new IOException("Failed to deserialize JSON input list", e);
+        }
     }
 
     public <T extends Message> Uni<T> uniFromProtoJson(
@@ -75,13 +83,22 @@ public class PipelineInputDeserializer {
         if (json == null || json.trim().isEmpty()) {
             throw new IllegalArgumentException("JSON input list is required.");
         }
-        JsonNode valuesNode = objectMapper.readTree(json);
+        JsonNode valuesNode;
+        try {
+            valuesNode = objectMapper.readTree(json);
+        } catch (tools.jackson.core.JacksonException e) {
+            throw new IOException("Failed to parse JSON input list", e);
+        }
         if (!valuesNode.isArray()) {
             throw new IllegalArgumentException("JSON input list must be an array.");
         }
         List<T> values = new ArrayList<>();
         for (JsonNode valueNode : valuesNode) {
-            values.add(fromProtoJson(objectMapper.writeValueAsString(valueNode), type));
+            try {
+                values.add(fromProtoJson(objectMapper.writeValueAsString(valueNode), type));
+            } catch (tools.jackson.core.JacksonException e) {
+                throw new IOException("Failed to serialize JSON element for protobuf decoding", e);
+            }
         }
         return Multi.createFrom().iterable(values);
     }

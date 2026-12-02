@@ -27,8 +27,8 @@ import java.util.ArrayList;
 import java.util.List;
 import java.util.Objects;
 
-import com.fasterxml.jackson.databind.JsonNode;
-import com.fasterxml.jackson.databind.ObjectMapper;
+import tools.jackson.databind.JsonNode;
+import tools.jackson.databind.ObjectMapper;
 import com.google.protobuf.BytesValue;
 import com.google.protobuf.InvalidProtocolBufferException;
 import com.google.rpc.Code;
@@ -71,7 +71,10 @@ public final class HttpRemoteFunctionInvokeAdapter<I, O> implements FunctionInvo
                 .connectTimeout(DEFAULT_TIMEOUT)
                 .followRedirects(HttpClient.Redirect.NORMAL)
                 .build(),
-            new ObjectMapper().findAndRegisterModules());
+            tools.jackson.databind.json.JsonMapper.builder()
+                .enable(tools.jackson.databind.DeserializationFeature.FAIL_ON_UNKNOWN_PROPERTIES)
+                .findAndAddModules()
+                .build());
     }
 
     HttpRemoteFunctionInvokeAdapter(HttpClient httpClient, ObjectMapper objectMapper) {
@@ -125,7 +128,7 @@ public final class HttpRemoteFunctionInvokeAdapter<I, O> implements FunctionInvo
                 throw new IllegalStateException("Remote function invocation was interrupted", e);
             } catch (IllegalArgumentException e) {
                 throw new IllegalStateException("Malformed target URL for remote function invocation", e);
-            } catch (IOException e) {
+            } catch (IOException | tools.jackson.core.JacksonException e) {
                 throw new IllegalStateException("Failed to parse remote function response", e);
             }
         }).runSubscriptionOn(Infrastructure.getDefaultExecutor());
@@ -152,7 +155,7 @@ public final class HttpRemoteFunctionInvokeAdapter<I, O> implements FunctionInvo
                 throw new IllegalStateException("Remote function invocation was interrupted", e);
             } catch (IllegalArgumentException e) {
                 throw new IllegalStateException("Malformed target URL for remote function invocation", e);
-            } catch (IOException e) {
+            } catch (IOException | tools.jackson.core.JacksonException e) {
                 throw new IllegalStateException("Failed to parse remote function response", e);
             }
         }).runSubscriptionOn(Infrastructure.getDefaultExecutor());

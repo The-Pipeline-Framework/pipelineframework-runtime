@@ -98,7 +98,7 @@ final class ControlPlaneChecks {
         Object normalized;
         try {
             normalized = PipelineJson.mapper().convertValue(value, Object.class);
-        } catch (IllegalArgumentException failure) {
+        } catch (IllegalArgumentException | tools.jackson.core.JacksonException failure) {
             throw unsupportedPayload(value, failure);
         }
         if (normalized == value) {

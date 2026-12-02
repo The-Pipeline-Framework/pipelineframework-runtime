@@ -26,7 +26,7 @@ import java.util.Optional;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.atomic.AtomicBoolean;
 
-import com.fasterxml.jackson.databind.JsonNode;
+import tools.jackson.databind.JsonNode;
 import org.pipelineframework.orchestrator.TransitionWorkerSignature;
 import org.reactivestreams.Publisher;
 import org.slf4j.Logger;
@@ -806,9 +806,9 @@ public final class TpfHostWebHandler {
             return Map.of();
         }
         Map<String, String> map = new LinkedHashMap<>();
-        node.fields().forEachRemaining(entry -> {
+        node.properties().forEach(entry -> {
             if (entry.getValue() != null && !entry.getValue().isNull()) {
-                map.put(entry.getKey(), entry.getValue().asText());
+                map.put(entry.getKey(), entry.getValue().asString(""));
             }
         });
         return Map.copyOf(map);
@@ -819,7 +819,7 @@ public final class TpfHostWebHandler {
         if (child == null || child.isNull()) {
             return Optional.empty();
         }
-        String text = child.asText("");
+        String text = child.asString("");
         return text.isBlank() ? Optional.empty() : Optional.of(text);
     }
 

@@ -1,27 +1,28 @@
 package org.pipelineframework.orchestrator;
 
 import com.fasterxml.jackson.annotation.JsonTypeInfo;
-import com.fasterxml.jackson.core.JsonGenerator;
-import com.fasterxml.jackson.core.JsonParser;
-import com.fasterxml.jackson.core.JsonToken;
-import com.fasterxml.jackson.core.type.WritableTypeId;
-import com.fasterxml.jackson.databind.BeanProperty;
-import com.fasterxml.jackson.databind.DeserializationConfig;
-import com.fasterxml.jackson.databind.DeserializationContext;
-import com.fasterxml.jackson.databind.JavaType;
-import com.fasterxml.jackson.databind.JsonMappingException;
-import com.fasterxml.jackson.databind.JsonNode;
-import com.fasterxml.jackson.databind.ObjectMapper;
-import com.fasterxml.jackson.databind.SerializationConfig;
-import com.fasterxml.jackson.databind.cfg.MapperConfig;
-import com.fasterxml.jackson.databind.introspect.AnnotatedClass;
-import com.fasterxml.jackson.databind.introspect.NopAnnotationIntrospector;
-import com.fasterxml.jackson.databind.jsontype.NamedType;
-import com.fasterxml.jackson.databind.jsontype.TypeDeserializer;
-import com.fasterxml.jackson.databind.jsontype.TypeIdResolver;
-import com.fasterxml.jackson.databind.jsontype.TypeResolverBuilder;
-import com.fasterxml.jackson.databind.jsontype.TypeSerializer;
-import com.fasterxml.jackson.databind.jsontype.impl.StdTypeResolverBuilder;
+import tools.jackson.core.JsonGenerator;
+import tools.jackson.core.JsonParser;
+import tools.jackson.core.JsonToken;
+import tools.jackson.core.StreamReadFeature;
+import tools.jackson.core.type.WritableTypeId;
+import tools.jackson.databind.BeanProperty;
+import tools.jackson.databind.DatabindException;
+import tools.jackson.databind.DeserializationContext;
+import tools.jackson.databind.JavaType;
+import tools.jackson.databind.JsonNode;
+import tools.jackson.databind.ObjectMapper;
+import tools.jackson.databind.SerializationContext;
+import tools.jackson.databind.cfg.MapperConfig;
+import tools.jackson.databind.introspect.Annotated;
+import tools.jackson.databind.introspect.AnnotatedClass;
+import tools.jackson.databind.introspect.NopAnnotationIntrospector;
+import tools.jackson.databind.jsontype.NamedType;
+import tools.jackson.databind.jsontype.TypeDeserializer;
+import tools.jackson.databind.jsontype.TypeIdResolver;
+import tools.jackson.databind.jsontype.TypeSerializer;
+import tools.jackson.databind.jsontype.impl.StdTypeResolverBuilder;
+import tools.jackson.databind.module.SimpleModule;
 import java.io.IOException;
 import java.lang.invoke.MethodHandle;
 import java.lang.invoke.MethodHandles;
@@ -34,6 +35,11 @@ import org.pipelineframework.config.pipeline.PipelineJson;
 
 /** Codec-local polymorphism: Jackson owns object/container traversal, declared sealed types own case admission. */
 final class CanonicalUnionJson {
+    private static final JsonTypeInfo.Value SEALED_UNION_TYPE_INFO = JsonTypeInfo.Value.construct(
+        JsonTypeInfo.Id.CUSTOM, JsonTypeInfo.As.WRAPPER_OBJECT, "case", null, false, null);
+    private static final JsonTypeInfo.Value NO_TYPE_INFO = JsonTypeInfo.Value.construct(
+        JsonTypeInfo.Id.NONE, null, null, null, false, null);
+
     private CanonicalUnionJson() {
     }
 
@@ -47,31 +53,47 @@ final class CanonicalUnionJson {
 
     static ObjectMapper mapper(Map<String, Map<String, Object>> definitions, Optional<String> canonicalIdentity) {
         Map<String, Map<String, Object>> selectedDefinitions = reachableDefinitions(definitions, canonicalIdentity);
-        ObjectMapper mapper = PipelineJson.mapper().copy();
-        mapper.enable(JsonParser.Feature.STRICT_DUPLICATE_DETECTION);
-        mapper.registerModule(new com.fasterxml.jackson.databind.module.SimpleModule("durable-canonical-unions") {
-            @Override
-            public void setupModule(SetupContext context) {
-                super.setupModule(context);
-                context.insertAnnotationIntrospector(new NopAnnotationIntrospector() {
+        return PipelineJson.rebuild()
+            .enable(StreamReadFeature.STRICT_DUPLICATE_DETECTION)
+            .addModule(new SimpleModule("durable-canonical-unions") {
                 @Override
-                public TypeResolverBuilder<?> findTypeResolver(
-                    MapperConfig<?> config, AnnotatedClass annotated, JavaType baseType
-                ) {
-                    // Presence has its own published serializer and is not a canonical union case envelope.
-                    if (baseType.getRawClass() == org.pipelineframework.type.CanonicalFieldValue.class) {
-                        return super.findTypeResolver(config, annotated, baseType);
-                    }
-                    if (baseType.getRawClass().isSealed() && !baseType.getRawClass().isEnum()) {
-                        return new UnionResolver(selectedDefinitions);
-                    }
-                    // Canonical concrete values must not inherit application Jackson type envelopes.
-                    return StdTypeResolverBuilder.noTypeInfoBuilder();
+                public void setupModule(SetupContext context) {
+                    super.setupModule(context);
+                    context.insertAnnotationIntrospector(new NopAnnotationIntrospector() {
+                        @Override
+                        public JsonTypeInfo.Value findPolymorphicTypeInfo(MapperConfig<?> config, Annotated annotated) {
+                            if (!(annotated instanceof AnnotatedClass ac)) {
+                                return super.findPolymorphicTypeInfo(config, annotated);
+                            }
+                            Class<?> raw = ac.getRawType();
+                            if (raw == org.pipelineframework.type.CanonicalFieldValue.class) {
+                                return super.findPolymorphicTypeInfo(config, annotated);
+                            }
+                            if (raw.isSealed() && !raw.isEnum()) {
+                                return SEALED_UNION_TYPE_INFO;
+                            }
+                            // Canonical concrete values must not inherit application Jackson type envelopes.
+                            return NO_TYPE_INFO;
+                        }
+
+                        @Override
+                        public Object findTypeResolverBuilder(MapperConfig<?> config, Annotated annotated) {
+                            if (!(annotated instanceof AnnotatedClass ac)) {
+                                return super.findTypeResolverBuilder(config, annotated);
+                            }
+                            Class<?> raw = ac.getRawType();
+                            if (raw == org.pipelineframework.type.CanonicalFieldValue.class) {
+                                return super.findTypeResolverBuilder(config, annotated);
+                            }
+                            if (raw.isSealed() && !raw.isEnum()) {
+                                return new UnionResolver(selectedDefinitions);
+                            }
+                            return null;
+                        }
+                    });
                 }
-                });
-            }
-        });
-        return mapper;
+            })
+            .build();
     }
 
     private static Map<String, Map<String, Object>> reachableDefinitions(
@@ -195,14 +217,14 @@ final class CanonicalUnionJson {
         }
         @Override
         public TypeSerializer buildTypeSerializer(
-            SerializationConfig config, JavaType baseType, Collection<NamedType> subtypes
+            SerializationContext ctxt, JavaType baseType, Collection<NamedType> subtypes
         ) {
             return new UnionSerializer(Union.of(baseType, definitions));
         }
 
         @Override
         public TypeDeserializer buildTypeDeserializer(
-            DeserializationConfig config, JavaType baseType, Collection<NamedType> subtypes
+            DeserializationContext ctxt, JavaType baseType, Collection<NamedType> subtypes
         ) {
             return new UnionDeserializer(Union.of(baseType, definitions));
         }
@@ -215,32 +237,36 @@ final class CanonicalUnionJson {
             this.union = union;
         }
 
-        @Override public TypeSerializer forProperty(BeanProperty property) { return this; }
+        @Override public TypeSerializer forProperty(SerializationContext ctxt, BeanProperty property) { return this; }
         @Override public JsonTypeInfo.As getTypeInclusion() { return JsonTypeInfo.As.WRAPPER_OBJECT; }
         @Override public String getPropertyName() { return "case"; }
         @Override public TypeIdResolver getTypeIdResolver() { return null; }
 
         @Override
-        public WritableTypeId writeTypePrefix(JsonGenerator generator, WritableTypeId id) throws IOException {
+        public WritableTypeId writeTypePrefix(JsonGenerator generator, SerializationContext ctxt, WritableTypeId id) {
             Object value = id.forValue;
             String caseName = value.getClass().getSimpleName();
             if (union.cases().get(caseName) != value.getClass()) {
-                throw JsonMappingException.from(generator, "Undeclared canonical union case for " + union.type());
+                throw DatabindException.from(generator, "Undeclared canonical union case for " + union.type());
             }
-            generator.writeStartObject();
-            generator.writeStringField("discriminator", union.discriminator(value));
-            generator.writeStringField("case", caseName);
-            generator.writeFieldName("value");
-            if (id.valueShape == JsonToken.START_OBJECT) {
-                generator.writeStartObject(value);
-            } else if (id.valueShape == JsonToken.START_ARRAY) {
-                generator.writeStartArray(value);
+            try {
+                generator.writeStartObject();
+                generator.writeStringProperty("discriminator", union.discriminator(value));
+                generator.writeStringProperty("case", caseName);
+                generator.writeName("value");
+                if (id.valueShape == JsonToken.START_OBJECT) {
+                    generator.writeStartObject(value);
+                } else if (id.valueShape == JsonToken.START_ARRAY) {
+                    generator.writeStartArray(value);
+                }
+                return id;
+            } catch (IOException e) {
+                throw DatabindException.from(generator, "Failed writing canonical union prefix", e);
             }
-            return id;
         }
 
         @Override
-        public WritableTypeId writeTypeSuffix(JsonGenerator generator, WritableTypeId id) throws IOException {
+        public WritableTypeId writeTypeSuffix(JsonGenerator generator, SerializationContext ctxt, WritableTypeId id) {
             if (id.valueShape == JsonToken.START_OBJECT) {
                 generator.writeEndObject();
             } else if (id.valueShape == JsonToken.START_ARRAY) {
@@ -263,41 +289,41 @@ final class CanonicalUnionJson {
         @Override public String getPropertyName() { return "case"; }
         @Override public TypeIdResolver getTypeIdResolver() { return null; }
         @Override public Class<?> getDefaultImpl() { return null; }
-        @Override public Object deserializeTypedFromObject(JsonParser p, DeserializationContext c) throws IOException {
+        @Override public Object deserializeTypedFromObject(JsonParser p, DeserializationContext c) {
             return deserializeTypedFromAny(p, c);
         }
-        @Override public Object deserializeTypedFromArray(JsonParser p, DeserializationContext c) throws IOException {
+        @Override public Object deserializeTypedFromArray(JsonParser p, DeserializationContext c) {
             return deserializeTypedFromAny(p, c);
         }
-        @Override public Object deserializeTypedFromScalar(JsonParser p, DeserializationContext c) throws IOException {
+        @Override public Object deserializeTypedFromScalar(JsonParser p, DeserializationContext c) {
             return deserializeTypedFromAny(p, c);
         }
 
         @Override
-        public Object deserializeTypedFromAny(JsonParser parser, DeserializationContext context) throws IOException {
-            JsonNode envelope = parser.readValueAsTree();
+        public Object deserializeTypedFromAny(JsonParser parser, DeserializationContext context) {
+            JsonNode envelope = context.readTree(parser);
             JsonNode caseNode = envelope.get("case");
             JsonNode discriminator = envelope.get("discriminator");
             JsonNode valueNode = envelope.get("value");
-            if (!envelope.isObject() || envelope.size() != 3 || caseNode == null || !caseNode.isTextual()
-                || discriminator == null || !discriminator.isTextual() || valueNode == null || valueNode.isNull()) {
-                throw JsonMappingException.from(parser, "Malformed canonical union durable payload for " + union.type());
+            if (!envelope.isObject() || envelope.size() != 3 || caseNode == null || !caseNode.isString()
+                || discriminator == null || !discriminator.isString() || valueNode == null || valueNode.isNull()) {
+                throw DatabindException.from(parser, "Malformed canonical union durable payload for " + union.type());
             }
-            Class<?> candidate = union.cases().get(caseNode.textValue());
+            Class<?> candidate = union.cases().get(caseNode.stringValue());
             if (candidate == null) {
-                throw JsonMappingException.from(parser, "Unknown canonical union case '" + caseNode.textValue()
+                throw DatabindException.from(parser, "Unknown canonical union case '" + caseNode.stringValue()
                     + "' for " + union.type());
             }
             JavaType caseType = context.getTypeFactory().constructSpecializedType(union.type(), candidate);
-            Object value;
-            try (JsonParser valueParser = valueNode.traverse(parser.getCodec())) {
-                valueParser.nextToken();
-                value = context.readValue(valueParser, caseType);
-            }
-            if (value == null || value.getClass() != candidate
-                || !(discriminator.textValue().equals(union.discriminator(value))
-                    || discriminator.textValue().equals(union.legacyDiscriminator(value)))) {
-                throw JsonMappingException.from(parser, "Canonical union discriminator mismatch for " + union.type());
+            Object value = context.readTreeAsValue(valueNode, caseType);
+            try {
+                if (value == null || value.getClass() != candidate
+                    || !(discriminator.stringValue().equals(union.discriminator(value))
+                        || discriminator.stringValue().equals(union.legacyDiscriminator(value)))) {
+                    throw DatabindException.from(parser, "Canonical union discriminator mismatch for " + union.type());
+                }
+            } catch (IOException e) {
+                throw DatabindException.from(parser, "Failed validating canonical union discriminator", e);
             }
             return value;
         }

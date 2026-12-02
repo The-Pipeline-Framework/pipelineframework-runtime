@@ -115,7 +115,7 @@ record ExecutionResultView(ExecutionRecord<Object, Object> record) {
     }
     try {
       return PipelineJson.mapper().convertValue(result, outputType);
-    } catch (IllegalArgumentException e) {
+    } catch (IllegalArgumentException | tools.jackson.core.JacksonException e) {
       throw new IllegalStateException(
           "Failed to coerce stored result from "
               + result.getClass().getName()

@@ -1,5 +1,7 @@
 package org.pipelineframework.orchestrator.dto;
 
+import com.fasterxml.jackson.annotation.JsonCreator;
+import com.fasterxml.jackson.annotation.JsonProperty;
 import org.pipelineframework.orchestrator.ExecutionInputShape;
 import org.pipelineframework.orchestrator.SerializedTransitionPayload;
 
@@ -29,5 +31,21 @@ public record HostedExecutionSubmitRequest(
         if (inputPayload == null) {
             throw new IllegalArgumentException("inputPayload must not be null");
         }
+    }
+
+    @JsonCreator(mode = JsonCreator.Mode.PROPERTIES)
+    public static HostedExecutionSubmitRequest fromJson(
+        @JsonProperty("pipelineId") String pipelineId,
+        @JsonProperty("inputShape") ExecutionInputShape inputShape,
+        @JsonProperty("inputPayload") SerializedTransitionPayload inputPayload,
+        @JsonProperty("idempotencyKey") String idempotencyKey,
+        @JsonProperty("outputStreaming") Boolean outputStreaming
+    ) {
+        return new HostedExecutionSubmitRequest(
+            pipelineId,
+            inputShape,
+            inputPayload,
+            idempotencyKey,
+            Boolean.TRUE.equals(outputStreaming));
     }
 }

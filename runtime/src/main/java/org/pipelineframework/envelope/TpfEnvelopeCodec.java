@@ -21,9 +21,9 @@ import java.util.Base64;
 import java.util.Map;
 import java.util.Objects;
 
-import com.fasterxml.jackson.databind.JsonNode;
-import com.fasterxml.jackson.databind.ObjectMapper;
-import com.fasterxml.jackson.databind.node.ObjectNode;
+import tools.jackson.databind.JsonNode;
+import tools.jackson.databind.ObjectMapper;
+import tools.jackson.databind.node.ObjectNode;
 import org.pipelineframework.config.pipeline.PipelineJson;
 
 /**
@@ -86,7 +86,7 @@ public final class TpfEnvelopeCodec {
         Objects.requireNonNull(envelope, "envelope must not be null");
         try {
             return mapper.writeValueAsBytes(envelope);
-        } catch (IOException e) {
+        } catch (tools.jackson.core.JacksonException e) {
             throw new IllegalStateException("Failed to encode TPF envelope", e);
         }
     }
@@ -95,7 +95,7 @@ public final class TpfEnvelopeCodec {
         Objects.requireNonNull(envelope, "envelope must not be null");
         try {
             return mapper.writeValueAsString(envelope);
-        } catch (IOException e) {
+        } catch (tools.jackson.core.JacksonException e) {
             throw new IllegalStateException("Failed to encode TPF envelope", e);
         }
     }
@@ -104,7 +104,7 @@ public final class TpfEnvelopeCodec {
         Objects.requireNonNull(body, "body must not be null");
         try {
             return mapper.readValue(body, TpfEnvelope.class);
-        } catch (IOException e) {
+        } catch (tools.jackson.core.JacksonException e) {
             throw new IllegalStateException("Failed to decode TPF envelope", e);
         }
     }
@@ -113,7 +113,7 @@ public final class TpfEnvelopeCodec {
         Objects.requireNonNull(body, "body must not be null");
         try {
             return mapper.readValue(body, TpfEnvelope.class);
-        } catch (IOException e) {
+        } catch (tools.jackson.core.JacksonException e) {
             throw new IllegalStateException("Failed to decode TPF envelope", e);
         }
     }
@@ -126,7 +126,7 @@ public final class TpfEnvelopeCodec {
         }
         try {
             return mapper.treeToValue(payload.data(), targetType);
-        } catch (IOException e) {
+        } catch (tools.jackson.core.JacksonException e) {
             throw new IllegalStateException("Failed to decode TPF envelope JSON payload as " + targetType.getName(), e);
         }
     }
@@ -150,7 +150,7 @@ public final class TpfEnvelopeCodec {
         }
         try {
             return mapper.treeToValue(payload.data(), TpfPayloadRef.class);
-        } catch (IOException e) {
+        } catch (tools.jackson.core.JacksonException e) {
             throw new IllegalStateException("Failed to decode TPF envelope reference payload", e);
         }
     }

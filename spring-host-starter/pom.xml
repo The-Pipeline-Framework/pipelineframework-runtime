@@ -61,16 +61,8 @@
             <artifactId>spring-boot-starter-webflux</artifactId>
         </dependency>
         <dependency>
-            <groupId>com.fasterxml.jackson.core</groupId>
+            <groupId>tools.jackson.core</groupId>
             <artifactId>jackson-databind</artifactId>
-        </dependency>
-        <dependency>
-            <groupId>com.fasterxml.jackson.datatype</groupId>
-            <artifactId>jackson-datatype-jdk8</artifactId>
-        </dependency>
-        <dependency>
-            <groupId>com.fasterxml.jackson.datatype</groupId>
-            <artifactId>jackson-datatype-jsr310</artifactId>
         </dependency>
         <dependency>
             <groupId>org.springframework.boot</groupId>
@@ -104,6 +96,7 @@
                                         <exclude>io.quarkus:*</exclude>
                                         <exclude>io.vertx:*</exclude>
                                         <exclude>io.smallrye.reactive:*</exclude>
+                                        <exclude>jakarta.cdi:*</exclude>
                                         <exclude>jakarta.enterprise:*</exclude>
                                         <exclude>javax.enterprise:*</exclude>
                                         <exclude>jakarta.ws.rs:*</exclude>

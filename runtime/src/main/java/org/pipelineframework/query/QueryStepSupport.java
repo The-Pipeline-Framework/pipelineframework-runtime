@@ -19,8 +19,8 @@ import jakarta.enterprise.context.ApplicationScoped;
 import jakarta.enterprise.inject.Instance;
 import jakarta.inject.Inject;
 
-import com.fasterxml.jackson.databind.JsonNode;
-import com.fasterxml.jackson.databind.ObjectMapper;
+import tools.jackson.databind.JsonNode;
+import tools.jackson.databind.ObjectMapper;
 import io.smallrye.mutiny.Multi;
 import io.smallrye.mutiny.Uni;
 import org.pipelineframework.connector.ConnectorBindingRegistry;
@@ -837,7 +837,7 @@ public class QueryStepSupport {
     }
 
     private <O> O decodeStreamingCapture(StreamingQueryCaptureItem item, Class<O> outputType) {
-        if (!outputType.getName().equals(item.outputType())) {
+        if (!matchesCapturedOutputType(outputType, item.outputType())) {
             throw new QueryCaptureStoreException(
                 "Streaming Query capture item " + item.ordinal() + " has type " + item.outputType()
                     + " but step expected " + outputType.getName());
@@ -981,7 +981,7 @@ public class QueryStepSupport {
         if (record.status() == QueryCaptureStatus.NOT_FOUND) {
             return Uni.createFrom().failure(new QueryNotFoundException(record.outcomeCode()));
         }
-        if (!outputType.getName().equals(record.outputType())) {
+        if (!matchesCapturedOutputType(outputType, record.outputType())) {
             return Uni.createFrom().failure(new QueryCaptureStoreException(
                 "Captured query output for key '" + record.captureKey()
                     + "' has type " + record.outputType()
@@ -996,12 +996,30 @@ public class QueryStepSupport {
         }
     }
 
+    private static boolean matchesCapturedOutputType(Class<?> expectedType, String storedTypeName) {
+        if (expectedType.getName().equals(storedTypeName)) {
+            return true;
+        }
+        if (storedTypeName == null) {
+            return false;
+        }
+        if (expectedType == JsonNode.class && "com.fasterxml.jackson.databind.JsonNode".equals(storedTypeName)) {
+            return true;
+        }
+        if (expectedType.getName().startsWith("tools.jackson.databind.node.")
+            && storedTypeName.startsWith("com.fasterxml.jackson.databind.node.")) {
+            return expectedType.getName().substring("tools.jackson.databind.node.".length())
+                .equals(storedTypeName.substring("com.fasterxml.jackson.databind.node.".length()));
+        }
+        return false;
+    }
+
     private Object normalizedKeyInput(Object input, List<String> keyFields) {
         if (keyFields == null || keyFields.isEmpty()) {
             return json.valueToTree(input);
         }
         JsonNode root = json.valueToTree(input);
-        com.fasterxml.jackson.databind.node.ObjectNode node = json.createObjectNode();
+        tools.jackson.databind.node.ObjectNode node = json.createObjectNode();
         for (String field : keyFields) {
             JsonNode value = root.path(field);
             node.set(field, value.isMissingNode() ? json.nullNode() : value);

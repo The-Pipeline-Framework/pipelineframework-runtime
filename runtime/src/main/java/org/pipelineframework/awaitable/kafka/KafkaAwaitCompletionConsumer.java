@@ -20,6 +20,7 @@ import org.pipelineframework.awaitable.AwaitCompletionResult;
 import org.pipelineframework.PipelineExecutionService;
 import org.jboss.logging.Logger;
 import org.pipelineframework.config.pipeline.PipelineJson;
+import org.pipelineframework.runtime.PipelineShutdownCoordinator;
 
 /**
  * SmallRye Reactive Messaging consumer that admits Kafka await completions.
@@ -38,6 +39,9 @@ public class KafkaAwaitCompletionConsumer {
 
     @Inject
     AwaitTelemetry awaitTelemetry = AwaitTelemetry.disabled();
+
+    @Inject
+    PipelineShutdownCoordinator shutdownCoordinator;
     Duration notFoundRetryDelay = DEFAULT_NOT_FOUND_RETRY_DELAY;
     int notFoundRetryAttempts = DEFAULT_NOT_FOUND_RETRY_ATTEMPTS;
 
@@ -61,7 +65,16 @@ public class KafkaAwaitCompletionConsumer {
     @Incoming(INCOMING_CHANNEL)
     public CompletionStage<Void> consume(Message<String> message) {
         Objects.requireNonNull(message, "message must not be null");
-        return Uni.createFrom().item(() -> parseEnvelope(message.getPayload()))
+        PipelineShutdownCoordinator.DrainPermit permit = null;
+        if (shutdownCoordinator != null) {
+            var acquired = shutdownCoordinator.tryAcquire();
+            if (acquired.isEmpty()) {
+                return message.nack(new IllegalStateException("Pipeline runtime is draining for shutdown"));
+            }
+            permit = acquired.orElseThrow();
+        }
+        PipelineShutdownCoordinator.DrainPermit activePermit = permit;
+        CompletionStage<Void> result = Uni.createFrom().item(() -> parseEnvelope(message.getPayload()))
             .runSubscriptionOn(Infrastructure.getDefaultExecutor())
             .onItem().transformToUni(this::admitCompletion)
             .replaceWithVoid()
@@ -83,6 +96,10 @@ public class KafkaAwaitCompletionConsumer {
                 }
                 return message.nack(failure);
             });
+        if (activePermit == null) {
+            return result;
+        }
+        return result.whenComplete((ignored, err) -> activePermit.close());
     }
 
     private Uni<AwaitCompletionResult> admitCompletion(KafkaAwaitCompletionEnvelope envelope) {

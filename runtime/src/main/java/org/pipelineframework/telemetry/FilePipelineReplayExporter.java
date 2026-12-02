@@ -328,8 +328,9 @@ public class FilePipelineReplayExporter implements PipelineReplayExporter, AutoC
                 runState.runParameters(),
                 PipelineReplayTopologyAugmenter.augment(runState.topology(), eventsSnapshot),
                 eventsSnapshot);
-            String json = PipelineJson.mapper()
-                .setSerializationInclusion(JsonInclude.Include.NON_NULL)
+            String json = PipelineJson.rebuild()
+                .changeDefaultPropertyInclusion(v -> v.withValueInclusion(JsonInclude.Include.NON_NULL))
+                .build()
                 .writerWithDefaultPrettyPrinter()
                 .writeValueAsString(document);
             Files.writeString(outputFile, json + System.lineSeparator(), StandardCharsets.UTF_8);

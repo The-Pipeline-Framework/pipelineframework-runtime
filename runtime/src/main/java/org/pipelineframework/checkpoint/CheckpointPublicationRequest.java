@@ -1,6 +1,6 @@
 package org.pipelineframework.checkpoint;
 
-import com.fasterxml.jackson.databind.JsonNode;
+import tools.jackson.databind.JsonNode;
 
 /**
  * Generic checkpoint publication admission request.

@@ -6,8 +6,8 @@ import java.util.Map;
 import java.util.Objects;
 import java.util.Optional;
 
-import com.fasterxml.jackson.databind.JsonNode;
-import com.fasterxml.jackson.databind.ObjectMapper;
+import tools.jackson.databind.JsonNode;
+import tools.jackson.databind.ObjectMapper;
 import io.smallrye.mutiny.Uni;
 import jakarta.enterprise.context.ApplicationScoped;
 import jakarta.enterprise.inject.Instance;
@@ -258,8 +258,7 @@ public final class OperationDispatchSupport {
     private JsonNode sorted(JsonNode value) {
         if (value.isObject()) {
             var result = json.createObjectNode();
-            var names = new ArrayList<String>();
-            value.fieldNames().forEachRemaining(names::add);
+            var names = new ArrayList<>(value.propertyNames());
             names.stream().sorted().forEach(name -> result.set(name, sorted(value.get(name))));
             return result;
         }

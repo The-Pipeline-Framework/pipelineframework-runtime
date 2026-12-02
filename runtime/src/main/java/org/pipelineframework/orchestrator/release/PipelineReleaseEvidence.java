@@ -36,7 +36,7 @@ public record PipelineReleaseEvidence(
     private static String fingerprint(Snapshot snapshot) {
         try {
             byte[] bytes = PipelineJson.mapper().writer()
-                .with(com.fasterxml.jackson.databind.SerializationFeature.ORDER_MAP_ENTRIES_BY_KEYS)
+                .with(tools.jackson.databind.SerializationFeature.ORDER_MAP_ENTRIES_BY_KEYS)
                 .writeValueAsBytes(snapshot);
             return HexFormat.of().formatHex(MessageDigest.getInstance("SHA-256").digest(bytes));
         } catch (Exception failure) {

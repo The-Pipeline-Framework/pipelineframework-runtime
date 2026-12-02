@@ -24,9 +24,11 @@ import org.eclipse.microprofile.health.HealthCheckResponse;
 import org.eclipse.microprofile.health.HealthCheckResponseBuilder;
 import org.eclipse.microprofile.health.Readiness;
 import org.pipelineframework.PipelineExecutionService;
+import org.pipelineframework.runtime.PipelineShutdownCoordinator;
 
 /**
- * Readiness check that reports UP only after startup dependency health checks pass.
+ * Readiness check that reports UP only after startup dependency health checks pass
+ * and while the runtime is not draining for graceful shutdown.
  */
 @Readiness
 @ApplicationScoped
@@ -41,12 +43,21 @@ public class PipelineReadinessCheck implements HealthCheck {
   @Inject
   PipelineExecutionService pipelineExecutionService;
 
+  @Inject
+  PipelineShutdownCoordinator shutdownCoordinator;
+
   @Override
   public HealthCheckResponse call() {
+    HealthCheckResponseBuilder builder = HealthCheckResponse.named("pipeline-dependencies");
+    if (shutdownCoordinator != null && shutdownCoordinator.isDraining()) {
+      builder.withData("state", "DRAINING");
+      builder.withData("draining", true);
+      builder.withData("inFlight", shutdownCoordinator.inFlightCount());
+      return builder.down().build();
+    }
     PipelineExecutionService.StartupHealthState state =
         pipelineExecutionService.getStartupHealthState();
     boolean ready = state == PipelineExecutionService.StartupHealthState.HEALTHY;
-    HealthCheckResponseBuilder builder = HealthCheckResponse.named("pipeline-dependencies");
     builder.withData("state", state.name());
     String error = pipelineExecutionService.getStartupHealthError();
     if (error != null && !error.isBlank()) {

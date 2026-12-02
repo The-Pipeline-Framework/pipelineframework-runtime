@@ -1,6 +1,8 @@
 package org.pipelineframework.deployment.release;
 
-import com.fasterxml.jackson.databind.ObjectMapper;
+import tools.jackson.core.JacksonException;
+import tools.jackson.databind.ObjectMapper;
+import tools.jackson.databind.json.JsonMapper;
 import java.io.ByteArrayInputStream;
 import java.io.IOException;
 import java.net.URI;
@@ -28,7 +30,7 @@ import org.pipelineframework.orchestrator.release.PipelineReleaseArtifactUri;
 public final class OciArtifactResolverProvider implements ArtifactResolverProvider<OciResolverConfiguration> {
     private static final Duration REQUEST_TIMEOUT = Duration.ofSeconds(30);
     private static final int BODY_LIMIT = 4 * 1024 * 1024;
-    private static final ObjectMapper JSON = new ObjectMapper();
+    private static final ObjectMapper JSON = JsonMapper.builder().build();
     private static final Pattern CHALLENGE_PARAMETER =
         Pattern.compile("\\s*([a-zA-Z]+)\\s*=\\s*\"([^\"\\r\\n]*)\"\\s*(?:,|$)");
     private static final String ACCEPT = String.join(", ",
@@ -139,10 +141,10 @@ public final class OciArtifactResolverProvider implements ArtifactResolverProvid
             }
             var json = JSON.readTree(response.body());
             if (json == null) throw new IOException("Empty OCI token response");
-            String token = json.path("token").asText(json.path("access_token").asText(""));
+            String token = json.path("token").asString(json.path("access_token").asString(""));
             if (token.isBlank() || !token.matches("[A-Za-z0-9._~+/=-]+")) throw new IOException("OCI token response did not contain a token");
             return new Credential.Bearer(token);
-        } catch (IllegalArgumentException e) {
+        } catch (IllegalArgumentException | JacksonException e) {
             throw new IOException("Invalid OCI token challenge or response", e);
         }
     }

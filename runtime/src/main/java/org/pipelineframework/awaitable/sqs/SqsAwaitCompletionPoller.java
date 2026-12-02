@@ -25,6 +25,7 @@ import org.jboss.logging.Logger;
 import org.pipelineframework.orchestrator.PipelineOrchestratorConfig;
 import org.pipelineframework.orchestrator.SqsInboundMessage;
 import org.pipelineframework.orchestrator.SqsMessageDisposition;
+import org.pipelineframework.runtime.PipelineShutdownCoordinator;
 import software.amazon.awssdk.http.urlconnection.UrlConnectionHttpClient;
 import software.amazon.awssdk.regions.Region;
 import software.amazon.awssdk.services.sqs.SqsClient;
@@ -55,11 +56,15 @@ public class SqsAwaitCompletionPoller {
     @Inject
     SqsAwaitCompletionAction completionAction;
 
+    @Inject
+    PipelineShutdownCoordinator shutdownCoordinator;
+
     private volatile SqsClient client;
     private volatile ExecutorService pollExecutor;
     private volatile ExecutorService receiveExecutor;
     private volatile ExecutorService deleteExecutor;
     private volatile Future<?> pollFuture;
+    private volatile AutoCloseable drainHookRegistration;
     private volatile Semaphore receivedMessagePermits;
     private volatile boolean running;
     private final AtomicInteger consecutivePollFailures = new AtomicInteger();
@@ -88,18 +93,37 @@ public class SqsAwaitCompletionPoller {
         if (!config.enabled() || running) {
             return;
         }
+        if (shutdownCoordinator != null && shutdownCoordinator.isDraining()) {
+            return;
+        }
         ensureExecutors(config.maxMessages());
         receivedMessagePermits = new Semaphore(RECEIVE_LOOP_CONCURRENCY * config.maxMessages());
         running = true;
+        if (shutdownCoordinator != null) {
+            drainHookRegistration = shutdownCoordinator.registerDrainHook(this::stopPollingForDrain);
+        }
         for (int loop = 0; loop < RECEIVE_LOOP_CONCURRENCY; loop++) {
             schedulePoll(config, config.pollStartDelay());
         }
         LOG.infof("SQS await completion poller enabled for responseQueueUrl=%s", config.responseQueueUrl().orElse("<missing>"));
     }
 
+    void stopPollingForDrain() {
+        running = false;
+    }
+
     @PreDestroy
     void shutdown() {
         running = false;
+        AutoCloseable activeDrainHook = drainHookRegistration;
+        drainHookRegistration = null;
+        if (activeDrainHook != null) {
+            try {
+                activeDrainHook.close();
+            } catch (Exception ignored) {
+                // Best-effort unregister during container teardown.
+            }
+        }
         Future<?> activePollFuture = pollFuture;
         if (activePollFuture != null) {
             activePollFuture.cancel(true);
@@ -166,7 +190,8 @@ public class SqsAwaitCompletionPoller {
     }
 
     private void pollLoop(SqsAwaitPollerConfig config) {
-        if (!running || Thread.currentThread().isInterrupted()) {
+        if (!running || (shutdownCoordinator != null && shutdownCoordinator.isDraining())
+                || Thread.currentThread().isInterrupted()) {
             return;
         }
         Semaphore permits = receivedMessagePermits;
@@ -175,39 +200,83 @@ public class SqsAwaitCompletionPoller {
             schedulePoll(config, Duration.ofMillis(1));
             return;
         }
-        receiveMessages(config).subscribe().with(
-            received -> {
-                consecutivePollFailures.set(0);
-                int receivedCount = Math.min(received.messages().size(), reservedPermits);
-                permits.release(reservedPermits - receivedCount);
-                schedulePoll(config, Duration.ZERO);
-                handleReceivedMessages(received.queueUrl(), received.messages(), config)
-                    .subscribe().with(
-                        ignored -> permits.release(receivedCount),
-                        failure -> {
-                            permits.release(receivedCount);
-                            LOG.error("Failed handling received SQS await completions.", failure);
-                        });
-            },
-            failure -> {
+        PipelineShutdownCoordinator.DrainPermit receivePermit = null;
+        if (shutdownCoordinator != null) {
+            var permitOpt = shutdownCoordinator.tryAcquire();
+            if (permitOpt.isEmpty()) {
                 permits.release(reservedPermits);
-                schedulePoll(config, failureBackoff());
-            });
+                return;
+            }
+            receivePermit = permitOpt.orElseThrow();
+        }
+        final PipelineShutdownCoordinator.DrainPermit activeReceivePermit = receivePermit;
+        try {
+            receiveMessages(config).subscribe().with(
+                received -> {
+                    consecutivePollFailures.set(0);
+                    int receivedCount = Math.min(received.messages().size(), reservedPermits);
+                    permits.release(reservedPermits - receivedCount);
+                    schedulePoll(config, Duration.ZERO);
+                    try {
+                        handleReceivedMessages(received.queueUrl(), received.messages(), config)
+                            .subscribe().with(
+                                ignored -> {
+                                    permits.release(receivedCount);
+                                    closePermit(activeReceivePermit);
+                                },
+                                failure -> {
+                                    permits.release(receivedCount);
+                                    closePermit(activeReceivePermit);
+                                    LOG.error("Failed handling received SQS await completions.", failure);
+                                });
+                    } catch (RuntimeException | Error failure) {
+                        permits.release(receivedCount);
+                        closePermit(activeReceivePermit);
+                        LOG.error("Failed scheduling SQS await completion handling.", failure);
+                    }
+                },
+                failure -> {
+                    permits.release(reservedPermits);
+                    closePermit(activeReceivePermit);
+                    schedulePoll(config, failureBackoff());
+                });
+        } catch (RuntimeException | Error failure) {
+            permits.release(reservedPermits);
+            closePermit(activeReceivePermit);
+            schedulePoll(config, failureBackoff());
+        }
+    }
+
+    private static void closePermit(PipelineShutdownCoordinator.DrainPermit permit) {
+        if (permit != null) {
+            permit.close();
+        }
     }
 
     private Uni<Void> handleMessage(String queueUrl, Message message, SqsAwaitPollerConfig config) {
         if (message == null || message.receiptHandle() == null) {
             return Uni.createFrom().voidItem();
         }
-        return completionAction.handle(SqsInboundMessage.from(message), config.completionTimeout())
-            .onItem().transformToUni(disposition -> disposition == SqsMessageDisposition.ACKNOWLEDGE
-                ? deleteMessageSafely(queueUrl, message.receiptHandle(), "acknowledged")
-                : Uni.createFrom().voidItem())
-            .onFailure().invoke(failure -> LOG.errorf(
-                failure,
-                "Failed invoking SQS await-completion action id=%s",
-                message.messageId()))
-            .onFailure().recoverWithUni(failure -> Uni.createFrom().voidItem());
+        return Uni.createFrom().deferred(() -> {
+            PipelineShutdownCoordinator.DrainPermit permit = shutdownCoordinator != null
+                ? shutdownCoordinator.trackAdmitted()
+                : null;
+            try {
+                Uni<Void> work = completionAction.handle(SqsInboundMessage.from(message), config.completionTimeout())
+                    .onItem().transformToUni(disposition -> disposition == SqsMessageDisposition.ACKNOWLEDGE
+                        ? deleteMessageSafely(queueUrl, message.receiptHandle(), "acknowledged")
+                        : Uni.createFrom().voidItem())
+                    .onFailure().invoke(failure -> LOG.errorf(
+                        failure,
+                        "Failed invoking SQS await-completion action id=%s",
+                        message.messageId()))
+                    .onFailure().recoverWithUni(failure -> Uni.createFrom().voidItem());
+                return permit == null ? work : work.onTermination().invoke(permit::close);
+            } catch (RuntimeException | Error failure) {
+                closePermit(permit);
+                throw failure;
+            }
+        });
     }
 
     private Uni<Void> deleteMessageSafely(String queueUrl, String receiptHandle, String disposition) {

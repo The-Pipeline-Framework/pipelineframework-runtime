@@ -1,6 +1,6 @@
 package org.pipelineframework.checkpoint;
 
-import com.fasterxml.jackson.databind.JsonNode;
+import tools.jackson.databind.JsonNode;
 import io.smallrye.mutiny.Uni;
 import org.pipelineframework.orchestrator.dto.RunAsyncAcceptedDto;
 

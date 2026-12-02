@@ -1,6 +1,6 @@
 package org.pipelineframework.orchestrator;
 
-import com.fasterxml.jackson.databind.DeserializationFeature;
+import tools.jackson.databind.DeserializationFeature;
 import io.smallrye.common.annotation.Blocking;
 import io.smallrye.mutiny.Uni;
 import jakarta.enterprise.context.ApplicationScoped;
@@ -190,11 +190,11 @@ public class RestAwaitLifecycleResource {
     private static <T> T decode(byte[] body, Class<T> type) {
         try {
             T value = PipelineJson.mapper().readerFor(type).with(DeserializationFeature.FAIL_ON_TRAILING_TOKENS)
-                .with(com.fasterxml.jackson.core.JsonParser.Feature.STRICT_DUPLICATE_DETECTION)
+                .with(tools.jackson.core.StreamReadFeature.STRICT_DUPLICATE_DETECTION)
                 .readValue(body == null ? new byte[0] : body);
             if (value == null) throw new IllegalArgumentException("Request is required");
             return value;
-        } catch (java.io.IOException failure) { throw new IllegalArgumentException("Malformed Await lifecycle request", failure); }
+        } catch (tools.jackson.core.JacksonException failure) { throw new IllegalArgumentException("Malformed Await lifecycle request", failure); }
     }
 
     private static Uni<Response> response(Response.Status status) { return Uni.createFrom().item(Response.status(status).build()); }

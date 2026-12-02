@@ -7,9 +7,9 @@ import java.util.List;
 import java.util.Map;
 import java.util.Objects;
 
-import com.fasterxml.jackson.databind.DeserializationFeature;
-import com.fasterxml.jackson.databind.ObjectMapper;
-import com.fasterxml.jackson.databind.type.TypeFactory;
+import tools.jackson.databind.DeserializationFeature;
+import tools.jackson.databind.ObjectMapper;
+import tools.jackson.databind.type.TypeFactory;
 import org.pipelineframework.orchestrator.release.PipelineContractDescriptor;
 import org.pipelineframework.type.CanonicalTypeCatalogue;
 
@@ -128,7 +128,7 @@ public final class CompiledCanonicalTransitionPayloadCodec implements Transition
             TypedDurablePayload normalized = validateAndNormalizeClassFree(item, boundary, false, false);
             try {
                 array.add(EXACT_JSON.readTree(normalized.payload()));
-            } catch (java.io.IOException failure) {
+            } catch (tools.jackson.core.JacksonException failure) {
                 throw new IllegalArgumentException("Invalid canonical JSON element", failure);
             }
         }
@@ -179,20 +179,20 @@ public final class CompiledCanonicalTransitionPayloadCodec implements Transition
         try {
             var body = EXACT_JSON.reader()
                 .with(DeserializationFeature.FAIL_ON_TRAILING_TOKENS)
-                .with(com.fasterxml.jackson.core.JsonParser.Feature.STRICT_DUPLICATE_DETECTION)
+                .with(tools.jackson.core.StreamReadFeature.STRICT_DUPLICATE_DETECTION)
                 .readTree(payload.payload());
             String identity = boundary.canonicalTypeId();
             if (payload.canonicalTypeId().equals(boundary.collectionTypeId())) {
                 if (!body.isArray()) throw new IllegalArgumentException("Canonical collection requires a JSON array");
                 var normalized = EXACT_JSON.createArrayNode();
-                for (var item : (com.fasterxml.jackson.databind.JsonNode) body) {
+                for (var item : (tools.jackson.databind.JsonNode) body) {
                     normalized.add(EXACT_JSON.readTree(catalogue.validateAndCanonicalize(identity, item.toString())));
                 }
                 return normalized.toString();
             } else {
                 return catalogue.validateAndCanonicalize(identity, body.toString());
             }
-        } catch (java.io.IOException failure) { throw new IllegalArgumentException("Invalid canonical JSON", failure); }
+        } catch (tools.jackson.core.JacksonException failure) { throw new IllegalArgumentException("Invalid canonical JSON", failure); }
     }
 
     private static void requireElement(Object value, Boundary boundary) {
@@ -233,7 +233,7 @@ public final class CompiledCanonicalTransitionPayloadCodec implements Transition
                 org.pipelineframework.config.pipeline.PipelineResources.resolveClassLoader());
             var scalar = new CanonicalPayloadBinding(identity, fingerprint, catalog, type);
             var collection = new CanonicalPayloadBinding(collectionTypeId, collectionFingerprint,
-                catalog, List.class, TypeFactory.defaultInstance().constructCollectionType(List.class, type));
+                catalog, List.class, TypeFactory.createDefaultInstance().constructCollectionType(List.class, type));
             return new Boundary(identity, fingerprint, collectionTypeId, collectionFingerprint, catalog,
                 java.util.Optional.of(new TypedPlans(
                     CompiledDurablePayloadPlan.compile(scalar, contract.canonicalTypes()),

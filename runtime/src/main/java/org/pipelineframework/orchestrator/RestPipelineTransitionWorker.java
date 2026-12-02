@@ -21,7 +21,7 @@ import java.util.concurrent.ScheduledThreadPoolExecutor;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicInteger;
 
-import com.fasterxml.jackson.databind.ObjectMapper;
+import tools.jackson.databind.ObjectMapper;
 import jakarta.annotation.PreDestroy;
 import jakarta.enterprise.context.ApplicationScoped;
 import jakarta.inject.Inject;
@@ -236,7 +236,7 @@ public class RestPipelineTransitionWorker implements PipelineTransitionWorker, T
                 .header(TransitionWorkerSignature.NONCE_HEADER, nonce)
                 .header(TransitionWorkerSignature.SIGNATURE_HEADER, signature)
                 .POST(HttpRequest.BodyPublishers.ofByteArray(body)), body);
-        } catch (IOException failure) {
+        } catch (tools.jackson.core.JacksonException failure) {
             throw new IllegalArgumentException("Unable to encode Await value operation", failure);
         }
     }
@@ -246,14 +246,14 @@ public class RestPipelineTransitionWorker implements PipelineTransitionWorker, T
         if (response.statusCode() == 422) {
             try {
                 AwaitValueOperationFailure rejection = JSON.readerFor(AwaitValueOperationFailure.class)
-                    .with(com.fasterxml.jackson.databind.DeserializationFeature.FAIL_ON_TRAILING_TOKENS)
+                    .with(tools.jackson.databind.DeserializationFeature.FAIL_ON_TRAILING_TOKENS)
                     .readValue(response.body());
                 if (rejection != null && rejection.matches(request)
                     && rejection.code() == AwaitValueOperationFailure.Code.COMMAND_COMPLETION_REJECTED) {
                     throw new CommandCompletionRejectedException("Pinned worker rejected Command completion identity");
                 }
                 throw new TransitionWorkerFailureException("REST Await rejection differs from the admitted operation");
-            } catch (IOException failure) {
+            } catch (tools.jackson.core.JacksonException failure) {
                 throw new TransitionWorkerFailureException("REST Await value rejection returned malformed JSON", failure);
             }
         }
@@ -263,13 +263,13 @@ public class RestPipelineTransitionWorker implements PipelineTransitionWorker, T
         }
         try {
             AwaitValueOperationResult result = JSON.readerFor(AwaitValueOperationResult.class)
-                .with(com.fasterxml.jackson.databind.DeserializationFeature.FAIL_ON_TRAILING_TOKENS)
+                .with(tools.jackson.databind.DeserializationFeature.FAIL_ON_TRAILING_TOKENS)
                 .readValue(response.body());
             if (result == null || !result.matches(request)) {
                 throw new TransitionWorkerFailureException("REST Await value result differs from the admitted operation");
             }
             return result;
-        } catch (IOException failure) {
+        } catch (tools.jackson.core.JacksonException failure) {
             throw new TransitionWorkerFailureException("REST Await value operation returned malformed JSON", failure);
         }
     }
@@ -354,7 +354,7 @@ public class RestPipelineTransitionWorker implements PipelineTransitionWorker, T
                         + " and response body omitted");
             }
             return TransitionResultEnvelope.fromWireResult(result);
-        } catch (IOException e) {
+        } catch (tools.jackson.core.JacksonException e) {
             throw new TransitionWorkerFailureException(
                 "REST transition worker returned malformed JSON for execution "
                     + command.executionId()
@@ -367,7 +367,7 @@ public class RestPipelineTransitionWorker implements PipelineTransitionWorker, T
     private static byte[] requestBody(TransitionCommandEnvelope command) {
         try {
             return JSON.writeValueAsBytes(command);
-        } catch (IOException e) {
+        } catch (tools.jackson.core.JacksonException e) {
             throw new IllegalStateException("Failed encoding REST transition worker command", e);
         }
     }
@@ -429,7 +429,7 @@ public class RestPipelineTransitionWorker implements PipelineTransitionWorker, T
                     "REST transition worker capabilities returned an empty response");
             }
             return capability;
-        } catch (IOException e) {
+        } catch (tools.jackson.core.JacksonException e) {
             throw new TransitionWorkerFailureException(
                 "REST transition worker capabilities returned malformed JSON",
                 e);

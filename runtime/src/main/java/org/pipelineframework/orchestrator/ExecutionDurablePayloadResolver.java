@@ -11,8 +11,8 @@ import java.util.Set;
 import java.util.stream.Collectors;
 import java.util.stream.Stream;
 
-import com.fasterxml.jackson.databind.JavaType;
-import com.fasterxml.jackson.databind.type.TypeFactory;
+import tools.jackson.databind.JavaType;
+import tools.jackson.databind.type.TypeFactory;
 import jakarta.enterprise.context.ApplicationScoped;
 import jakarta.inject.Inject;
 import org.pipelineframework.config.pipeline.PipelineJson;
@@ -35,8 +35,11 @@ public class ExecutionDurablePayloadResolver {
     private final BoundedExpiringCache<ReleaseCacheKey, PipelineReleaseRecord> releases =
         new BoundedExpiringCache<>(RELEASE_CACHE_MAXIMUM_SIZE, RELEASE_CACHE_EXPIRY);
     private static final Duration RELEASE_LOOKUP_TIMEOUT = Duration.ofSeconds(10);
-    private static final com.fasterxml.jackson.databind.ObjectMapper EXACT_JSON =
+    private static final tools.jackson.databind.ObjectMapper EXACT_JSON =
         org.pipelineframework.type.CanonicalTypeCatalogue.exactJsonMapper();
+    private static final tools.jackson.databind.ObjectMapper STRICT_EXACT_JSON = EXACT_JSON.rebuild()
+        .enable(tools.jackson.core.StreamReadFeature.STRICT_DUPLICATE_DETECTION)
+        .build();
 
     public String encode(ExecutionRecord<?, ?> execution, Slot slot, Object value) {
         if (serializedMode()) {
@@ -114,7 +117,7 @@ public class ExecutionDurablePayloadResolver {
                 result.add(canonicalEnvelope(contract, expression.elementTypeId(), false, json.writeValueAsBytes(item)));
             }
             return List.copyOf(result);
-        } catch (java.io.IOException failure) {
+        } catch (tools.jackson.core.JacksonException failure) {
             throw new IllegalStateException("Cannot read canonical result items", failure);
         }
     }
@@ -158,7 +161,7 @@ public class ExecutionDurablePayloadResolver {
                     && snapshot.shape() == ExecutionInputShape.MULTI;
                 payload = canonicalEnvelope(pinnedRelease(execution).contract(), boundary, multi,
                     PipelineJson.mapper().writeValueAsBytes(value));
-            } catch (java.io.IOException failure) {
+            } catch (tools.jackson.core.JacksonException failure) {
                 throw new IllegalArgumentException("Execution input is not canonical JSON", failure);
             }
         } else {
@@ -192,9 +195,8 @@ public class ExecutionDurablePayloadResolver {
             throw new IllegalArgumentException("Durable payload identity differs from pinned release");
         }
         // Validate canonical schema using compiler-owned definitions without Java materialization.
-        try (var parser = EXACT_JSON.createParser(payload.payload())) {
-            parser.enable(com.fasterxml.jackson.core.JsonParser.Feature.STRICT_DUPLICATE_DETECTION);
-            com.fasterxml.jackson.databind.JsonNode body = EXACT_JSON.readTree(parser);
+        try (var parser = STRICT_EXACT_JSON.createParser(payload.payload())) {
+            tools.jackson.databind.JsonNode body = STRICT_EXACT_JSON.readTree(parser);
             if (body == null || parser.nextToken() != null
                 || (stored.collection() && !body.isArray())) {
                 throw new IllegalArgumentException("Invalid canonical JSON payload framing");
@@ -208,7 +210,7 @@ public class ExecutionDurablePayloadResolver {
                     catalogue.validateAndCanonicalize(stored.elementTypeId(), body.toString());
                 }
             }
-        } catch (java.io.IOException error) {
+        } catch (tools.jackson.core.JacksonException error) {
             throw new IllegalArgumentException("Invalid canonical JSON payload framing", error);
         }
     }
@@ -241,7 +243,7 @@ public class ExecutionDurablePayloadResolver {
         if (serializedMode()) {
             try {
                 Object decoded = PipelineJson.mapper().readerFor(Object.class)
-                    .with(com.fasterxml.jackson.databind.DeserializationFeature.FAIL_ON_TRAILING_TOKENS)
+                    .with(tools.jackson.databind.DeserializationFeature.FAIL_ON_TRAILING_TOKENS)
                     .readValue(stored);
                 Object body = decoded instanceof Map<?, ?> map && map.containsKey("_tpf_payload")
                     ? map.get("_tpf_payload") : decoded;
@@ -341,8 +343,8 @@ public class ExecutionDurablePayloadResolver {
             throw new IllegalStateException("pinned release binding class is unavailable: " + className, error);
         }
         JavaType runtimeType = collection
-            ? TypeFactory.defaultInstance().constructCollectionType(List.class, runtimeClass)
-            : TypeFactory.defaultInstance().constructType(runtimeClass);
+            ? TypeFactory.createDefaultInstance().constructCollectionType(List.class, runtimeClass)
+            : TypeFactory.createDefaultInstance().constructType(runtimeClass);
         String identity = collection ? "List<" + canonicalTypeId + ">" : canonicalTypeId;
         CanonicalPayloadBinding binding = new CanonicalPayloadBinding(identity, expression, catalog, collection ? List.class : runtimeClass, runtimeType);
         plans.activate(coordinate, Map.of(expression, binding), release.contract().canonicalTypes());

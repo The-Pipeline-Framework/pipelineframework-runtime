@@ -292,7 +292,7 @@ public class InMemoryAwaitInteractionStore implements
             try {
                 return java.util.Base64.getUrlEncoder().withoutPadding().encodeToString(
                     PipelineJson.mapper().writeValueAsBytes(List.of(Integer.toString(itemIndex), causationId, interactionId)));
-            } catch (java.io.IOException failure) {
+            } catch (tools.jackson.core.JacksonException failure) {
                 throw new IllegalArgumentException("Cannot encode Await unit cursor", failure);
             }
         }
@@ -301,12 +301,12 @@ public class InMemoryAwaitInteractionStore implements
             try {
                 List<String> values = PipelineJson.mapper().readValue(
                     java.util.Base64.getUrlDecoder().decode(encoded),
-                    new com.fasterxml.jackson.core.type.TypeReference<List<String>>() {});
+                    new tools.jackson.core.type.TypeReference<List<String>>() {});
                 if (values.size() != 3 || values.stream().anyMatch(Objects::isNull)) {
                     throw new IllegalArgumentException("Await unit cursor has invalid position");
                 }
                 return new UnitPosition(Integer.parseInt(values.get(0)), values.get(1), values.get(2));
-            } catch (java.io.IOException failure) {
+            } catch (tools.jackson.core.JacksonException failure) {
                 throw new IllegalArgumentException("Cannot decode Await unit cursor", failure);
             }
         }
@@ -609,7 +609,7 @@ public class InMemoryAwaitInteractionStore implements
         try {
             return java.util.Base64.getUrlEncoder().withoutPadding().encodeToString(
                 PipelineJson.mapper().writeValueAsBytes(List.of("memory-completion-v1", tenantId, interactionId)));
-        } catch (java.io.IOException failure) {
+        } catch (tools.jackson.core.JacksonException failure) {
             throw new IllegalArgumentException("Cannot encode completion cursor", failure);
         }
     }
@@ -617,14 +617,14 @@ public class InMemoryAwaitInteractionStore implements
     private static String decodeCompletionPosition(String tenantId, String position) {
         try {
             List<String> values = PipelineJson.mapper().readValue(java.util.Base64.getUrlDecoder().decode(position),
-                new com.fasterxml.jackson.core.type.TypeReference<List<String>>() {});
+                new tools.jackson.core.type.TypeReference<List<String>>() {});
             if (values.size() != 3 || !"memory-completion-v1".equals(values.get(0))
                 || !tenantId.equals(values.get(1))) {
                 throw new IllegalArgumentException("Completion cursor has invalid provider position or tenant");
             }
             requireCompletionIdentity(values.get(2), "cursor interactionId");
             return values.get(2);
-        } catch (java.io.IOException failure) {
+        } catch (tools.jackson.core.JacksonException failure) {
             throw new IllegalArgumentException("Cannot decode completion cursor", failure);
         }
     }

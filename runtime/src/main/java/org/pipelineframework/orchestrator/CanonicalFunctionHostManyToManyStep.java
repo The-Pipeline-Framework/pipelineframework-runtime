@@ -29,7 +29,7 @@ import javax.net.ssl.SSLParameters;
 import javax.net.ssl.SSLSocket;
 import javax.net.ssl.SSLSocketFactory;
 
-import com.fasterxml.jackson.databind.JsonNode;
+import tools.jackson.databind.JsonNode;
 import io.smallrye.mutiny.Multi;
 import io.smallrye.mutiny.infrastructure.Infrastructure;
 import org.pipelineframework.step.ConfigurableStep;
@@ -499,7 +499,7 @@ public final class CanonicalFunctionHostManyToManyStep extends ConfigurableStep
                 frame.put("payload", CanonicalFunctionHostSupport.json().readTree(canonicalJson));
                 return (CanonicalFunctionHostSupport.json().writeValueAsString(frame) + "\n")
                     .getBytes(StandardCharsets.UTF_8);
-            } catch (IOException io) {
+            } catch (tools.jackson.core.JacksonException io) {
                 throw new IllegalStateException("Failed serializing canonical duplex frame for " + spec.stepId(), io);
             }
         }

@@ -14,7 +14,7 @@ import java.util.Objects;
 import java.util.Optional;
 import java.util.concurrent.atomic.AtomicReference;
 
-import com.fasterxml.jackson.databind.JsonNode;
+import tools.jackson.databind.JsonNode;
 import io.smallrye.mutiny.Multi;
 import io.smallrye.mutiny.Uni;
 import org.pipelineframework.step.ConfigurableStep;
@@ -215,7 +215,7 @@ public final class CanonicalFunctionHostManyToOneStep extends ConfigurableStep
             frame.put("payload", CanonicalFunctionHostSupport.json().readTree(canonicalJson));
             return ByteBuffer.wrap(
                 (CanonicalFunctionHostSupport.json().writeValueAsString(frame) + "\n").getBytes(StandardCharsets.UTF_8));
-        } catch (IOException io) {
+        } catch (tools.jackson.core.JacksonException io) {
             throw new IllegalStateException("Failed serializing canonical reduce frame for " + spec.stepId(), io);
         }
     }

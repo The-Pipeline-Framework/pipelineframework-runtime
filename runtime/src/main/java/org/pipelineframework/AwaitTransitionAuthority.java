@@ -275,8 +275,8 @@ public class AwaitTransitionAuthority {
             throw new IllegalArgumentException("Await registration requires canonical transition framing");
         }
         try {
-            var reader = PipelineJson.mapper().reader().with(com.fasterxml.jackson.databind.DeserializationFeature.FAIL_ON_TRAILING_TOKENS)
-                .with(com.fasterxml.jackson.core.JsonParser.Feature.STRICT_DUPLICATE_DETECTION);
+            var reader = PipelineJson.mapper().reader().with(tools.jackson.databind.DeserializationFeature.FAIL_ON_TRAILING_TOKENS)
+                .with(tools.jackson.core.StreamReadFeature.STRICT_DUPLICATE_DETECTION);
             TypedDurablePayload payload = reader.forType(TypedDurablePayload.class).readValue(framed.payload());
             String identity = expectedType;
             Map<String, Object> definition = contract.canonicalTypes().get(identity);
@@ -299,7 +299,7 @@ public class AwaitTransitionAuthority {
                 || payload.encodingVersion() != JsonDurablePayloadCodec.ENCODING_VERSION) {
                 throw new IllegalArgumentException("Await request envelope differs from its pinned canonical boundary");
             }
-            com.fasterxml.jackson.databind.JsonNode value = reader.forType(com.fasterxml.jackson.databind.JsonNode.class).readValue(payload.payload());
+            tools.jackson.databind.JsonNode value = reader.forType(tools.jackson.databind.JsonNode.class).readValue(payload.payload());
             var catalogue = CanonicalTypeCatalogue.fromCanonicalTypes(contract.canonicalTypes());
             if (collection) {
                 if (!value.isArray()) throw new IllegalArgumentException("Canonical collection requires JSON array");

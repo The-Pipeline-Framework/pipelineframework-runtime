@@ -54,7 +54,7 @@ public class CheckpointPublicationResource {
         CheckpointPublicationRequest request;
         try {
             request = CheckpointPublicationProtoSupport.fromProtoRequest(protoRequest);
-        } catch (IOException e) {
+        } catch (IOException | tools.jackson.core.JacksonException e) {
             throw new BadRequestException("Checkpoint protobuf publication body is invalid", e);
         } catch (IllegalArgumentException e) {
             throw new BadRequestException(e.getMessage(), e);

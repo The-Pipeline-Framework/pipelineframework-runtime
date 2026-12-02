@@ -9,7 +9,7 @@ import java.util.Objects;
 import java.util.Optional;
 import java.util.OptionalLong;
 
-import com.fasterxml.jackson.databind.ObjectMapper;
+import tools.jackson.databind.ObjectMapper;
 import com.google.protobuf.Message;
 import org.pipelineframework.config.pipeline.PipelineJson;
 import org.pipelineframework.connector.QueryObservation;
