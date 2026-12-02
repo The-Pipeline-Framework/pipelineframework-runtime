@@ -99,11 +99,12 @@ class StatelessReactivePersistenceProviderTest {
 
     @Test
     @SuppressWarnings("unchecked")
-    void persistOrUpdateUsesStatelessSessionUpsert() {
+    void persistOrUpdateUsesStatelessSessionUpsertForAssignedIdentifier() {
         Mutiny.SessionFactory sessionFactory = mock(Mutiny.SessionFactory.class);
         Mutiny.StatelessSession statelessSession = mock(Mutiny.StatelessSession.class);
         StreamRecordEntity entity = new StreamRecordEntity("rec-2");
 
+        when(statelessSession.getIdentifier(entity)).thenReturn("rec-2");
         when(statelessSession.upsert(entity)).thenReturn(Uni.createFrom().voidItem());
         when(sessionFactory.withStatelessTransaction(any(Function.class))).thenAnswer(invocation -> {
             Function<Mutiny.StatelessSession, Uni<Object>> work = invocation.getArgument(0);
@@ -120,6 +121,34 @@ class StatelessReactivePersistenceProviderTest {
 
         assertSame(entity, result);
         verify(statelessSession).upsert(entity);
+        verify(statelessSession, never()).insert(any());
+    }
+
+    @Test
+    @SuppressWarnings("unchecked")
+    void persistOrUpdateInsertsNewEntityWhenIdentifierIsNull() {
+        Mutiny.SessionFactory sessionFactory = mock(Mutiny.SessionFactory.class);
+        Mutiny.StatelessSession statelessSession = mock(Mutiny.StatelessSession.class);
+        StreamRecordEntity entity = new StreamRecordEntity(null);
+
+        when(statelessSession.getIdentifier(entity)).thenReturn(null);
+        when(statelessSession.insert(entity)).thenReturn(Uni.createFrom().voidItem());
+        when(sessionFactory.withStatelessTransaction(any(Function.class))).thenAnswer(invocation -> {
+            Function<Mutiny.StatelessSession, Uni<Object>> work = invocation.getArgument(0);
+            return work.apply(statelessSession);
+        });
+
+        StatelessReactivePersistenceProvider provider =
+            new StatelessReactivePersistenceProvider(() -> Optional.of(sessionFactory));
+
+        Object result = provider.persistOrUpdate(entity)
+            .subscribe().withSubscriber(UniAssertSubscriber.create())
+            .awaitItem()
+            .getItem();
+
+        assertSame(entity, result);
+        verify(statelessSession).insert(entity);
+        verify(statelessSession, never()).upsert(any());
     }
 
     @Test
@@ -174,6 +203,7 @@ class StatelessReactivePersistenceProviderTest {
             StreamRecordEntity entity = new StreamRecordEntity("rec-upsert");
             SQLException duplicate = new SQLException("duplicate key", "23505");
 
+            when(statelessSession.getIdentifier(entity)).thenReturn("rec-upsert");
             when(statelessSession.insert(entity)).thenReturn(Uni.createFrom().failure(duplicate));
             when(statelessSession.upsert(entity)).thenReturn(Uni.createFrom().voidItem());
             when(sessionFactory.withStatelessTransaction(any(Function.class))).thenAnswer(invocation -> {
@@ -236,6 +266,52 @@ class StatelessReactivePersistenceProviderTest {
                 .awaitFailure()
                 .getFailure();
             assertInstanceOf(NonRetryableException.class, failed);
+        } finally {
+            vertx.close().toCompletionStage().toCompletableFuture().join();
+        }
+    }
+
+    @Test
+    @SuppressWarnings("unchecked")
+    void defaultSelectionExcludesStatelessProviderWhenItIsTheOnlyDiscoveredProvider() throws Exception {
+        Vertx vertx = Vertx.vertx();
+        try {
+            Mutiny.SessionFactory sessionFactory = mock(Mutiny.SessionFactory.class);
+            Mutiny.StatelessSession statelessSession = mock(Mutiny.StatelessSession.class);
+            StreamRecordEntity entity = new StreamRecordEntity("rec-only");
+
+            when(statelessSession.insert(entity)).thenReturn(Uni.createFrom().voidItem());
+            when(sessionFactory.withStatelessTransaction(any(Function.class))).thenAnswer(invocation -> {
+                Function<Mutiny.StatelessSession, Uni<Object>> work = invocation.getArgument(0);
+                return work.apply(statelessSession);
+            });
+
+            StatelessReactivePersistenceProvider statelessProvider =
+                new StatelessReactivePersistenceProvider(() -> Optional.of(sessionFactory));
+            PersistenceManager defaultManager = managerWithProviders(
+                List.of(statelessProvider),
+                config("fail", Optional.empty()));
+
+            Context duplicated = VertxContext.createNewDuplicatedContext(vertx.getOrCreateContext());
+            StreamRecordEntity passthrough = Uni.createFrom().<StreamRecordEntity>emitter(emitter ->
+                    duplicated.runOnContext(ignored -> defaultManager.persist(entity)
+                        .subscribe().with(emitter::complete, emitter::fail)))
+                .await().indefinitely();
+
+            assertSame(entity, passthrough);
+            verify(sessionFactory, never()).withStatelessTransaction(any(Function.class));
+            verify(statelessSession, never()).insert(any());
+
+            PersistenceManager explicitManager = managerWithProviders(
+                List.of(statelessProvider),
+                config("fail", Optional.of(PersistenceConstants.STATELESS_REACTIVE_PROVIDER_CLASS)));
+            StreamRecordEntity persisted = Uni.createFrom().<StreamRecordEntity>emitter(emitter ->
+                    duplicated.runOnContext(ignored -> explicitManager.persist(entity)
+                        .subscribe().with(emitter::complete, emitter::fail)))
+                .await().indefinitely();
+
+            assertSame(entity, persisted);
+            verify(statelessSession).insert(entity);
         } finally {
             vertx.close().toCompletionStage().toCompletableFuture().join();
         }

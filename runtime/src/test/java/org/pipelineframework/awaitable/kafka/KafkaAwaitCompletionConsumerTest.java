@@ -205,7 +205,17 @@ class KafkaAwaitCompletionConsumerTest {
                 }
                 """;
             AtomicReference<Boolean> firstAcked = new AtomicReference<>(false);
-            CompletableFuture<Void> firstStage = consumer.consume(message(payload, firstAcked, new AtomicReference<>()))
+            CompletableFuture<Void> firstAckStarted = new CompletableFuture<>();
+            CompletableFuture<Void> firstAckCompletion = new CompletableFuture<>();
+            Message<String> firstMessage = Message.of(
+                payload,
+                () -> {
+                    firstAcked.set(true);
+                    firstAckStarted.complete(null);
+                    return firstAckCompletion;
+                },
+                failure -> CompletableFuture.completedFuture(null));
+            CompletableFuture<Void> firstStage = consumer.consume(firstMessage)
                 .toCompletableFuture();
 
             assertEquals(1L, coordinator.inFlightCount());
@@ -219,8 +229,14 @@ class KafkaAwaitCompletionConsumerTest {
             assertNotNull(secondNacked.get());
 
             pendingCompletion.complete(new AwaitCompletionResult(record(), false));
-            firstStage.get(2, TimeUnit.SECONDS);
+            firstAckStarted.get(2, TimeUnit.SECONDS);
             assertEquals(Boolean.TRUE, firstAcked.get());
+            assertEquals(Boolean.FALSE, firstStage.isDone());
+            assertEquals(Boolean.FALSE, drain.isDone());
+            assertEquals(1L, coordinator.inFlightCount());
+
+            firstAckCompletion.complete(null);
+            firstStage.get(2, TimeUnit.SECONDS);
             assertEquals(Boolean.TRUE, drain.get(2, TimeUnit.SECONDS));
             assertEquals(0L, coordinator.inFlightCount());
         } finally {

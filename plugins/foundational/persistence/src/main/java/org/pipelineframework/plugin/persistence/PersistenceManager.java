@@ -175,8 +175,9 @@ public class PersistenceManager {
             PersistenceProvider<?> provider = resolveConfiguredProvider(configuredProviderClass().get().trim());
             return orderingRequirementFor(provider, OrderingRequirement.RELAXED);
         }
-        if (providers.size() == 1) {
-            return orderingRequirementFor(providers.get(0), OrderingRequirement.RELAXED);
+        List<PersistenceProvider<?>> defaultCandidates = defaultEligibleProviders();
+        if (defaultCandidates.size() == 1) {
+            return orderingRequirementFor(defaultCandidates.get(0), OrderingRequirement.RELAXED);
         }
         return OrderingRequirement.RELAXED;
     }
@@ -224,10 +225,9 @@ public class PersistenceManager {
     }
 
     private List<PersistenceProvider<?>> defaultEligibleProviders() {
-        List<PersistenceProvider<?>> nonOptIn = providers.stream()
+        return providers.stream()
             .filter(provider -> !isOptInOnlyProvider(provider))
             .toList();
-        return nonOptIn.isEmpty() ? providers : nonOptIn;
     }
 
     private boolean isOptInOnlyProvider(PersistenceProvider<?> provider) {

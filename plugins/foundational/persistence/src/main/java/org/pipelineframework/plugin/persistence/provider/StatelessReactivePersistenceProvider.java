@@ -100,10 +100,11 @@ public class StatelessReactivePersistenceProvider implements PersistenceProvider
     }
 
     /**
-     * Upserts the entity directly inside a Hibernate Reactive stateless transaction without
+     * Inserts a new entity when its identifier is {@code null}, or upserts an entity with an
+     * assigned identifier directly inside a Hibernate Reactive stateless transaction without
      * retaining managed persistence-context state.
      *
-     * @param entity the JPA entity to upsert
+     * @param entity the JPA entity to insert or upsert
      * @return the same entity instance after commit
      */
     @Override
@@ -113,7 +114,12 @@ public class StatelessReactivePersistenceProvider implements PersistenceProvider
         }
         LOG.tracef("Stateless-upserting entity of type %s", entity.getClass().getSimpleName());
         return Uni.createFrom().deferred(() -> requireSessionFactory()
-                .withStatelessTransaction(session -> session.upsert(entity).replaceWith(entity)))
+                .withStatelessTransaction(session -> {
+                    Uni<Void> write = session.getIdentifier(entity) == null
+                        ? session.insert(entity)
+                        : session.upsert(entity);
+                    return write.replaceWith(entity);
+                }))
             .onFailure()
             .transform(t -> new PersistenceException(
                 "Failed to stateless-upsert entity of type " + entity.getClass().getName(), t));
