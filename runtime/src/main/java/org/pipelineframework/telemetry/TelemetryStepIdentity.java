@@ -47,7 +47,19 @@ public interface TelemetryStepIdentity {
                 return key;
             }
         }
-        return step == null ? "" : PipelineMetricAttributes.resolveStepClassName(step.getClass());
+        return step == null ? "" : resolveClassKey(step.getClass());
+    }
+
+    /**
+     * Resolves the normalized runtime class key for a step class, stripping generated proxy and
+     * subclass suffixes consistently with {@code PipelineMetricAttributes}.
+     *
+     * @param stepClass runtime step class
+     * @return normalized runtime class key
+     */
+    static String resolveClassKey(Class<?> stepClass) {
+        String resolved = PipelineMetricAttributes.resolveStepClassName(stepClass);
+        return resolved == null ? "" : resolved;
     }
 
     /**

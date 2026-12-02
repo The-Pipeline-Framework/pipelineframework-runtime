@@ -8,6 +8,7 @@ import io.smallrye.mutiny.Uni;
 import org.pipelineframework.branching.BranchExecutionTracker;
 import org.pipelineframework.branching.StepBranchingDescriptor;
 import org.pipelineframework.telemetry.PipelineStepTelemetry;
+import org.pipelineframework.telemetry.TelemetryStepIdentity;
 
 /** Applies one-to-one branch routing and observer provenance consistently for one item. */
 public final class BranchAwareOneToOneExecution {
@@ -32,7 +33,7 @@ public final class BranchAwareOneToOneExecution {
         boolean perItemOperation,
         BiFunction<I, PipelineStepTelemetry.ReplayScope, Uni<O>> invocation
     ) {
-        return execute(stepClass, stepClass.getName(), item, perItemOperation, invocation);
+        return execute(stepClass, TelemetryStepIdentity.resolveClassKey(stepClass), item, perItemOperation, invocation);
     }
 
     @SuppressWarnings("unchecked")

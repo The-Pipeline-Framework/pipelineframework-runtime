@@ -1109,7 +1109,7 @@ class PipelineStepExecutor {
         Object item,
         Optional<StepBranchingDescriptor> branchingDescriptor,
         PipelineStepTelemetry telemetry) {
-        return skippedUni(stepClass, stepClass.getName(), item, branchingDescriptor, telemetry);
+        return skippedUni(stepClass, TelemetryStepIdentity.resolveClassKey(stepClass), item, branchingDescriptor, telemetry);
     }
 
     @SuppressWarnings("unchecked")
@@ -1223,7 +1223,7 @@ class PipelineStepExecutor {
         Class<?> telemetryStepClass = step instanceof PagedSourceStepAdapter paged
             ? paged.sourceStepClass() : step.getClass();
         String stepKey = step instanceof PagedSourceStepAdapter
-            ? telemetryStepClass.getName()
+            ? TelemetryStepIdentity.resolveClassKey(telemetryStepClass)
             : TelemetryStepIdentity.resolveKey(step);
         if (current instanceof Uni<?>) {
             Uni<I> input = telemetry.consume(telemetryStepClass, (Uni<I>) current);
