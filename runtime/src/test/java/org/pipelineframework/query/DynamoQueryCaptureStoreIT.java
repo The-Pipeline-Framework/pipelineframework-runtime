@@ -306,8 +306,8 @@ class DynamoQueryCaptureStoreIT {
             dynamo.scan(ScanRequest.builder().tableName(tableName).build()).items().stream()
                 .filter(row -> row.get(DynamoQueryCaptureStore.EVENT_JSON).s().contains("\"kind\":\"STREAM_ITEM\""))
                 .findFirst().orElseThrow();
-        com.fasterxml.jackson.databind.node.ObjectNode foreign =
-            (com.fasterxml.jackson.databind.node.ObjectNode) org.pipelineframework.config.pipeline.PipelineJson
+        tools.jackson.databind.node.ObjectNode foreign =
+            (tools.jackson.databind.node.ObjectNode) org.pipelineframework.config.pipeline.PipelineJson
                 .mapper().readTree(persistedItem.get(DynamoQueryCaptureStore.EVENT_JSON).s());
         foreign.put("tenantId", "foreign-tenant");
         Map<String, software.amazon.awssdk.services.dynamodb.model.AttributeValue> replacement =

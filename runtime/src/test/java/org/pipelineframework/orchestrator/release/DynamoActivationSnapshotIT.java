@@ -185,11 +185,10 @@ class DynamoActivationSnapshotIT {
         var original = mapper.readTree(row.get("contract_json").s());
         var changed = original.deepCopy();
         var types = mapper.createObjectNode();
-        var names = new java.util.ArrayList<String>();
-        original.path("canonicalTypes").fieldNames().forEachRemaining(names::add);
+        var names = new java.util.ArrayList<>(original.path("canonicalTypes").propertyNames());
         java.util.Collections.reverse(names);
         names.forEach(name -> types.set(name, original.path("canonicalTypes").get(name)));
-        ((com.fasterxml.jackson.databind.node.ObjectNode) changed).set("canonicalTypes", types);
+        ((tools.jackson.databind.node.ObjectNode) changed).set("canonicalTypes", types);
         assertEquals(original, changed);
         row.put("contract_json", av(mapper.writerWithDefaultPrettyPrinter().writeValueAsString(changed)));
         var descriptor = mapper.readTree(row.get("descriptor_json").s());

@@ -82,7 +82,7 @@ class TransitionCommandEnvelopeTest {
         String json = PipelineJson.mapper().writeValueAsString(envelope);
         TransitionCommandEnvelope decoded = PipelineJson.mapper().readValue(json, TransitionCommandEnvelope.class);
         var legacyJson = PipelineJson.mapper().readTree(json);
-        ((com.fasterxml.jackson.databind.node.ObjectNode) legacyJson).remove("awaitOccurrenceCause");
+        ((tools.jackson.databind.node.ObjectNode) legacyJson).remove("awaitOccurrenceCause");
         TransitionCommandEnvelope legacy = PipelineJson.mapper().treeToValue(legacyJson, TransitionCommandEnvelope.class);
 
         assertEquals(Optional.of("reissue-v9-target"), decoded.awaitOccurrenceCause());

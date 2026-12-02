@@ -23,9 +23,9 @@ import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicReference;
 
-import com.fasterxml.jackson.databind.JsonNode;
-import com.fasterxml.jackson.databind.ObjectMapper;
-import com.fasterxml.jackson.databind.node.ObjectNode;
+import tools.jackson.databind.JsonNode;
+import tools.jackson.databind.ObjectMapper;
+import tools.jackson.databind.node.ObjectNode;
 import com.sun.net.httpserver.HttpExchange;
 import com.sun.net.httpserver.HttpServer;
 import org.junit.jupiter.api.AfterEach;
@@ -494,8 +494,9 @@ class PolyglotConnectorProviderTest {
                         ConnectorOperationKind.QUERY, 1),
                     1),
                 Map.of());
-            ObjectMapper exactMapper = JSON.copy()
-                .enable(com.fasterxml.jackson.databind.DeserializationFeature.USE_BIG_DECIMAL_FOR_FLOATS);
+            ObjectMapper exactMapper = JSON.rebuild()
+                .enable(tools.jackson.databind.DeserializationFeature.USE_BIG_DECIMAL_FOR_FLOATS)
+                .build();
             JsonNode req = exactMapper.readTree("{\"amount\":" + inputDecimal + "}");
 
             PipelineExecutionContextHolder.set(new PipelineExecutionContext("tenant-1", "exec-dec-1", 0));

@@ -2,7 +2,7 @@ package org.pipelineframework.orchestrator.release;
 
 import java.util.HexFormat;
 import java.security.MessageDigest;
-import com.fasterxml.jackson.databind.SerializationFeature;
+import tools.jackson.databind.SerializationFeature;
 import org.junit.jupiter.api.Test;
 import org.pipelineframework.config.pipeline.PipelineJson;
 import static org.junit.jupiter.api.Assertions.*;
@@ -25,26 +25,26 @@ class LegacyPipelineReleaseEvidenceCompatibilityTest {
 
     @Test void fingerprintBindsArtifactAndRootBoundaryIndependently() throws Exception {
         var mapper = PipelineJson.mapper();
-        var legacy = (com.fasterxml.jackson.databind.node.ObjectNode) mapper.readTree(frozen());
+        var legacy = (tools.jackson.databind.node.ObjectNode) mapper.readTree(frozen());
         var artifactTamper = legacy.deepCopy();
         artifactTamper.put("primaryArtifactDigest", "sha256:" + "b".repeat(64));
         assertFingerprintMismatch(mapper, artifactTamper);
 
         var current = legacy.deepCopy();
-        ((com.fasterxml.jackson.databind.node.ObjectNode) current.path("contract")).put("schemaVersion", 3);
+        ((tools.jackson.databind.node.ObjectNode) current.path("contract")).put("schemaVersion", 3);
         var snapshot = current.deepCopy();
         snapshot.remove("metadataFingerprint");
         byte[] bytes = mapper.writer().with(SerializationFeature.ORDER_MAP_ENTRIES_BY_KEYS).writeValueAsBytes(snapshot);
         current.put("metadataFingerprint", HexFormat.of().formatHex(MessageDigest.getInstance("SHA-256").digest(bytes)));
         assertEquals(3, mapper.treeToValue(current, PipelineReleaseEvidence.class).contract().schemaVersion());
-        ((com.fasterxml.jackson.databind.node.ObjectNode) current.path("contract")).putObject("rootBoundary")
+        ((tools.jackson.databind.node.ObjectNode) current.path("contract")).putObject("rootBoundary")
             .put("schemaVersion", 1).put("inputCanonicalTypeId", "Request").put("outputCanonicalTypeId", "Receipt");
         assertFingerprintMismatch(mapper, current);
     }
 
-    private static void assertFingerprintMismatch(com.fasterxml.jackson.databind.ObjectMapper mapper,
-        com.fasterxml.jackson.databind.JsonNode tampered) {
-        var failure = assertThrows(com.fasterxml.jackson.databind.JsonMappingException.class,
+    private static void assertFingerprintMismatch(tools.jackson.databind.ObjectMapper mapper,
+        tools.jackson.databind.JsonNode tampered) {
+        var failure = assertThrows(tools.jackson.databind.DatabindException.class,
             () -> mapper.treeToValue(tampered, PipelineReleaseEvidence.class));
         assertTrue(failure.getMessage().contains("fingerprint mismatch"), failure.getMessage());
     }

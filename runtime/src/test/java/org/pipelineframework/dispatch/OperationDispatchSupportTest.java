@@ -154,7 +154,7 @@ class OperationDispatchSupportTest {
                 }
                 """, Map.class);
             return CanonicalTypeCatalogue.fromCanonicalTypes(types);
-        } catch (java.io.IOException failure) {
+        } catch (tools.jackson.core.JacksonException failure) {
             throw new AssertionError(failure);
         }
     }

@@ -105,7 +105,7 @@ class CheckpointPublicationGrpcServiceTest {
 
         @Override
         public Uni<RunAsyncAcceptedDto> admit(
-            com.fasterxml.jackson.databind.JsonNode payload,
+            tools.jackson.databind.JsonNode payload,
             String tenantId,
             String idempotencyKey
         ) {
@@ -121,7 +121,7 @@ class CheckpointPublicationGrpcServiceTest {
 
         @Override
         public Uni<RunAsyncAcceptedDto> admit(
-            com.fasterxml.jackson.databind.JsonNode payload,
+            tools.jackson.databind.JsonNode payload,
             String tenantId,
             String idempotencyKey
         ) {

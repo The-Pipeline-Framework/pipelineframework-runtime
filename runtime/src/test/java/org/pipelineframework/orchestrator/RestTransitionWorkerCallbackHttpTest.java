@@ -71,13 +71,18 @@ class RestTransitionWorkerCallbackHttpTest {
         var result = mock(TransitionResultEnvelope.class);
         when(result.toWireResult()).thenAnswer(ignored -> {
             callback.encodingRequest.complete(callback.currentRequest.getCurrent());
-            callback.encodedOnWorkerContext.complete(Boolean.TRUE.equals(Vertx.currentContext().getLocal(WORKER_CONTEXT_KEY)));
+            var bag = Vertx.currentContext().getLocal(
+                org.pipelineframework.runtime.RuntimeAdapterBootstrap.VertxContextLocalProvider.EXECUTION_CONTEXT);
+            callback.encodedOnWorkerContext.complete(bag != null && Boolean.TRUE.equals(bag.get(WORKER_CONTEXT_KEY).orElse(null)));
             return wireResult;
         });
         callback.resultToDeliver = result;
         var mockService = mock(PipelineExecutionService.class);
         when(mockService.executePortableTransition(envelope)).thenAnswer(ignored -> {
-            Vertx.currentContext().putLocal(WORKER_CONTEXT_KEY, Boolean.TRUE);
+            Vertx.currentContext().getLocal(
+                org.pipelineframework.runtime.RuntimeAdapterBootstrap.VertxContextLocalProvider.EXECUTION_CONTEXT,
+                org.pipelineframework.runtime.RuntimeAdapterBootstrap.ExecutionContextBag::new)
+                .put(WORKER_CONTEXT_KEY, Boolean.TRUE);
             return Uni.createFrom().<TransitionResultEnvelope>emitter(emitter -> {
                 callback.result.thenAccept(emitter::complete);
                 callback.workerRequest.complete(callback.currentRequest.getCurrent());

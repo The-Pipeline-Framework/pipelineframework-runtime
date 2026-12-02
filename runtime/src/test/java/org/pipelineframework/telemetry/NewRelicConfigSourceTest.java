@@ -21,6 +21,7 @@ import java.util.Map;
 import org.junit.jupiter.api.Test;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertNull;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
 class NewRelicConfigSourceTest {
@@ -43,5 +44,7 @@ class NewRelicConfigSourceTest {
         assertEquals("30s", source.getValue("quarkus.otel.metric.export.interval"));
         assertEquals("api-key=nr-key", source.getValue("quarkus.otel.exporter.otlp.headers"));
         assertEquals("false", source.getValue("quarkus.observability.lgtm.enabled"));
+        assertNull(source.getValue("quarkus.otel.traces.sampler"));
+        assertNull(source.getValue("quarkus.otel.traces.sampler.arg"));
     }
 }

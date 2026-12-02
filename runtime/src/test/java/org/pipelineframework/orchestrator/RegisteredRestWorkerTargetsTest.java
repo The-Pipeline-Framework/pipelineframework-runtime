@@ -172,7 +172,7 @@ public class RegisteredRestWorkerTargetsTest {
 
     private byte[] contractBytes() {
         try { return PipelineJson.mapper().writeValueAsBytes(release("A", false).contract()); }
-        catch (java.io.IOException failure) { throw new IllegalStateException(failure); }
+        catch (tools.jackson.core.JacksonException failure) { throw new IllegalStateException(failure); }
     }
 
     @Test void selectedWorkerRoutesFromEachCommandPinAcrossActivationAndReconstruction() {

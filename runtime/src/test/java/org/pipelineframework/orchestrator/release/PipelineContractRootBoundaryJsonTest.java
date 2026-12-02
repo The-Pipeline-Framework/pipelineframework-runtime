@@ -18,9 +18,9 @@ class PipelineContractRootBoundaryJsonTest {
         assertEquals(contract, PipelineJson.mapper().readValue(bytes, PipelineContractDescriptor.class));
         String fractionalVersion = new String(bytes, java.nio.charset.StandardCharsets.UTF_8)
             .replace("\"schemaVersion\":1", "\"schemaVersion\":1.0000000000000000001");
-        assertThrows(com.fasterxml.jackson.core.JsonProcessingException.class,
+        assertThrows(tools.jackson.core.JacksonException.class,
             () -> PipelineJson.mapper().readValue(fractionalVersion, PipelineContractDescriptor.class));
-        var legacy = (com.fasterxml.jackson.databind.node.ObjectNode) PipelineJson.mapper().readTree(bytes);
+        var legacy = (tools.jackson.databind.node.ObjectNode) PipelineJson.mapper().readTree(bytes);
         legacy.remove("rootBoundary");
         assertTrue(PipelineJson.mapper().treeToValue(legacy, PipelineContractDescriptor.class).rootBoundary().isEmpty());
     }

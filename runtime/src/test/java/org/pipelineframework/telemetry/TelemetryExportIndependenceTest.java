@@ -4,8 +4,12 @@ import static org.junit.jupiter.api.Assertions.*;
 import io.opentelemetry.api.OpenTelemetry;
 import io.opentelemetry.api.metrics.Meter;
 import io.opentelemetry.api.trace.Tracer;
+import io.opentelemetry.context.Context;
 import io.opentelemetry.sdk.common.CompletableResultCode;
+import io.opentelemetry.sdk.trace.ReadWriteSpan;
+import io.opentelemetry.sdk.trace.ReadableSpan;
 import io.opentelemetry.sdk.trace.SdkTracerProvider;
+import io.opentelemetry.sdk.trace.SpanProcessor;
 import io.opentelemetry.sdk.trace.data.SpanData;
 import io.opentelemetry.sdk.trace.export.SimpleSpanProcessor;
 import io.opentelemetry.sdk.trace.export.SpanExporter;
@@ -17,11 +21,19 @@ import org.pipelineframework.awaitable.AwaitTelemetry;
 class TelemetryExportIndependenceTest {
     @Test
     void anEnabledInstrumentWorksWithoutAnExporter() {
-        try (var provider = SdkTracerProvider.builder().build()) {
+        var started = new AtomicInteger();
+        SpanProcessor localProcessorWithoutExporter = new SpanProcessor() {
+            @Override public void onStart(Context parentContext, ReadWriteSpan span) { started.incrementAndGet(); }
+            @Override public boolean isStartRequired() { return true; }
+            @Override public void onEnd(ReadableSpan span) {}
+            @Override public boolean isEndRequired() { return false; }
+        };
+        try (var provider = SdkTracerProvider.builder().addSpanProcessor(localProcessorWithoutExporter).build()) {
             var runtime = runtime(provider);
             var span = runtime.tracer("proof").spanBuilder("proof").startSpan();
             assertTrue(span.isRecording());
             span.end();
+            assertTrue(started.get() > 0);
             assertDoesNotThrow(() -> new AwaitTelemetry(() -> tracingPolicy(), runtime).recordProviderAdmitted());
         }
     }

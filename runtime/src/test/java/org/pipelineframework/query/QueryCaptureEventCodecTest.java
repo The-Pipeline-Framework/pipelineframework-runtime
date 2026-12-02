@@ -42,8 +42,8 @@ class QueryCaptureEventCodecTest {
     void rejectsCorruptOutputJsonWithoutInstantiatingAStoredType() throws Exception {
         String encoded = codec.encode(codec.unary(
             found("input", "{\"value\":\"safe\"}", TestOutput.class.getName())));
-        com.fasterxml.jackson.databind.node.ObjectNode corrupted =
-            (com.fasterxml.jackson.databind.node.ObjectNode) PipelineJson.mapper().readTree(encoded);
+        tools.jackson.databind.node.ObjectNode corrupted =
+            (tools.jackson.databind.node.ObjectNode) PipelineJson.mapper().readTree(encoded);
         corrupted.put("outputJson", "{");
 
         assertThrows(QueryCaptureStoreException.class,
@@ -56,8 +56,8 @@ class QueryCaptureEventCodecTest {
             "tenant", "execution", 1, "customer.find", "v1", "capture-key",
             "input", "", "", Instant.ofEpochMilli(10),
             QueryCaptureStatus.NOT_FOUND, "missing");
-        com.fasterxml.jackson.databind.node.ObjectNode corrupted =
-            (com.fasterxml.jackson.databind.node.ObjectNode) PipelineJson.mapper().readTree(
+        tools.jackson.databind.node.ObjectNode corrupted =
+            (tools.jackson.databind.node.ObjectNode) PipelineJson.mapper().readTree(
                 codec.encode(codec.unary(record)));
         corrupted.put("outputType", "missing.Type");
         corrupted.put("runtimeType", "missing.Type");
@@ -106,8 +106,8 @@ class QueryCaptureEventCodecTest {
 
     @Test
     void decodesLegacyDurableEventWithoutObservationFields() throws Exception {
-        com.fasterxml.jackson.databind.node.ObjectNode legacy =
-            (com.fasterxml.jackson.databind.node.ObjectNode) PipelineJson.mapper().readTree(
+        tools.jackson.databind.node.ObjectNode legacy =
+            (tools.jackson.databind.node.ObjectNode) PipelineJson.mapper().readTree(
                 codec.encode(codec.unary(found("input", "{\"value\":\"safe\"}", TestOutput.class.getName()))));
         List.of(
             "observationPresent", "inputTokens", "outputTokens", "totalTokens", "responseModel", "finishReason")
