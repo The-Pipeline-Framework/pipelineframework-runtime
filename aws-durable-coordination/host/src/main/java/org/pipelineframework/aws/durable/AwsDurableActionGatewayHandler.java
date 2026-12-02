@@ -5,8 +5,8 @@ import jakarta.inject.Inject;
 import jakarta.inject.Named;
 
 import com.amazonaws.services.lambda.runtime.Context;
-import com.fasterxml.jackson.core.JsonProcessingException;
-import com.fasterxml.jackson.databind.ObjectMapper;
+import tools.jackson.core.JacksonException;
+import tools.jackson.databind.ObjectMapper;
 import org.pipelineframework.aws.durable.model.AwsDurableOperation;
 import org.pipelineframework.orchestrator.ExecutionDispatchPin;
 import org.pipelineframework.orchestrator.RegisteredRestWorkerTargets;
@@ -44,7 +44,7 @@ public final class AwsDurableActionGatewayHandler
             input = org.pipelineframework.config.pipeline.PipelineJson.mapper().readValue(
                 request.inputJson().orElseThrow(() -> new IllegalArgumentException("inputJson is required")),
                 AwsDurableHumanCompletionRequest.class);
-        } catch (java.io.IOException malformed) {
+        } catch (tools.jackson.core.JacksonException malformed) {
             throw new IllegalArgumentException("Invalid canonical human completion request", malformed);
         }
         var command = new org.pipelineframework.awaitable.AwaitCompletionCommand(pin.tenantId(), identity.interactionId(),
@@ -53,7 +53,7 @@ public final class AwsDurableActionGatewayHandler
         try {
             return AwsDurableActionResponse.result(mapper.writeValueAsString(
                 org.pipelineframework.awaitable.dto.AwaitDtoMapper.toCompletionResponse(accepted)));
-        } catch (JsonProcessingException failure) {
+        } catch (JacksonException failure) {
             throw new IllegalStateException("Cannot serialize human completion receipt", failure);
         }
     }
@@ -62,7 +62,7 @@ public final class AwsDurableActionGatewayHandler
         BindingIdentity identity;
         try {
             identity = mapper.readValue(request.inputJson().orElseThrow(), BindingIdentity.class);
-        } catch (JsonProcessingException failure) {
+        } catch (JacksonException failure) {
             throw new IllegalArgumentException("An exact worker binding identity is required");
         }
         var target = new PipelineWorkerAvailabilityRequest(request.tenantId(), request.pipelineId().orElseThrow(),

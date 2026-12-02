@@ -8,7 +8,7 @@ import static org.mockito.Mockito.when;
 
 import java.util.Optional;
 
-import com.fasterxml.jackson.databind.ObjectMapper;
+import tools.jackson.databind.ObjectMapper;
 import org.junit.jupiter.api.Test;
 import org.mockito.ArgumentCaptor;
 import org.pipelineframework.aws.durable.model.AwsDurableExecutionInput;
@@ -35,7 +35,7 @@ class AwsDurableExecutionStarterTest {
 
     @Test
     void oldIngressWireShapeOmitsTheHttpAttemptIdentifier() throws Exception {
-        var mapper = new ObjectMapper().registerModule(new com.fasterxml.jackson.datatype.jdk8.Jdk8Module());
+        var mapper = tools.jackson.databind.json.JsonMapper.builder().build();
         var input = new AwsDurableExecutionInput(
             "tenant", "stable-key", "pipeline", "contract", "release", "{}", Optional.empty(), 1);
         String wire = mapper.writeValueAsString(input);

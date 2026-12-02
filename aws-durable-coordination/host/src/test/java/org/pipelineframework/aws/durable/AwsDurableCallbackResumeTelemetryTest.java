@@ -107,7 +107,7 @@ class AwsDurableCallbackResumeTelemetryTest {
     @Test
     void normalApiReturnProvidesOnlyTheHostObservationTimestamp() {
         var lambda = mock(software.amazon.awssdk.services.lambda.LambdaClient.class);
-        var client = new AwsDurableCallbackClient(lambda, new com.fasterxml.jackson.databind.ObjectMapper(),
+        var client = new AwsDurableCallbackClient(lambda, new tools.jackson.databind.ObjectMapper(),
             Clock.fixed(Instant.ofEpochMilli(8_123), ZoneOffset.UTC));
 
         long observedAt = client.sendSuccessObserved(binding(identity(1, 1)), new org.pipelineframework.aws.durable.model.AwsDurableCallbackSignal(
@@ -207,7 +207,7 @@ class AwsDurableCallbackResumeTelemetryTest {
         private final AwsDurableCallbackBindingRepository repository = new AwsDurableCallbackBindingRepository(
             dynamo.client, TABLE, telemetry, Clock.fixed(Instant.ofEpochMilli(5_500), ZoneOffset.UTC));
         private final AwsDurableControlPlaneActions actions = new AwsDurableControlPlaneActions(controlPlane,
-            repository, mock(AwsDurableInputDecoder.class), new com.fasterxml.jackson.databind.ObjectMapper(),
+            repository, mock(AwsDurableInputDecoder.class), new tools.jackson.databind.ObjectMapper(),
             Duration.ofSeconds(1), Duration.ofHours(1), telemetry);
 
         private AttributionFixture() {

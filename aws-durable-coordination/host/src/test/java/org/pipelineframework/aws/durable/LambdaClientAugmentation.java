@@ -3,7 +3,7 @@ package org.pipelineframework.aws.durable;
 import io.quarkus.arc.deployment.SyntheticBeanBuildItem;
 import io.quarkus.gizmo2.Const;
 import io.quarkus.gizmo2.desc.MethodDesc;
-import io.quarkus.test.QuarkusUnitTest;
+import io.quarkus.test.QuarkusExtensionTest;
 import jakarta.inject.Singleton;
 import software.amazon.awssdk.awscore.client.builder.AwsClientBuilder;
 import software.amazon.awssdk.regions.Region;
@@ -14,15 +14,15 @@ import software.amazon.awssdk.utils.builder.SdkBuilder;
 final class LambdaClientAugmentation {
     private LambdaClientAugmentation() {}
 
-    static QuarkusUnitTest fallback() {
-        return new QuarkusUnitTest().overrideConfigKey("quarkus.devservices.enabled", "false")
+    static QuarkusExtensionTest fallback() {
+        return new QuarkusExtensionTest().overrideConfigKey("quarkus.devservices.enabled", "false")
             .overrideConfigKey("quarkus.http.test-port", "0")
             .overrideConfigKey("quarkus.grpc.server.test-port", "0")
             .withApplicationRoot(archive -> archive.addClasses(
                 AwsDurableLambdaClientProducer.class, LambdaClientAugmentation.class));
     }
 
-    static QuarkusUnitTest sdkDefault() {
+    static QuarkusExtensionTest sdkDefault() {
         return fallback().addBuildChainCustomizer(chain -> chain.addBuildStep(context ->
             // Quarkiverse AmazonClientExtensionsProcessor registers an unprioritized default bean
             // (priority 0), rather than a regular bean. Preserve that competing-default behavior.

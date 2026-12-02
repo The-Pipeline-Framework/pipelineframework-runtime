@@ -1,20 +1,20 @@
 package org.pipelineframework.aws.durable;
 
-import com.fasterxml.jackson.databind.JsonNode;
-import com.fasterxml.jackson.databind.ObjectMapper;
-import com.fasterxml.jackson.dataformat.yaml.YAMLFactory;
+import tools.jackson.databind.JsonNode;
+import tools.jackson.databind.ObjectMapper;
+import tools.jackson.dataformat.yaml.YAMLFactory;
 import org.junit.jupiter.api.Test;
 
 import java.util.List;
 import java.util.Map;
-import com.fasterxml.jackson.databind.node.ObjectNode;
+import tools.jackson.databind.node.ObjectNode;
 
 import static org.junit.jupiter.api.Assertions.*;
 
 class AwsDurableDeploymentHardeningTest {
     private JsonNode template() throws Exception {
         try (var input = getClass().getResourceAsStream("/aws-durable-queue-async.yaml")) {
-            return DeploymentProfileTestSupport.hardened(new ObjectMapper(new YAMLFactory()).readTree(input));
+            return DeploymentProfileTestSupport.hardened(tools.jackson.dataformat.yaml.YAMLMapper.builder().build().readTree(input));
         }
     }
 
@@ -22,7 +22,7 @@ class AwsDurableDeploymentHardeningTest {
     private static void assertInheritedProperties(JsonNode actual, JsonNode defaults, String... overrides) {
         var replaced = java.util.Set.of(overrides);
         assertFalse(actual.has("<<"), "CloudFormation requires literal properties");
-        defaults.fields().forEachRemaining(entry -> {
+        defaults.properties().forEach(entry -> {
             if (!replaced.contains(entry.getKey())) {
                 assertEquals(entry.getValue(), actual.path(entry.getKey()), entry.getKey());
             }
@@ -34,7 +34,7 @@ class AwsDurableDeploymentHardeningTest {
         var resources = template().path("Resources");
         var names = new java.util.HashSet<String>();
         int hosts = 0;
-        var entries = resources.fields();
+        var entries = resources.properties().iterator();
         while (entries.hasNext()) {
             var entry = entries.next();
             if (!entry.getKey().endsWith("Function")) continue;
@@ -78,7 +78,7 @@ class AwsDurableDeploymentHardeningTest {
     void everyFunctionHasFiniteEncryptedLogsErrorsThrottlesAndAnOwnedAlarmDestination() throws Exception {
         var template = template(); var resources = template.path("Resources");
         assertFalse(template.path("Parameters").path("AlarmTopicArn").has("Default"));
-        var entries = resources.fields();
+        var entries = resources.properties().iterator();
         while (entries.hasNext()) {
             var entry = entries.next(); var resource = entry.getValue();
             if (entry.getKey().endsWith("Function")) {
@@ -115,13 +115,13 @@ class AwsDurableDeploymentHardeningTest {
             var statements = resources.path(role).path("Properties").path("Policies").get(0).path("PolicyDocument").path("Statement");
             boolean read = false, decrypt = false;
             for (var statement : statements) {
-                if (statement.path("Action").asText().equals("secretsmanager:GetSecretValue")) {
+                if (statement.path("Action").asString("").equals("secretsmanager:GetSecretValue")) {
                     read = true;
-                    assertEquals("SigningSecretAccessArns", statement.path("Resource").asText());
+                    assertEquals("SigningSecretAccessArns", statement.path("Resource").asString(""));
                 }
-                if (statement.path("Resource").asText().equals("SigningKmsAccessArns")) {
+                if (statement.path("Resource").asString("").equals("SigningKmsAccessArns")) {
                     decrypt = true;
-                    assertEquals("kms:Decrypt", statement.path("Action").asText());
+                    assertEquals("kms:Decrypt", statement.path("Action").asString(""));
                     assertTrue(statement.path("Condition").toString().contains("kms:EncryptionContext:SecretARN"));
                     assertTrue(statement.path("Condition").toString().contains("secretsmanager.${AWS::Region}.amazonaws.com"));
                 }
@@ -146,7 +146,7 @@ class AwsDurableDeploymentHardeningTest {
         assertFalse(template.path("Parameters").path("ReleaseArtifactId").has("Default"));
         var encoded = template.path("Resources").path("ActionFunction").path("Properties")
             .path("Environment").path("Variables").path("TPF_AWS_DURABLE_CONFIGURATION").asText();
-        var configuration = new ObjectMapper().readTree(encoded);
+        var configuration = tools.jackson.databind.json.JsonMapper.builder().build().readTree(encoded);
         assertEquals("${ContractVersion}", configuration.path("worker.sqs.contract-version").asText());
         assertEquals("${ReleaseArtifactId}", configuration.path("worker.sqs.artifact-id").asText());
     }
@@ -154,7 +154,7 @@ class AwsDurableDeploymentHardeningTest {
     @Test
     void explicitSemanticConfigurationAndHostLimitsAreWiredBeforeAdmission() throws Exception {
         var template = template(); var env = template.path("Resources").path("ActionFunction").path("Properties").path("Environment").path("Variables");
-        var configuration = new ObjectMapper().readTree(env.path("TPF_AWS_DURABLE_CONFIGURATION").asText());
+        var configuration = tools.jackson.databind.json.JsonMapper.builder().build().readTree(env.path("TPF_AWS_DURABLE_CONFIGURATION").asText());
         assertEquals("QUEUE_ASYNC", configuration.path("mode").asText());
         assertEquals("dynamo", configuration.path("state-provider").asText());
         assertEquals("true", configuration.path("strict-startup").asText());
@@ -227,9 +227,9 @@ class AwsDurableDeploymentHardeningTest {
             .path("Targets").get(0)).put("Arn", "ReconciliationFunction.Arn");
         assertThrows(AssertionError.class, () -> validateReleaseContract(mutableRepair));
         var incompleteManifest = original.deepCopy();
-        ((com.fasterxml.jackson.databind.node.ArrayNode) incompleteManifest.path("Outputs")
+        ((tools.jackson.databind.node.ArrayNode) incompleteManifest.path("Outputs")
             .path("DeploymentReleaseManifest").path("Value"))
-            .set(0, new ObjectMapper().getNodeFactory().textNode("{\"schemaVersion\":1}"));
+            .set(0, tools.jackson.databind.json.JsonMapper.builder().build().getNodeFactory().stringNode("{\"schemaVersion\":1}"));
         assertThrows(AssertionError.class, () -> validateReleaseContract(incompleteManifest));
     }
 
@@ -267,11 +267,11 @@ class AwsDurableDeploymentHardeningTest {
             assertFalse(template.path("Parameters").path(name).has("Default"));
         }
         assertEquals(List.of("FRESH_RELEASE_ISOLATED_STACK", "DRAINED_RELEASE_MIGRATION", "RETAINED_RELEASE_VERSIONS"),
-            new ObjectMapper().convertValue(template.path("Parameters").path("ReleaseIsolationMode").path("AllowedValues"), List.class));
+            tools.jackson.databind.json.JsonMapper.builder().build().convertValue(template.path("Parameters").path("ReleaseIsolationMode").path("AllowedValues"), List.class));
         assertTrue(template.path("Rules").has("ReleaseIsolationValidated"));
         assertEquals("ReleaseIsolationValidation", template.path("Rules").path("ReleaseIsolationValidated")
             .path("Assertions").get(0).path("Assert").get(0).asText());
-        var manifest = new ObjectMapper().readTree(template.path("Outputs").path("DeploymentReleaseManifest").path("Value").get(0).asText());
+        var manifest = tools.jackson.databind.json.JsonMapper.builder().build().readTree(template.path("Outputs").path("DeploymentReleaseManifest").path("Value").get(0).asText());
         assertEquals(2, manifest.path("schemaVersion").asInt());
         for (var identity : Map.of("pipelineId", "PipelineId", "contractVersion", "ContractVersion", "releaseId", "ReleaseVersion",
             "artifactId", "ReleaseArtifactId", "artifactSha256", "ReleaseArtifactDigest").entrySet()) {
@@ -280,7 +280,7 @@ class AwsDurableDeploymentHardeningTest {
         assertEquals(10, manifest.path("functionVersionArns").size());
         assertEquals("${ResumeTokenSecretVersion}", manifest.path("signing").path("resumeToken").path("versionId").asText());
         assertEquals("${WorkerSharedSecretVersion}", manifest.path("signing").path("worker").path("versionId").asText());
-        var entries = resources.fields();
+        var entries = resources.properties().iterator();
         while (entries.hasNext()) {
             var resource = entries.next().getValue();
             if (List.of("AWS::IAM::Role", "AWS::SQS::Queue", "AWS::SQS::QueuePolicy", "AWS::Lambda::EventSourceMapping",

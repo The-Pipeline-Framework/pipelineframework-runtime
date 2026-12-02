@@ -1,7 +1,7 @@
 package org.pipelineframework.aws.durable;
 
-import com.fasterxml.jackson.core.JsonProcessingException;
-import com.fasterxml.jackson.databind.ObjectWriter;
+import tools.jackson.core.JacksonException;
+import tools.jackson.databind.ObjectWriter;
 import io.smallrye.common.annotation.Blocking;
 import io.smallrye.mutiny.Uni;
 import jakarta.inject.Inject;
@@ -58,7 +58,7 @@ public class AwsDurableHttpRuntimeIdentityResource {
         }
         try {
             return Response.ok(IDENTITY_JSON.writeValueAsBytes(observed), MediaType.APPLICATION_JSON).build();
-        } catch (JsonProcessingException invalid) {
+        } catch (JacksonException invalid) {
             return unavailable();
         }
     }

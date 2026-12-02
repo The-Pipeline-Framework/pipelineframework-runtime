@@ -6,8 +6,8 @@ import java.time.temporal.ChronoUnit;
 import java.util.Objects;
 import java.util.Optional;
 
-import com.fasterxml.jackson.core.JsonProcessingException;
-import com.fasterxml.jackson.databind.ObjectMapper;
+import tools.jackson.core.JacksonException;
+import tools.jackson.databind.ObjectMapper;
 import org.pipelineframework.aws.durable.model.AwsDurableActionRequest;
 import org.pipelineframework.aws.durable.model.AwsDurableActionResponse;
 import org.pipelineframework.aws.durable.model.AwsDurableAwaitCheckpoint;
@@ -317,7 +317,7 @@ public final class AwsDurableControlPlaneActions implements AwsDurableActionInvo
         try {
             command = org.pipelineframework.config.pipeline.PipelineJson.mapper().readValue(
                 required(request.inputJson(), "inputJson"), org.pipelineframework.orchestrator.AwaitItemContinuationCommand.class);
-        } catch (java.io.IOException malformed) {
+        } catch (tools.jackson.core.JacksonException malformed) {
             throw new IllegalArgumentException("Invalid item continuation command", malformed);
         }
         if (!request.tenantId().equals(command.tenantId())
@@ -340,7 +340,7 @@ public final class AwsDurableControlPlaneActions implements AwsDurableActionInvo
 
     private static String canonicalJson(Object value) {
         try { return org.pipelineframework.config.pipeline.PipelineJson.mapper().writeValueAsString(value); }
-        catch (java.io.IOException failure) { throw new IllegalStateException("Cannot serialize item continuation result", failure); }
+        catch (tools.jackson.core.JacksonException failure) { throw new IllegalStateException("Cannot serialize item continuation result", failure); }
     }
 
     private AwsDurableActionResponse awaitCheckpoint(AwsDurableActionRequest request) {
@@ -448,7 +448,7 @@ public final class AwsDurableControlPlaneActions implements AwsDurableActionInvo
     private String json(Object value) {
         try {
             return mapper.writeValueAsString(value);
-        } catch (JsonProcessingException exception) {
+        } catch (JacksonException exception) {
             throw new IllegalStateException("TPF result could not be serialized", exception);
         }
     }

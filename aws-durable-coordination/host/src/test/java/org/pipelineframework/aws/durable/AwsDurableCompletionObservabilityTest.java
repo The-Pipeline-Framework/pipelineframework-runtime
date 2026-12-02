@@ -12,9 +12,8 @@ import java.util.List;
 import java.util.Optional;
 import java.util.OptionalLong;
 
-import com.fasterxml.jackson.databind.JsonNode;
-import com.fasterxml.jackson.databind.ObjectMapper;
-import com.fasterxml.jackson.datatype.jdk8.Jdk8Module;
+import tools.jackson.databind.JsonNode;
+import tools.jackson.databind.ObjectMapper;
 import io.smallrye.mutiny.Uni;
 import org.junit.jupiter.api.Test;
 import org.pipelineframework.aws.durable.model.AwsDurableActionRequest;
@@ -24,7 +23,7 @@ import org.pipelineframework.orchestrator.AwaitCompletionObservationPage;
 import org.pipelineframework.orchestrator.PipelineControlPlane;
 
 class AwsDurableCompletionObservabilityTest {
-    private final ObjectMapper mapper = new ObjectMapper().registerModule(new Jdk8Module());
+    private final ObjectMapper mapper = tools.jackson.databind.json.JsonMapper.builder().build();
 
     @Test
     void completionStatesUseBoundedDimensionsAndOnlyNativeReleaseLatency() throws Exception {

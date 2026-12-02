@@ -135,7 +135,7 @@ public class AwsDurableReleaseRouter {
                             throw new IllegalStateException("Continuation result does not match the dispatched attempt");
                         }
                         return result;
-                    } catch (java.io.IOException invalid) { throw new IllegalStateException("Invalid continuation response", invalid); }
+                    } catch (tools.jackson.core.JacksonException invalid) { throw new IllegalStateException("Invalid continuation response", invalid); }
                 }).runSubscriptionOn(Infrastructure.getDefaultWorkerPool());
             });
         });
@@ -203,7 +203,7 @@ public class AwsDurableReleaseRouter {
             var batch = PipelineJson.mapper().readValue(invokeRaw(binding, payload, remaining), SQSBatchResponse.class);
             if (batch.getBatchItemFailures() == null) throw new IllegalStateException("Pinned entry response is incomplete");
             return batch.getBatchItemFailures().isEmpty() ? SqsMessageDisposition.ACKNOWLEDGE : SqsMessageDisposition.RETRY;
-        } catch (java.io.IOException failure) { throw new IllegalStateException("Pinned entry response is invalid", failure); }
+        } catch (tools.jackson.core.JacksonException failure) { throw new IllegalStateException("Pinned entry response is invalid", failure); }
     }
 
     private String invokeRaw(PipelineReleaseEntryBinding binding, String payload, LongSupplier remaining) {

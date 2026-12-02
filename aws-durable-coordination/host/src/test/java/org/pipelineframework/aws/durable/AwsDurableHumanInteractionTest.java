@@ -6,8 +6,7 @@ import static org.mockito.Mockito.*;
 
 import java.time.Duration;
 import java.util.Optional;
-import com.fasterxml.jackson.databind.ObjectMapper;
-import com.fasterxml.jackson.datatype.jdk8.Jdk8Module;
+import tools.jackson.databind.ObjectMapper;
 import io.smallrye.mutiny.Uni;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.params.ParameterizedTest;
@@ -22,7 +21,7 @@ import software.amazon.awssdk.services.lambda.model.InvokeRequest;
 import software.amazon.awssdk.services.lambda.model.InvokeResponse;
 
 class AwsDurableHumanInteractionTest {
-    private static final ObjectMapper JSON = new ObjectMapper().registerModule(new Jdk8Module());
+    private static final ObjectMapper JSON = tools.jackson.databind.json.JsonMapper.builder().build();
     private static final AwsDurableExecutionCheckpoint PIN = new AwsDurableExecutionCheckpoint("tenant", "execution", "pipeline", "contract", "A1");
     private static final AwsDurableAwaitIdentity IDENTITY = new AwsDurableAwaitIdentity("tenant", "execution", "interaction", "correlation", 8);
     private static final ExecutionSemanticCheckpoint SEMANTIC = new ExecutionSemanticCheckpoint("tenant", "execution", "pipeline", "contract", "A1", ExecutionStatus.WAITING_EXTERNAL);
@@ -79,7 +78,7 @@ class AwsDurableHumanInteractionTest {
     @ParameterizedTest @ValueSource(strings = {"idempotencyKey", "responsePayload", "actor"})
     void malformedHumanInputFailsBeforeNativeCall(String field) throws Exception {
         var input = JSON.valueToTree(new AwsDurableHumanCompletionRequest("key", CANONICAL, "reviewer"));
-        ((com.fasterxml.jackson.databind.node.ObjectNode) input).remove(field);
+        ((tools.jackson.databind.node.ObjectNode) input).remove(field);
         var service = mock(PipelineExecutionService.class);
         var gateway = new AwsDurableActionGatewayHandler(); gateway.mapper = JSON; gateway.executionService = service;
         assertThatThrownBy(() -> gateway.handleRequest(AwsDurableActionRequest.completeHumanAwait(PIN, IDENTITY, JSON.writeValueAsString(input)), null))
@@ -90,7 +89,7 @@ class AwsDurableHumanInteractionTest {
     @Test void previousPublishedActionEnumRejectsBothNewOperationsInsteadOfLegacySubmission() throws Exception {
         for (var operation : new AwsDurableOperation[]{AwsDurableOperation.COMPLETE_HUMAN_AWAIT, AwsDurableOperation.READ_AWAIT_INTERACTION}) {
             assertThatThrownBy(() -> JSON.readValue(JSON.writeValueAsString(operation), PreviousOperation.class))
-                .isInstanceOf(com.fasterxml.jackson.databind.exc.InvalidFormatException.class);
+                .isInstanceOf(tools.jackson.databind.exc.InvalidFormatException.class);
         }
         assertThat(JSON.readValue("\"SUBMIT\"", PreviousOperation.class)).isEqualTo(PreviousOperation.SUBMIT);
     }

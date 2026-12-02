@@ -9,9 +9,9 @@ import java.util.Optional;
 import java.util.Set;
 import java.util.function.Function;
 
-import com.fasterxml.jackson.databind.ObjectMapper;
-import com.fasterxml.jackson.core.StreamReadFeature;
-import com.fasterxml.jackson.core.JsonFactory;
+import tools.jackson.databind.ObjectMapper;
+import tools.jackson.databind.json.JsonMapper;
+import tools.jackson.core.StreamReadFeature;
 import io.smallrye.config.ConfigSourceContext;
 import io.smallrye.config.ConfigSourceFactory;
 import io.smallrye.config.ConfigValue;
@@ -468,17 +468,15 @@ public final class AwsDurableDeploymentConfigSourceFactory implements ConfigSour
             "worker.sqs.artifact-digest", "worker.sqs.visibility-timeout",
             "worker.sqs.request-queue-url", "worker.sqs.response-queue-url");
         try {
-            var mapper = new ObjectMapper(JsonFactory.builder().enable(StreamReadFeature.STRICT_DUPLICATE_DETECTION).build());
+            var mapper = JsonMapper.builder().enable(StreamReadFeature.STRICT_DUPLICATE_DETECTION).build();
             var object = mapper.readTree(encoded.orElseThrow());
             if (!object.isObject()) throw new IllegalArgumentException("Deployment settings must be an object");
             var settings = new java.util.HashMap<String, String>();
-            var entries = object.fields();
-            while (entries.hasNext()) {
-                var entry = entries.next();
-                if (!allowed.contains(entry.getKey()) || !entry.getValue().isTextual()) {
+            for (var entry : object.properties()) {
+                if (!allowed.contains(entry.getKey()) || !entry.getValue().isString()) {
                     throw new IllegalArgumentException("Unsupported deployment setting");
                 }
-                settings.put("pipeline.orchestrator." + entry.getKey(), entry.getValue().asText());
+                settings.put("pipeline.orchestrator." + entry.getKey(), entry.getValue().asString());
             }
             return Map.copyOf(settings);
         } catch (Exception invalid) {

@@ -226,7 +226,7 @@ class AwsDurableDeploymentConfigSourceFactoryTest {
             compact.put(entry.getKey().substring("pipeline.orchestrator.".length()), entry.getValue());
             return true;
         });
-        values.put("tpf.aws.durable.configuration", new com.fasterxml.jackson.databind.ObjectMapper().writeValueAsString(compact));
+        values.put("tpf.aws.durable.configuration", new tools.jackson.databind.ObjectMapper().writeValueAsString(compact));
         var requests = new ArrayList<GetSecretValueRequest>();
         var override = new PropertiesConfigSource(Map.of("pipeline.orchestrator.sqs.local-loopback", "true"),
             "unsafe-override", ordinal);
@@ -424,7 +424,7 @@ class AwsDurableDeploymentConfigSourceFactoryTest {
             compact.put(entry.getKey().substring("pipeline.orchestrator.".length()), entry.getValue());
             return true;
         });
-        values.put("tpf.aws.durable.configuration", new com.fasterxml.jackson.databind.ObjectMapper().writeValueAsString(compact));
+        values.put("tpf.aws.durable.configuration", new tools.jackson.databind.ObjectMapper().writeValueAsString(compact));
         var requests = new ArrayList<GetSecretValueRequest>();
         var config = build(values, requests);
         assertThat(config.getConfigMapping(PipelineOrchestratorConfig.class).dynamo().executionTable()).isEqualTo("test_execution");

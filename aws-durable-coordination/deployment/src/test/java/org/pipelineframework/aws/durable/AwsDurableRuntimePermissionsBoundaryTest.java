@@ -1,8 +1,8 @@
 package org.pipelineframework.aws.durable;
 
-import com.fasterxml.jackson.databind.JsonNode;
-import com.fasterxml.jackson.databind.ObjectMapper;
-import com.fasterxml.jackson.dataformat.yaml.YAMLFactory;
+import tools.jackson.databind.JsonNode;
+import tools.jackson.databind.ObjectMapper;
+import tools.jackson.dataformat.yaml.YAMLFactory;
 import java.util.HashSet;
 import java.util.Set;
 import java.util.regex.Pattern;
@@ -18,7 +18,7 @@ class AwsDurableRuntimePermissionsBoundaryTest {
 
     private JsonNode template() throws Exception {
         try (var input = getClass().getResourceAsStream("/aws-durable-queue-async.yaml")) {
-            return new ObjectMapper(new YAMLFactory()).readTree(input);
+            return tools.jackson.dataformat.yaml.YAMLMapper.builder().build().readTree(input);
         }
     }
 
@@ -42,7 +42,7 @@ class AwsDurableRuntimePermissionsBoundaryTest {
     void everyExplicitRoleUsesSameConditionalBoundaryWithoutChangingRetention() throws Exception {
         JsonNode template = template();
         Set<String> observed = new HashSet<>();
-        var fields = template.path("Resources").fields();
+        var fields = template.path("Resources").properties().iterator();
         while (fields.hasNext()) {
             var entry = fields.next();
             JsonNode resource = entry.getValue();

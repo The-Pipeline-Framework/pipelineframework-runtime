@@ -4,7 +4,7 @@ import java.util.Objects;
 
 import com.amazonaws.services.lambda.runtime.Context;
 import com.amazonaws.services.lambda.runtime.RequestHandler;
-import com.fasterxml.jackson.databind.ObjectMapper;
+import tools.jackson.databind.ObjectMapper;
 import org.pipelineframework.aws.durable.model.AwsDurableExecutionInput;
 import org.pipelineframework.aws.durable.model.AwsDurableStartResponse;
 import software.amazon.awssdk.services.lambda.LambdaClient;

@@ -1,8 +1,8 @@
 package org.pipelineframework.aws.durable;
 
-import com.fasterxml.jackson.databind.JsonNode;
-import com.fasterxml.jackson.databind.ObjectMapper;
-import com.fasterxml.jackson.dataformat.yaml.YAMLFactory;
+import tools.jackson.databind.JsonNode;
+import tools.jackson.databind.ObjectMapper;
+import tools.jackson.dataformat.yaml.YAMLFactory;
 import java.util.HashSet;
 import java.util.Set;
 import org.junit.jupiter.api.Test;
@@ -12,7 +12,7 @@ class AwsDurablePinnedWorkerDeploymentTest {
     @Test
     void attachmentOwnsOnlyWorkerResourcesAndUsesOnlyLaneAndCredentialPermissions() throws Exception {
         try (var input = getClass().getResourceAsStream("/aws-durable-pinned-worker.yaml")) {
-            var template = new ObjectMapper(new YAMLFactory()).readTree(input);
+            var template = tools.jackson.dataformat.yaml.YAMLMapper.builder().build().readTree(input);
             assertFalse(template.has("Transform"));
             var resources = template.required("Resources");
             var types = new HashSet<String>();

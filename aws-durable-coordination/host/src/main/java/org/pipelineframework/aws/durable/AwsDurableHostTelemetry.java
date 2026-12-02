@@ -10,8 +10,8 @@ import java.util.Map;
 import java.util.Objects;
 import java.util.function.Consumer;
 
-import com.fasterxml.jackson.core.JsonProcessingException;
-import com.fasterxml.jackson.databind.ObjectMapper;
+import tools.jackson.core.JacksonException;
+import tools.jackson.databind.ObjectMapper;
 import org.pipelineframework.orchestrator.AwaitCompletionObservation;
 import org.pipelineframework.orchestrator.AwaitCompletionObservationPage;
 
@@ -150,7 +150,7 @@ final class AwsDurableHostTelemetry {
                 .digest(correlation.getBytes(StandardCharsets.UTF_8))));
             event.putAll(fields);
             sink.accept(mapper.writeValueAsString(event));
-        } catch (JsonProcessingException | NoSuchAlgorithmException | RuntimeException unavailable) {
+        } catch (NoSuchAlgorithmException | RuntimeException unavailable) {
             // Telemetry is best effort and never participates in control-plane authority.
         }
     }

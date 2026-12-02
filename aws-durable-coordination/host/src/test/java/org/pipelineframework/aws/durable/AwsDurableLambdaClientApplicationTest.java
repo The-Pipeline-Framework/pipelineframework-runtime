@@ -2,7 +2,7 @@ package org.pipelineframework.aws.durable;
 
 import static org.assertj.core.api.Assertions.assertThat;
 
-import io.quarkus.test.QuarkusUnitTest;
+import io.quarkus.test.QuarkusExtensionTest;
 import jakarta.enterprise.inject.Produces;
 import jakarta.inject.Inject;
 import jakarta.inject.Singleton;
@@ -17,7 +17,7 @@ import software.amazon.awssdk.services.lambda.LambdaClient;
 @Isolated
 class AwsDurableLambdaClientApplicationTest {
     @RegisterExtension
-    static final QuarkusUnitTest application = LambdaClientAugmentation.sdkDefault()
+    static final QuarkusExtensionTest application = LambdaClientAugmentation.sdkDefault()
         .withApplicationRoot(archive -> archive.addClasses(AwsDurableLambdaClientProducer.class,
             LambdaClientAugmentation.class,
             ApplicationClientProducer.class));

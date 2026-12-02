@@ -35,7 +35,7 @@ public class CompiledAwsDurableInputDecoder implements AwsDurableInputDecoder {
                 throw new IllegalArgumentException("Input type does not match the compiled entry type");
             }
             return codec.decode(payload);
-        } catch (java.io.IOException malformed) { throw new IllegalArgumentException("Input is not a typed TPF payload", malformed); }
+        } catch (tools.jackson.core.JacksonException malformed) { throw new IllegalArgumentException("Input is not a typed TPF payload", malformed); }
     }
 
     /** Resolves the root input's Java type, with a first-step fallback for flat contracts. */

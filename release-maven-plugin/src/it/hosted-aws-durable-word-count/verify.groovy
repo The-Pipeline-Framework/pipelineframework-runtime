@@ -12,7 +12,7 @@ assert release.deployment.bindings.empty
 assert release.deployment.check.input.payloadEncoding == 'application/tpf-transition+json'
 new ZipFile(new File(basedir, 'target/function.zip')).withCloseable { zip ->
   assert zip.getEntry('META-INF/pipeline/pipeline-contract.json')
-  def lambdaRuntime = zip.getEntry('lib/io.quarkus.quarkus-amazon-lambda-3.39.2.jar')
+  def lambdaRuntime = zip.getEntry('lib/io.quarkus.quarkus-amazon-lambda-4.0.1.jar')
   assert lambdaRuntime
   def handlerPresent = false
   new java.util.zip.ZipInputStream(zip.getInputStream(lambdaRuntime)).withCloseable { nested ->

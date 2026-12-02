@@ -7,7 +7,7 @@ import java.util.stream.Collectors;
 import jakarta.enterprise.context.ApplicationScoped;
 import jakarta.inject.Inject;
 
-import com.fasterxml.jackson.databind.ObjectMapper;
+import tools.jackson.databind.ObjectMapper;
 import org.pipelineframework.aws.durable.model.AwsDurableAwaitCheckpoint;
 import org.pipelineframework.orchestrator.PipelineControlPlane;
 import org.pipelineframework.awaitable.store.DynamoAwaitInteractionKeyDecoder;

@@ -7,8 +7,7 @@ import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicReference;
 
-import com.fasterxml.jackson.databind.ObjectMapper;
-import com.fasterxml.jackson.datatype.jdk8.Jdk8Module;
+import tools.jackson.databind.ObjectMapper;
 import org.junit.jupiter.api.Test;
 import org.pipelineframework.aws.durable.model.AwsDurableActionResponse;
 import org.pipelineframework.aws.durable.model.AwsDurableAwaitIdentity;
@@ -21,7 +20,7 @@ import software.amazon.lambda.durable.model.ExecutionStatus;
 import software.amazon.lambda.durable.testing.LocalDurableTestRunner;
 
 class AwsDurableCoordinatorHandlerTest {
-    private static final ObjectMapper JSON = new ObjectMapper().registerModule(new Jdk8Module());
+    private static final ObjectMapper JSON = tools.jackson.databind.json.JsonMapper.builder().build();
 
     private static AwsDurableActionResponse waiting(AwsDurableExecutionCheckpoint execution, String interaction, String correlation) {
         return AwsDurableActionResponse.observation("WAITING_EXTERNAL", Optional.of(

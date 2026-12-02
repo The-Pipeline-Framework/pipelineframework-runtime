@@ -1,10 +1,9 @@
 package org.pipelineframework.aws.durable;
 
-import com.fasterxml.jackson.databind.DeserializationFeature;
-import com.fasterxml.jackson.databind.ObjectMapper;
-import com.fasterxml.jackson.databind.SerializationFeature;
-import com.fasterxml.jackson.datatype.jdk8.Jdk8Module;
-import com.fasterxml.jackson.datatype.jsr310.JavaTimeModule;
+import tools.jackson.databind.DeserializationFeature;
+import tools.jackson.databind.ObjectMapper;
+import tools.jackson.databind.cfg.DateTimeFeature;
+import tools.jackson.databind.json.JsonMapper;
 import java.time.Duration;
 import java.util.Objects;
 import org.pipelineframework.aws.durable.model.AwsDurableAwaitIdentity;
@@ -21,8 +20,9 @@ import org.pipelineframework.aws.durable.model.AwsDurableExecutionStatusPoll;
 import software.amazon.lambda.durable.DurableContext;
 import software.amazon.lambda.durable.DurableConfig;
 import software.amazon.lambda.durable.DurableHandler;
+import software.amazon.lambda.durable.TypeToken;
 import software.amazon.lambda.durable.model.WaitForConditionResult;
-import software.amazon.lambda.durable.serde.JacksonSerDes;
+import software.amazon.lambda.durable.serde.SerDes;
 import software.amazon.awssdk.core.client.config.ClientOverrideConfiguration;
 import software.amazon.awssdk.http.apache.ApacheHttpClient;
 import software.amazon.awssdk.services.lambda.LambdaClient;
@@ -53,13 +53,25 @@ public final class AwsDurableCoordinatorHandler
 
     @Override
     protected DurableConfig createConfiguration() {
-        ObjectMapper objectMapper = new ObjectMapper()
-            .registerModule(new Jdk8Module())
-            .registerModule(new JavaTimeModule())
-            .disable(SerializationFeature.WRITE_DATES_AS_TIMESTAMPS)
-            .disable(DeserializationFeature.FAIL_ON_UNKNOWN_PROPERTIES);
+        ObjectMapper objectMapper = JsonMapper.builder()
+            .disable(DateTimeFeature.WRITE_DATES_AS_TIMESTAMPS)
+            .disable(DeserializationFeature.FAIL_ON_UNKNOWN_PROPERTIES)
+            .build();
         return DurableConfig.builder()
-            .withSerDes(new JacksonSerDes(objectMapper))
+            .withSerDes(new SerDes() {
+                @Override
+                public String serialize(Object value) {
+                    return value == null ? null : objectMapper.writeValueAsString(value);
+                }
+
+                @Override
+                public <T> T deserialize(String data, TypeToken<T> typeToken) {
+                    if (data == null) {
+                        return null;
+                    }
+                    return objectMapper.readValue(data, objectMapper.constructType(typeToken.getType()));
+                }
+            })
             .build();
     }
 

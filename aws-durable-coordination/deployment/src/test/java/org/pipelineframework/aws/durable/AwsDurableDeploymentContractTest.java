@@ -1,8 +1,8 @@
 package org.pipelineframework.aws.durable;
 
-import com.fasterxml.jackson.databind.JsonNode;
-import com.fasterxml.jackson.databind.ObjectMapper;
-import com.fasterxml.jackson.dataformat.yaml.YAMLFactory;
+import tools.jackson.databind.JsonNode;
+import tools.jackson.databind.ObjectMapper;
+import tools.jackson.dataformat.yaml.YAMLFactory;
 import org.junit.jupiter.api.Test;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
@@ -12,7 +12,7 @@ import static org.junit.jupiter.api.Assertions.assertTrue;
 class AwsDurableDeploymentContractTest {
     private JsonNode template() throws Exception {
         try (var template = getClass().getResourceAsStream("/aws-durable-queue-async.yaml")) {
-            return DeploymentProfileTestSupport.hardened(new ObjectMapper(new YAMLFactory()).readTree(template));
+            return DeploymentProfileTestSupport.hardened(tools.jackson.dataformat.yaml.YAMLMapper.builder().build().readTree(template));
         }
     }
 
@@ -30,7 +30,7 @@ class AwsDurableDeploymentContractTest {
             if (encoded.isMissingNode()) continue;
             assertTrue(encoded.isTextual(), "Native deployment settings must be a JSON string");
             hosts++;
-            assertEquals("false", new ObjectMapper().readTree(encoded.asText())
+            assertEquals("false", tools.jackson.databind.json.JsonMapper.builder().build().readTree(encoded.asText())
                 .path("sqs.local-loopback").asText(), "Each native semantic host must dispatch only through SQS");
         }
         assertEquals(9, hosts, "Must inspect every native semantic host");
@@ -84,7 +84,7 @@ class AwsDurableDeploymentContractTest {
     @Test
     void everyQueueAndBindingTableHasExplicitEncryption() throws Exception {
         JsonNode resources = resources();
-        var entries = resources.fields();
+        var entries = resources.properties().iterator();
         while (entries.hasNext()) {
             var entry = entries.next();
             if ("AWS::SQS::Queue".equals(entry.getValue().path("Type").asText())) {
@@ -102,8 +102,8 @@ class AwsDurableDeploymentContractTest {
             .path("Policies").get(0).path("PolicyDocument").path("Statement");
         boolean destinationAllowed = false;
         for (JsonNode statement : statements) {
-            if ("sqs:SendMessage".equals(statement.path("Action").asText())
-                && "StreamFailureDlq.Arn".equals(statement.path("Resource").asText())) {
+            if ("sqs:SendMessage".equals(statement.path("Action").asString(""))
+                && "StreamFailureDlq.Arn".equals(statement.path("Resource").asString(""))) {
                 destinationAllowed = true;
             }
         }
@@ -153,9 +153,9 @@ class AwsDurableDeploymentContractTest {
                     checksGeneration |= "dynamodb:ConditionCheckItem".equals(action.asText());
                 }
                 if (checksGeneration) {
-                    granted |= "CallbackBindingTable.Arn".equals(statement.path("Resource").asText());
+                    granted |= "CallbackBindingTable.Arn".equals(statement.path("Resource").asString(""));
                     for (JsonNode resource : statement.path("Resource")) {
-                        granted |= "CallbackBindingTable.Arn".equals(resource.asText());
+                        granted |= "CallbackBindingTable.Arn".equals(resource.asString(""));
                     }
                 }
             }
