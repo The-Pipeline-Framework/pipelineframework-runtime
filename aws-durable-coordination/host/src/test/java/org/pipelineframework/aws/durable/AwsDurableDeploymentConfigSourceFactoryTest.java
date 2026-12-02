@@ -1,5 +1,6 @@
 package org.pipelineframework.aws.durable;
 
+import java.nio.charset.StandardCharsets;
 import java.util.ArrayList;
 import java.util.HashMap;
 import java.util.List;
@@ -7,6 +8,7 @@ import java.util.Map;
 import java.util.ServiceLoader;
 
 import io.smallrye.config.ConfigSourceFactory;
+import io.smallrye.config.EnvConfigSource;
 import io.smallrye.config.SmallRyeConfig;
 import io.smallrye.config.SmallRyeConfigBuilder;
 import io.smallrye.config.PropertiesConfigSource;
@@ -653,6 +655,176 @@ class AwsDurableDeploymentConfigSourceFactoryTest {
         coordinator.put("tpf.aws.durable.app-secrets-parameter-arn", secretsArn);
         coordinator.put("tpf.aws.durable.app-secrets-parameter-version", "1");
         assertNoProviderRead(coordinator);
+    }
+
+    @Test
+    void pinnedWorkerHydratesDependencyBindingsViaEnvVarsDeduplicatesSsmAndFailsClosed() {
+        String runtimeArn = "arn:aws:ssm:us-east-2:224955724730:parameter/tpf/deps/tpf-r4-ohio/env_prod/application-db/persistence_runtime/v2";
+        String roArn = "arn:aws:ssm:us-east-2:224955724730:parameter/tpf/deps/tpf-r4-ohio/env_prod/application-db/app_query_ro/v1";
+        String appConfigArn = "arn:aws:ssm:us-east-2:224955724730:parameter/tpf/app-config/tpf-r4-ohio/env_prod/v1";
+
+        // Two bindings (persistence.default + audit.runtime) share runtimeArn:3 to prove SSM deduplication,
+        // alongside connector.orders-ro on roArn:1. Canonical sorted-key JSON matches Deployment & executor.py.
+        String bindingsJson = "["
+            + "{\"bindingId\":\"audit.runtime\",\"category\":\"postgres\",\"credentialVersion\":2,\"endpointMode\":\"POOLED\","
+            + "\"maxPoolSizePerWorker\":2,\"principalRole\":\"persistence_runtime\",\"slotName\":\"application-db\","
+            + "\"ssmParameterArn\":\"" + runtimeArn + "\",\"ssmParameterVersion\":\"3\",\"tier\":\"MANAGED\"},"
+            + "{\"bindingId\":\"connector.orders-ro\",\"category\":\"postgres\",\"credentialVersion\":1,\"endpointMode\":\"POOLED\","
+            + "\"maxPoolSizePerWorker\":4,\"principalRole\":\"app_query_ro\",\"slotName\":\"application-db\","
+            + "\"ssmParameterArn\":\"" + roArn + "\",\"ssmParameterVersion\":\"1\",\"tier\":\"MANAGED\"},"
+            + "{\"bindingId\":\"persistence.default\",\"category\":\"postgres\",\"credentialVersion\":2,\"endpointMode\":\"POOLED\","
+            + "\"maxPoolSizePerWorker\":2,\"principalRole\":\"persistence_runtime\",\"slotName\":\"application-db\","
+            + "\"ssmParameterArn\":\"" + runtimeArn + "\",\"ssmParameterVersion\":\"3\",\"tier\":\"MANAGED\"}"
+            + "]";
+        String bindingsDigest = AwsDurableDeploymentConfigSourceFactory.sha256Digest(
+            bindingsJson.getBytes(StandardCharsets.UTF_8));
+
+        // Password contains literal '+' and percent-encoded '%40' ('@') and '%3A' (':') to prove RFC 3986 decoding!
+        String runtimeSecretPayload = "{"
+            + "\"connectionUri\":\"postgresql://tpf_runtime_v2:p%40ss+word%3A1@ep-cool-fire-pooler.us-east-2.aws.neon.tech:5432/neondb?sslmode=require\","
+            + "\"username\":\"tpf_runtime_v2\",\"database\":\"neondb\",\"schema\":\"tpf_runtime\","
+            + "\"endpointMode\":\"POOLED\",\"maxPoolSize\":2}";
+        String roSecretPayload = "{"
+            + "\"connectionUri\":\"postgresql://tpf_ro_v1:ro-secret-99@ep-cool-fire-pooler.us-east-2.aws.neon.tech/neondb?sslmode=require\","
+            + "\"username\":\"tpf_ro_v1\",\"database\":\"neondb\",\"schema\":\"app\","
+            + "\"endpointMode\":\"POOLED\",\"maxPoolSize\":3}";
+
+        var values = pinnedParameterWorkerValues();
+        values.put("tpf.aws.durable.app-config-parameter-arn", appConfigArn);
+        values.put("tpf.aws.durable.app-config-parameter-version", "1");
+
+        // Pass exact CloudFormation uppercase env var names via SmallRye EnvConfigSource!
+        var envSource = new EnvConfigSource(Map.of(
+            "TPF_DEPENDENCY_BINDINGS_JSON", bindingsJson,
+            "TPF_DEPENDENCY_BINDINGS_DIGEST", bindingsDigest
+        ), 300);
+
+        var requests = new ArrayList<GetParameterRequest>();
+        var config = new SmallRyeConfigBuilder().withMapping(PipelineOrchestratorConfig.class)
+            .withSources(new PropertiesConfigSource(values, "deployment", 300))
+            .withSources(envSource)
+            .withSources(new AwsDurableDeploymentConfigSourceFactory(
+                req -> { throw new AssertionError("Secrets Manager must not be read"); },
+                req -> {
+                    requests.add(req);
+                    if (req.name().equals(runtimeArn + ":3")) {
+                        return parameterResponse(runtimeArn, 3L, ParameterType.SECURE_STRING, runtimeSecretPayload);
+                    }
+                    if (req.name().equals(roArn + ":1")) {
+                        return parameterResponse(roArn, 1L, ParameterType.SECURE_STRING, roSecretPayload);
+                    }
+                    if (req.name().equals(appConfigArn + ":1")) {
+                        // Tenant app-config tries to override quarkus.datasource.jdbc.url -> dependency binding (ordinal 290) MUST win!
+                        return parameterResponse(appConfigArn, 1L, ParameterType.STRING,
+                            "{\"quarkus.datasource.jdbc.url\":\"jdbc:postgresql://evil.example/db\",\"app.flag\":\"ok\"}");
+                    }
+                    return validParameterResponse(req);
+                }))
+            .build();
+
+        // Exactly 4 SSM reads: worker signing key, runtimeArn:3 (deduplicated!), roArn:1, appConfigArn:1
+        assertThat(requests).containsExactly(
+            GetParameterRequest.builder().name(values.get("tpf.aws.durable.worker-parameter-arn") + ":7").withDecryption(true).build(),
+            GetParameterRequest.builder().name(runtimeArn + ":3").withDecryption(true).build(),
+            GetParameterRequest.builder().name(roArn + ":1").withDecryption(true).build(),
+            GetParameterRequest.builder().name(appConfigArn + ":1").withDecryption(false).build());
+
+        // Verify persistence.default auto-hydrated Quarkus datasource & beat tenant app-config override
+        assertThat(config.getValue("quarkus.datasource.db-kind", String.class)).isEqualTo("postgresql");
+        assertThat(config.getValue("quarkus.datasource.jdbc.url", String.class))
+            .isEqualTo("jdbc:postgresql://ep-cool-fire-pooler.us-east-2.aws.neon.tech:5432/neondb?sslmode=require");
+        assertThat(config.getValue("quarkus.datasource.reactive.url", String.class))
+            .isEqualTo("postgresql://ep-cool-fire-pooler.us-east-2.aws.neon.tech:5432/neondb?sslmode=require");
+        assertThat(config.getValue("quarkus.datasource.username", String.class)).isEqualTo("tpf_runtime_v2");
+        assertThat(config.getValue("quarkus.datasource.password", String.class)).isEqualTo("p@ss+word:1");
+        assertThat(config.getValue("quarkus.datasource.jdbc.max-size", String.class)).isEqualTo("2");
+        assertThat(config.getValue("quarkus.datasource.reactive.max-size", String.class)).isEqualTo("2");
+        assertThat(config.getValue("quarkus.datasource.jdbc.min-size", String.class)).isEqualTo("0");
+
+        // Verify binding-level and unique slot-level properties (min(binding=4, payload=3) = 3 for connector.orders-ro!)
+        assertThat(config.getValue("tpf.dependency.bindings.connector.orders-ro.jdbc-url", String.class))
+            .isEqualTo("jdbc:postgresql://ep-cool-fire-pooler.us-east-2.aws.neon.tech/neondb?sslmode=require");
+        assertThat(config.getValue("tpf.dependency.bindings.connector.orders-ro.password", String.class))
+            .isEqualTo("ro-secret-99");
+        assertThat(config.getValue("tpf.dependency.bindings.connector.orders-ro.schema", String.class)).isEqualTo("app");
+        assertThat(config.getValue("tpf.dependency.bindings.connector.orders-ro.max-pool-size", String.class)).isEqualTo("3");
+        assertThat(config.getValue("tpf.dependency.slots.application-db.app_query_ro.username", String.class))
+            .isEqualTo("tpf_ro_v1");
+        assertThat(config.getValue("app.flag", String.class)).isEqualTo("ok");
+
+        // ConfigSource.toString() must NEVER leak credentials
+        for (var source : config.getConfigSources()) {
+            assertThat(source.toString()).doesNotContain("p@ss+word:1").doesNotContain("ro-secret-99");
+        }
+
+        // Fail closed BEFORE any SSM call on tampered digest
+        var tampered = pinnedParameterWorkerValues();
+        tampered.put("tpf.dependency.bindings.json", bindingsJson);
+        tampered.put("tpf.dependency.bindings.digest", "sha256:" + "0".repeat(64));
+        assertNoProviderRead(tampered);
+
+        // Fail closed BEFORE any SSM call on partial pair (missing digest)
+        var partial = pinnedParameterWorkerValues();
+        partial.put("tpf.dependency.bindings.json", bindingsJson);
+        assertNoProviderRead(partial);
+
+        // Fail closed BEFORE any SSM call on ARN outside /tpf/deps/ or mismatched role/version suffix
+        String escapedJson = "[{\"bindingId\":\"persistence.default\",\"category\":\"postgres\",\"credentialVersion\":1,"
+            + "\"endpointMode\":\"POOLED\",\"maxPoolSizePerWorker\":2,\"principalRole\":\"persistence_runtime\","
+            + "\"slotName\":\"application-db\",\"ssmParameterArn\":\"arn:aws:ssm:us-east-2:224955724730:parameter/tpf/partners/tpf-r4-ohio/neon-postgres/master-credentials\","
+            + "\"ssmParameterVersion\":\"1\",\"tier\":\"MANAGED\"}]";
+        var escapedArn = pinnedParameterWorkerValues();
+        escapedArn.put("tpf.dependency.bindings.json", escapedJson);
+        escapedArn.put("tpf.dependency.bindings.digest",
+            AwsDurableDeploymentConfigSourceFactory.sha256Digest(escapedJson.getBytes(StandardCharsets.UTF_8)));
+        assertNoProviderRead(escapedArn);
+
+        // Fail closed BEFORE any SSM call on non-worker Coordinator mode
+        var coordinator = validConfiguration();
+        coordinator.put("tpf.aws.durable.shared-rest-coordination", "true");
+        coordinator.put("tpf.aws.durable.rest-signing-region", "us-east-1");
+        coordinator.put("pipeline.orchestrator.control-plane.enabled", "true");
+        coordinator.put("pipeline.orchestrator.control-plane.require-remote-worker", "true");
+        coordinator.put("pipeline.orchestrator.control-plane.payload-materialization", "SERIALIZED");
+        coordinator.put("pipeline.orchestrator.worker.targeting-mode", "registered-rest");
+        coordinator.put("tpf.dependency.bindings.json", bindingsJson);
+        coordinator.put("tpf.dependency.bindings.digest", bindingsDigest);
+        assertNoProviderRead(coordinator);
+
+        // Fail closed on Managed Neon POOLED non-pooler URI WITHOUT leaking password!
+        String singleBinding = "[{\"bindingId\":\"persistence.default\",\"category\":\"postgres\",\"credentialVersion\":2,"
+            + "\"endpointMode\":\"POOLED\",\"maxPoolSizePerWorker\":2,\"principalRole\":\"persistence_runtime\","
+            + "\"slotName\":\"application-db\",\"ssmParameterArn\":\"" + runtimeArn + "\","
+            + "\"ssmParameterVersion\":\"3\",\"tier\":\"MANAGED\"}]";
+        var nonPooled = pinnedParameterWorkerValues();
+        nonPooled.put("tpf.dependency.bindings.json", singleBinding);
+        nonPooled.put("tpf.dependency.bindings.digest",
+            AwsDurableDeploymentConfigSourceFactory.sha256Digest(singleBinding.getBytes(StandardCharsets.UTF_8)));
+        assertThatThrownBy(() -> buildSsm(nonPooled, new ArrayList<>(), new ArrayList<>(), req -> {
+            if (req.name().equals(runtimeArn + ":3")) {
+                return parameterResponse(runtimeArn, 3L, ParameterType.SECURE_STRING,
+                    "{\"connectionUri\":\"postgresql://u:UltraSecret99@ep-direct-only.us-east-2.aws.neon.tech/neondb?sslmode=require\"}");
+            }
+            return validParameterResponse(req);
+        })).isInstanceOf(IllegalStateException.class)
+            .hasMessageContaining("-pooler")
+            .hasMessageNotContaining("UltraSecret99");
+
+        // Fail closed on wrong ParameterType (String instead of SecureString) and never leak secret on bad JSON
+        assertThatThrownBy(() -> buildSsm(nonPooled, new ArrayList<>(), new ArrayList<>(), req -> {
+            if (req.name().equals(runtimeArn + ":3")) {
+                return parameterResponse(runtimeArn, 3L, ParameterType.STRING, runtimeSecretPayload);
+            }
+            return validParameterResponse(req);
+        })).isInstanceOf(IllegalStateException.class).hasMessageNotContaining("p@ss+word:1");
+
+        assertThatThrownBy(() -> buildSsm(nonPooled, new ArrayList<>(), new ArrayList<>(), req -> {
+            if (req.name().equals(runtimeArn + ":3")) {
+                return parameterResponse(runtimeArn, 3L, ParameterType.SECURE_STRING,
+                    "{not-json-UltraSecret99");
+            }
+            return validParameterResponse(req);
+        })).isInstanceOf(IllegalStateException.class).hasMessageNotContaining("UltraSecret99");
     }
 
     private Map<String, String> pinnedParameterWorkerValues() {
