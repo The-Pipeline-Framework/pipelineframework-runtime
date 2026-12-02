@@ -74,6 +74,7 @@ import org.pipelineframework.orchestrator.PipelineReleaseIdentityResolver;
 import org.pipelineframework.orchestrator.PipelineTransitionWorker;
 import org.pipelineframework.orchestrator.PipelineTransitionWorkerSelector;
 import org.pipelineframework.orchestrator.TransitionCommandEnvelope;
+import org.pipelineframework.orchestrator.TransitionLoggingContext;
 import org.pipelineframework.orchestrator.TransitionPayloadCodec;
 import org.pipelineframework.orchestrator.TransitionResultEnvelope;
 import org.pipelineframework.orchestrator.PagedTransitionCompletion;
@@ -302,6 +303,23 @@ public class PipelineExecutionService implements PipelineTransitionWorker {
   }
 
   /**
+   * Cancels a non-terminal asynchronous execution under optimistic concurrency control.
+   *
+   * @param tenantId tenant identifier
+   * @param executionId execution identifier
+   * @param expectedVersion expected execution version
+   * @param reason cancellation reason
+   * @return cancellation result
+   */
+  public Uni<org.pipelineframework.orchestrator.ExecutionCancelResult> cancelExecution(
+      String tenantId,
+      String executionId,
+      Long expectedVersion,
+      String reason) {
+    return controlPlane.cancelExecution(tenantId, executionId, expectedVersion, reason);
+  }
+
+  /**
    * Completes a durable await interaction and schedules owning execution continuation.
    */
   public Uni<AwaitCompletionResult> completeAwaitInteraction(AwaitCompletionCommand command) {
@@ -523,7 +541,9 @@ public class PipelineExecutionService implements PipelineTransitionWorker {
       TransitionExecutionPolicy policy) {
     var identityMismatch = validateCommandIdentity(command, policy.allowLocalFallbackIdentity());
     if (identityMismatch.isPresent()) {
-      return Uni.createFrom().item(TransitionResultEnvelope.failed(new IllegalArgumentException(identityMismatch.get())));
+      IllegalArgumentException failure = new IllegalArgumentException(identityMismatch.get());
+      TransitionLoggingContext.logTransitionFailure(LOG, command, command.currentStepIndex(), failure);
+      return Uni.createFrom().item(TransitionResultEnvelope.failed(failure));
     }
     TransitionWorkerCommand decodedCommand;
     TransitionPayloadCodec transitionCodec;
@@ -539,6 +559,7 @@ public class PipelineExecutionService implements PipelineTransitionWorker {
       decodedCommand = command.toCommand(transitionCodec);
       workerCommandScope = resolveWorkerCommandScope(command, policy);
     } catch (Throwable failure) {
+      TransitionLoggingContext.logTransitionFailure(LOG, command, command.currentStepIndex(), failure);
       return Uni.createFrom().item(TransitionResultEnvelope.failed(failure));
     }
     AtomicBoolean terminalOutputPublished = new AtomicBoolean(false);
@@ -599,9 +620,13 @@ public class PipelineExecutionService implements PipelineTransitionWorker {
                       .onItem().transform(completion -> TransitionResultEnvelope.waiting(
                           snapshot.withPageCompletion(completion))));
         })
-        .onFailure().recoverWithItem(failure -> TransitionResultEnvelope.failed(
-            PipelineStepExecutionFailure.source(failure),
-            PipelineStepExecutionFailure.stepIndex(failure)));
+        .onFailure().recoverWithItem(failure -> {
+          Throwable source = PipelineStepExecutionFailure.source(failure);
+          int failedStepIndex = PipelineStepExecutionFailure.stepIndex(failure);
+          TransitionLoggingContext.logTransitionFailure(
+              LOG, command, failedStepIndex >= 0 ? failedStepIndex : command.currentStepIndex(), source);
+          return TransitionResultEnvelope.failed(source, failedStepIndex);
+        });
   }
 
   private Uni<PagedTransitionCompletion> validatedPageCompletion(
@@ -725,6 +750,7 @@ public class PipelineExecutionService implements PipelineTransitionWorker {
           java.util.Optional<PipelineExecutionContext> previousExecution = PipelineExecutionContextHolder.get();
           java.util.Optional<org.pipelineframework.orchestrator.TransitionDispatchScope> previousDispatchScope =
               org.pipelineframework.orchestrator.TransitionDispatchScopeHolder.get();
+          TransitionLoggingContext.Snapshot previousMdc = TransitionLoggingContext.enter(envelope);
           PipelineExecutionContext executionContext = new PipelineExecutionContext(
               command.tenantId(),
               command.executionId(),
@@ -840,6 +866,8 @@ public class PipelineExecutionService implements PipelineTransitionWorker {
           } catch (Throwable failure) {
             restoreExecutionContexts(previousPipeline, previous, previousExecution, previousDispatchScope);
             return Multi.createFrom().failure(failure);
+          } finally {
+            TransitionLoggingContext.restore(previousMdc);
           }
         });
       });

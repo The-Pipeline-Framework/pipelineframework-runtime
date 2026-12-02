@@ -85,13 +85,8 @@ public final class AwsDurableControlPlaneActions implements AwsDurableActionInvo
             case READ_RUNTIME_IDENTITY -> runtimeIdentity(request);
             case READ_EXECUTION_ADMISSION -> executionAdmission(request);
             case CHECK_REGISTERED_WORKER -> throw new IllegalArgumentException("Worker readiness requires the IAM action handler");
-            case REDRIVE -> AwsDurableActionResponse.status(controlPlane.redriveExecution(
-                    request.tenantId(),
-                    required(request.executionId(), "executionId"),
-                    request.expectedVersion().orElseThrow(() -> new IllegalArgumentException("expectedVersion is required")),
-                    true,
-                    required(request.reason(), "reason"))
-                .await().atMost(actionTimeout).status().name());
+            case REDRIVE -> redrive(request);
+            case CANCEL -> cancel(request);
             case SWEEP -> sweep();
             case PROCESS_AWAIT_CONTINUATION -> itemContinuation(request);
             case QUERY_PENDING_AWAIT -> pendingAwait(request);
@@ -109,6 +104,36 @@ public final class AwsDurableControlPlaneActions implements AwsDurableActionInvo
             case READ_CURRENT_EXECUTION_LOCATOR -> currentExecutionLocator(request);
             case TYPED_RESULT -> typedResult(request);
         };
+    }
+
+    private AwsDurableActionResponse redrive(AwsDurableActionRequest request) {
+        String executionId = required(request.executionId(), "executionId");
+        if (request.pipelineId().isPresent()
+            || request.contractVersion().isPresent()
+            || request.releaseVersion().isPresent()) {
+            readPinnedExecution(driverCheckpoint(request).execution());
+        }
+        return AwsDurableActionResponse.status(controlPlane.redriveExecution(
+                request.tenantId(),
+                executionId,
+                request.expectedVersion().orElseThrow(() -> new IllegalArgumentException("expectedVersion is required")),
+                true,
+                required(request.reason(), "reason"))
+            .await().atMost(actionTimeout).status().name());
+    }
+
+    private AwsDurableActionResponse cancel(AwsDurableActionRequest request) {
+        var pin = driverCheckpoint(request).execution();
+        readPinnedExecution(pin);
+        long expectedVersion = request.expectedVersion()
+            .orElseThrow(() -> new IllegalArgumentException("expectedVersion is required"));
+        String reason = required(request.reason(), "reason");
+        return AwsDurableActionResponse.result(json(controlPlane.cancelExecution(
+                pin.tenantId(),
+                pin.executionId(),
+                expectedVersion,
+                reason)
+            .await().atMost(actionTimeout)));
     }
 
     /** Reads retained admission without creating work or provider correlation. Absence remains unknown. */

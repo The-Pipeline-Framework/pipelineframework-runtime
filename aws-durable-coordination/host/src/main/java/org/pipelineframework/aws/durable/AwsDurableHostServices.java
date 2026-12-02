@@ -64,7 +64,7 @@ public final class AwsDurableHostServices {
             || !checkpoint.releaseVersion().equals(execution.releaseVersion())) {
             throw new IllegalStateException("semantic execution observation does not match the Await checkpoint");
         }
-        return java.util.Set.of("SUCCEEDED", "FAILED", "DLQ", "REMOTE_OUTCOME_UNKNOWN")
+        return java.util.Set.of("SUCCEEDED", "FAILED", "DLQ", "REMOTE_OUTCOME_UNKNOWN", "CANCELLED")
             .contains(execution.status().name());
     }
 

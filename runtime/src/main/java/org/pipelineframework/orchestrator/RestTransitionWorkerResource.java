@@ -19,6 +19,7 @@ import jakarta.ws.rs.core.Response;
 
 import io.smallrye.mutiny.Uni;
 import io.smallrye.common.annotation.Blocking;
+import org.jboss.logging.Logger;
 import org.pipelineframework.PipelineExecutionService;
 import org.pipelineframework.config.pipeline.PipelineJson;
 import org.pipelineframework.awaitable.AwaitValueOperationExecutor;
@@ -35,6 +36,7 @@ import org.pipelineframework.awaitable.CommandCompletionRejectedException;
 @Produces(MediaType.APPLICATION_JSON)
 public class RestTransitionWorkerResource {
 
+    private static final Logger LOG = Logger.getLogger(RestTransitionWorkerResource.class);
     private static final ObjectMapper JSON = PipelineJson.mapper();
 
     @Inject
@@ -122,7 +124,25 @@ public class RestTransitionWorkerResource {
         // of inheriting the provider callback's (possibly terminated) context.
         java.util.concurrent.Executor responseContext =
             org.pipelineframework.runtime.RuntimeAdapterBootstrap.captureRequestExecutor(threadContext);
-        return executionService.executePortableTransition(envelope)
+        TransitionLoggingContext.Snapshot previousMdc = TransitionLoggingContext.enter(envelope);
+        Uni<TransitionResultEnvelope> transition;
+        try {
+            transition = executionService.executePortableTransition(envelope);
+        } catch (Throwable failure) {
+            TransitionLoggingContext.logTransitionFailure(LOG, envelope, envelope.currentStepIndex(), failure);
+            return Uni.createFrom().failure(failure);
+        } finally {
+            TransitionLoggingContext.restore(previousMdc);
+        }
+        if (transition == null) {
+            IllegalStateException failure = new IllegalStateException(
+                "PipelineExecutionService returned null transition result");
+            TransitionLoggingContext.logTransitionFailure(LOG, envelope, envelope.currentStepIndex(), failure);
+            return Uni.createFrom().failure(failure);
+        }
+        return transition
+            .onFailure().invoke(failure ->
+                TransitionLoggingContext.logTransitionFailure(LOG, envelope, envelope.currentStepIndex(), failure))
             .emitOn(responseContext)
             .onItem().transform(result -> Response.ok(result.toWireResult()).build());
     }

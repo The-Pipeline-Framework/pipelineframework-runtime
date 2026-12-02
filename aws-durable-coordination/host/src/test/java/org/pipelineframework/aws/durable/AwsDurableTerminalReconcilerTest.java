@@ -74,7 +74,7 @@ class AwsDurableTerminalReconcilerTest {
     }
 
     @ParameterizedTest
-    @EnumSource(value = ExecutionStatus.class, names = {"SUCCEEDED", "FAILED", "DLQ", "REMOTE_OUTCOME_UNKNOWN"})
+    @EnumSource(value = ExecutionStatus.class, names = {"SUCCEEDED", "FAILED", "DLQ", "REMOTE_OUTCOME_UNKNOWN", "CANCELLED"})
     void semanticTerminalStateNeverStartsReplacementBusinessWork(ExecutionStatus status) {
         seed(status);
         assertThat(reconciler.reconcile(ARN)).isFalse();

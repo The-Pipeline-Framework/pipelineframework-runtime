@@ -42,7 +42,7 @@ public final class AwsDurableTerminalCallbackSettler {
             throw new IllegalStateException("semantic execution observation does not match registration");
         }
         String terminal = status.status().name();
-        if (!java.util.Set.of("FAILED", "DLQ", "REMOTE_OUTCOME_UNKNOWN").contains(terminal)) {
+        if (!java.util.Set.of("FAILED", "DLQ", "REMOTE_OUTCOME_UNKNOWN", "CANCELLED").contains(terminal)) {
             return Optional.empty();
         }
         var identity = registration.awaitIdentity()

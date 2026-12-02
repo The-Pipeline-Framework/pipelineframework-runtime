@@ -1214,6 +1214,82 @@ public class AwaitCoordinator {
                 + ") does not support execution-scoped Await reconstruction"));
     }
 
+    /**
+     * Cancels non-terminal await interactions belonging to one execution when an interaction store
+     * is available.
+     *
+     * @param tenantId tenant identifier
+     * @param executionId execution identifier
+     * @param awaitUnitId optional active await unit id on the execution record
+     * @param reason normalized cancellation reason
+     * @param nowEpochMs current timestamp in epoch milliseconds
+     * @return count of await interactions transitioned to {@link AwaitInteractionStatus#CANCELLED}
+     */
+    public Uni<Integer> cancelNonTerminalInteractionsForExecution(
+        String tenantId,
+        String executionId,
+        String awaitUnitId,
+        String reason,
+        long nowEpochMs
+    ) {
+        Optional<AwaitInteractionStore> optionalStore = optionalInteractionStore();
+        if (optionalStore.isEmpty()) {
+            return Uni.createFrom().item(0);
+        }
+        AwaitInteractionStore store = optionalStore.orElseThrow();
+        Uni<List<AwaitInteractionRecord>> candidates;
+        if (store instanceof AwaitInteractionExecutionLookup lookup) {
+            candidates = lookup.findByExecution(tenantId, executionId, 100);
+        } else if (awaitUnitId != null && !awaitUnitId.isBlank()) {
+            candidates = store.findByUnit(tenantId, awaitUnitId);
+        } else {
+            return Uni.createFrom().item(0);
+        }
+        return candidates.onItem().transformToUni(records -> {
+            if (records == null || records.isEmpty()) {
+                return Uni.createFrom().item(0);
+            }
+            List<AwaitInteractionRecord> active = records.stream()
+                .filter(record -> record != null && record.status() != null && !record.status().terminal())
+                .toList();
+            if (active.isEmpty()) {
+                return Uni.createFrom().item(0);
+            }
+            return io.smallrye.mutiny.Multi.createFrom().iterable(active)
+                .onItem().transformToUniAndConcatenate(record ->
+                    cancelInteractionWithRetryAndRelease(store, tenantId, record, reason, nowEpochMs))
+                .collect().asList()
+                .onItem().transform(counts -> counts.stream().mapToInt(Integer::intValue).sum());
+        });
+    }
+
+    private Uni<Integer> cancelInteractionWithRetryAndRelease(
+        AwaitInteractionStore store,
+        String tenantId,
+        AwaitInteractionRecord record,
+        String reason,
+        long nowEpochMs
+    ) {
+        return store.cancel(tenantId, record.interactionId(), record.version(), reason, nowEpochMs)
+            .onItem().transformToUni(updated -> {
+                if (updated.isPresent()) {
+                    return releaseAdmission(updated.orElseThrow()).replaceWith(1);
+                }
+                return store.get(tenantId, record.interactionId())
+                    .onItem().transformToUni(refreshed -> {
+                        if (refreshed.isEmpty() || refreshed.orElseThrow().status() == null
+                            || refreshed.orElseThrow().status().terminal()) {
+                            return Uni.createFrom().item(0);
+                        }
+                        AwaitInteractionRecord latest = refreshed.orElseThrow();
+                        return store.cancel(tenantId, latest.interactionId(), latest.version(), reason, nowEpochMs)
+                            .onItem().transformToUni(retried -> retried.isPresent()
+                                ? releaseAdmission(retried.orElseThrow()).replaceWith(1)
+                                : Uni.createFrom().item(0));
+                    });
+            });
+    }
+
     /** Finds bounded itemized-Await continuation work from the selected durable interaction provider. */
     public Uni<List<AwaitItemContinuationCommand>> findDueItemContinuations(long nowEpochMs, int limit) {
         return itemContinuationWorkStore().findDueItemContinuations(nowEpochMs, limit);
@@ -1804,10 +1880,13 @@ public class AwaitCoordinator {
             ttl));
     }
 
-    private AwaitInteractionStore interactionStore() {
+    private Optional<AwaitInteractionStore> optionalInteractionStore() {
         AwaitInteractionStore cached = resolvedInteractionStore;
         if (cached != null) {
-            return cached;
+            return Optional.of(cached);
+        }
+        if (interactionStores == null) {
+            return Optional.empty();
         }
         String provider = orchestratorConfig == null ? null : orchestratorConfig.stateProvider();
         synchronized (this) {
@@ -1822,11 +1901,20 @@ public class AwaitCoordinator {
                         return left.providerName().compareToIgnoreCase(right.providerName());
                     })
                     .findFirst()
-                    .orElseThrow(() -> new IllegalStateException("No AwaitInteractionStore provider is available"
-                        + (provider == null || provider.isBlank() ? "" : " for provider " + provider)));
+                    .orElse(null);
             }
-            return resolvedInteractionStore;
+            return Optional.ofNullable(resolvedInteractionStore);
         }
+    }
+
+    private AwaitInteractionStore interactionStore() {
+        Optional<AwaitInteractionStore> store = optionalInteractionStore();
+        if (store.isPresent()) {
+            return store.orElseThrow();
+        }
+        String provider = orchestratorConfig == null ? null : orchestratorConfig.stateProvider();
+        throw new IllegalStateException("No AwaitInteractionStore provider is available"
+            + (provider == null || provider.isBlank() ? "" : " for provider " + provider));
     }
 
     private AwaitUnitStore unitStore() {

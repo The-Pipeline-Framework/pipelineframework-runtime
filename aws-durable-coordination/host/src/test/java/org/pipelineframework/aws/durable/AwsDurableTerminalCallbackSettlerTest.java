@@ -32,7 +32,7 @@ class AwsDurableTerminalCallbackSettlerTest {
     }
 
     @ParameterizedTest
-    @EnumSource(value = ExecutionStatus.class, names = {"FAILED", "DLQ", "REMOTE_OUTCOME_UNKNOWN"})
+    @EnumSource(value = ExecutionStatus.class, names = {"FAILED", "DLQ", "REMOTE_OUTCOME_UNKNOWN", "CANCELLED"})
     void terminalSemanticStateFailsCallbackWithoutCompletionOrReplacement(ExecutionStatus status) {
         terminal(status);
         assertThat(settler.settle(registration)).contains(AwsDurableWakeupDisposition.ACKNOWLEDGE);

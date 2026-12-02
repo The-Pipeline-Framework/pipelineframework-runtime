@@ -219,6 +219,33 @@ public record AwsDurableActionRequest(
             Optional.of(expectedVersion), Optional.of(AwsDurableValidation.required(reason, "reason")), base.generation());
     }
 
+    public static AwsDurableActionRequest cancel(
+        AwsDurableExecutionCheckpoint pin,
+        long expectedVersion,
+        String reason
+    ) {
+        Objects.requireNonNull(pin, "pin");
+        if (expectedVersion < 0) {
+            throw new IllegalArgumentException("expectedVersion must be non-negative");
+        }
+        return new AwsDurableActionRequest(
+            AwsDurableOperation.CANCEL,
+            pin.tenantId(),
+            Optional.of(pin.executionId()),
+            Optional.empty(),
+            Optional.of(pin.pipelineId()),
+            Optional.of(pin.contractVersion()),
+            Optional.of(pin.releaseVersion()),
+            Optional.empty(),
+            Optional.empty(),
+            Optional.empty(),
+            Optional.empty(),
+            Optional.empty(),
+            Optional.of(expectedVersion),
+            Optional.of(AwsDurableValidation.required(reason, "reason")),
+            1);
+    }
+
     public static AwsDurableActionRequest sweep(AwsDurableDriverCheckpoint checkpoint) {
         return forExecution(AwsDurableOperation.SWEEP, checkpoint);
     }

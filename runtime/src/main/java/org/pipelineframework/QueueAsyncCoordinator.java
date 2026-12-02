@@ -308,6 +308,12 @@ class QueueAsyncCoordinator {
         tenantId, executionId, expectedVersion, allowFailed, intent, targetCommandId, reason);
   }
 
+  Uni<org.pipelineframework.orchestrator.ExecutionCancelResult> cancelExecution(String tenantId, String executionId, Long expectedVersion, String reason) {
+    if (!ensureQueueModeReady()) return Uni.createFrom().failure(queueModeDisabledException());
+    return new QueueAsyncCancelFlow(orchestratorConfig, executionInputPolicy, executionStateStore, awaitCoordinator,
+        admissionPolicy(), this::pipelineId, this::releaseVersion).cancel(tenantId, executionId, expectedVersion, reason);
+  }
+
   Uni<Object> getExecutionResultPayload(String tenantId, String executionId) {
     if (!ensureQueueModeReady()) {
       return Uni.createFrom().failure(queueModeDisabledException());

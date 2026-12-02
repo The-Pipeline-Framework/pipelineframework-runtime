@@ -22,6 +22,7 @@ import org.pipelineframework.orchestrator.AwaitSemanticCheckpoint;
 import org.pipelineframework.orchestrator.ExecutionSemanticCheckpoint;
 import org.pipelineframework.orchestrator.ExecutionClientAdmission;
 import org.pipelineframework.orchestrator.ExecutionWorkItem;
+import org.pipelineframework.orchestrator.ExecutionCancelResult;
 import org.pipelineframework.orchestrator.ExecutionRedriveResult;
 import org.pipelineframework.orchestrator.ExecutionRedriveIntent;
 import org.pipelineframework.orchestrator.PipelineControlPlane;
@@ -194,6 +195,15 @@ public class LocalPipelineControlPlane implements PipelineControlPlane {
         String reason) {
         return queueAsyncCoordinator.redriveExecution(
             tenantId, executionId, expectedVersion, allowFailed, intent, targetCommandId, reason);
+    }
+
+    @Override
+    public Uni<ExecutionCancelResult> cancelExecution(
+        String tenantId,
+        String executionId,
+        Long expectedVersion,
+        String reason) {
+        return queueAsyncCoordinator.cancelExecution(tenantId, executionId, expectedVersion, reason);
     }
 
     @Override

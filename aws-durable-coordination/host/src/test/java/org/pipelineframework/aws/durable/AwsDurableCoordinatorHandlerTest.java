@@ -77,7 +77,7 @@ class AwsDurableCoordinatorHandlerTest {
             case STATUS -> resumed.get() ? AwsDurableActionResponse.status("SUCCEEDED") : waiting(checkpoint, "interaction-a", "correlation-a");
             case RESULT -> AwsDurableActionResponse.result("{\"approved\":true}");
             case SWEEP -> AwsDurableActionResponse.status("SWEEPED");
-            case REDRIVE -> throw new AssertionError("driver must not re-drive implicitly");
+            case REDRIVE, CANCEL -> throw new AssertionError("driver must not re-drive or cancel implicitly");
             case CHECK_REGISTERED_WORKER, READ_RUNTIME_IDENTITY, PROCESS_AWAIT_CONTINUATION, QUERY_PENDING_AWAIT, READ_AWAIT_CHECKPOINT, READ_EXECUTION_AWAITS, READ_AWAIT_COMPLETION, QUERY_AWAIT_COMPLETIONS, BIND_CALLBACK ->
                 throw new AssertionError("driver must register before resolving the TPF Await identity");
         };
@@ -226,7 +226,7 @@ class AwsDurableCoordinatorHandlerTest {
                 yield AwsDurableActionResponse.result("{}");
             }
             case SWEEP -> AwsDurableActionResponse.status("SWEEPED");
-            case REDRIVE -> { unexpectedAction.set(true); throw new AssertionError("driver must not re-drive implicitly"); }
+            case REDRIVE, CANCEL -> { unexpectedAction.set(true); throw new AssertionError("driver must not re-drive or cancel implicitly"); }
             case CHECK_REGISTERED_WORKER, READ_RUNTIME_IDENTITY, PROCESS_AWAIT_CONTINUATION, QUERY_PENDING_AWAIT, READ_AWAIT_CHECKPOINT, READ_EXECUTION_AWAITS, READ_AWAIT_COMPLETION, QUERY_AWAIT_COMPLETIONS, BIND_CALLBACK, RECORD_AWAIT_RESUMED -> { unexpectedAction.set(true); throw new AssertionError("driver must register before resolving the TPF Await identity"); }
         };
         AwsDurableCoordinatorHandler handler = new AwsDurableCoordinatorHandler(actions);
@@ -265,7 +265,7 @@ class AwsDurableCoordinatorHandlerTest {
                 : AwsDurableActionResponse.status("SUCCEEDED");
             case RESULT -> AwsDurableActionResponse.result("{\"awaits\":2}");
             case SWEEP -> AwsDurableActionResponse.status("SWEEPED");
-            case CHECK_REGISTERED_WORKER, READ_RUNTIME_IDENTITY, PROCESS_AWAIT_CONTINUATION, REDRIVE, QUERY_PENDING_AWAIT, READ_AWAIT_CHECKPOINT, READ_EXECUTION_AWAITS, READ_AWAIT_COMPLETION, QUERY_AWAIT_COMPLETIONS, BIND_CALLBACK ->
+            case CHECK_REGISTERED_WORKER, READ_RUNTIME_IDENTITY, PROCESS_AWAIT_CONTINUATION, REDRIVE, CANCEL, QUERY_PENDING_AWAIT, READ_AWAIT_CHECKPOINT, READ_EXECUTION_AWAITS, READ_AWAIT_COMPLETION, QUERY_AWAIT_COMPLETIONS, BIND_CALLBACK ->
                 throw new AssertionError("unexpected driver action " + request.operation());
         };
         AwsDurableExecutionInput input = new AwsDurableExecutionInput(
@@ -318,7 +318,7 @@ class AwsDurableCoordinatorHandlerTest {
             case CHECK_REGISTERED_WORKER, READ_RUNTIME_IDENTITY, PROCESS_AWAIT_CONTINUATION, QUERY_PENDING_AWAIT, READ_AWAIT_CHECKPOINT, READ_EXECUTION_AWAITS, READ_AWAIT_COMPLETION, QUERY_AWAIT_COMPLETIONS ->
                 throw new AssertionError("terminal TPF state has no pending Await");
             case RECORD_AWAIT_RESUMED -> throw new AssertionError("terminal TPF state has no resumed Await");
-            case REDRIVE -> throw new AssertionError("driver must not re-drive implicitly");
+            case REDRIVE, CANCEL -> throw new AssertionError("driver must not re-drive or cancel implicitly");
         };
         AwsDurableExecutionInput input = AwsDurableExecutionInput.resume(
             previous, "pipeline-a", "contract-a", "release-a");

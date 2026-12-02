@@ -77,6 +77,97 @@ class DynamoExecutionStateStoreTest {
     }
 
     @Test
+    void cancelExecutionUsesConditionalOptimisticLockAndFencesStaleTransitions() {
+        var client = mock(DynamoDbClient.class);
+        var store = new DynamoExecutionStateStore(client, mockConfig("tpf_execution", "tpf_execution_key"));
+        long now = 1_700_000_000_000L;
+        Map<String, AttributeValue> runningItem = new HashMap<>(executionItem("tenant-1", "exec-1", "key-1", now / 1000 + 3600));
+        runningItem.put("status", AttributeValue.builder().s(ExecutionStatus.RUNNING.name()).build());
+        runningItem.put("version", AttributeValue.builder().n("3").build());
+
+        Map<String, AttributeValue> cancelledItem = new HashMap<>(runningItem);
+        cancelledItem.put("status", AttributeValue.builder().s(ExecutionStatus.CANCELLED.name()).build());
+        cancelledItem.put("version", AttributeValue.builder().n("4").build());
+        cancelledItem.put("error_code", AttributeValue.builder().s(ExecutionStatus.CANCELLED.name()).build());
+        cancelledItem.put("error_message", AttributeValue.builder().s("operator cancel").build());
+        cancelledItem.remove("lease_owner");
+        cancelledItem.remove("lease_expires_epoch_ms");
+        cancelledItem.remove("next_due_epoch_ms");
+
+        when(client.getItem(any(GetItemRequest.class)))
+            .thenReturn(GetItemResponse.builder().item(runningItem).build())
+            .thenReturn(GetItemResponse.builder().item(runningItem).build());
+        when(client.updateItem(any(UpdateItemRequest.class)))
+            .thenReturn(UpdateItemResponse.builder().attributes(cancelledItem).build())
+            .thenThrow(ConditionalCheckFailedException.builder().message("version changed").build());
+
+        ExecutionRecord<Object, Object> cancelled = store.cancelExecution(
+            "tenant-1", "exec-1", 3L, "operator cancel", now).await().indefinitely().orElseThrow();
+        assertEquals(ExecutionStatus.CANCELLED, cancelled.status());
+        assertEquals(4L, cancelled.version());
+        assertEquals("CANCELLED", cancelled.errorCode());
+        assertEquals("operator cancel", cancelled.errorMessage());
+
+        ArgumentCaptor<UpdateItemRequest> captor = ArgumentCaptor.forClass(UpdateItemRequest.class);
+        verify(client).updateItem(captor.capture());
+        UpdateItemRequest request = captor.getValue();
+        assertTrue(request.conditionExpression().contains("attribute_exists(tenant_id)"));
+        assertTrue(request.conditionExpression().contains("attribute_exists(execution_id)"));
+        assertTrue(request.conditionExpression().contains("#version = :expectedVersion"));
+        assertTrue(request.conditionExpression().contains("#status IN (:queued, :running, :waitingExternal, :waitRetry)"));
+        assertTrue(request.updateExpression().contains("#status = :cancelled"));
+        assertTrue(request.updateExpression().contains("#version = :nextVersion"));
+        assertTrue(request.updateExpression().contains("REMOVE #leaseOwner, #leaseExpires, #nextDue"));
+        assertEquals("3", request.expressionAttributeValues().get(":expectedVersion").n());
+        assertEquals("4", request.expressionAttributeValues().get(":nextVersion").n());
+        assertEquals("CANCELLED", request.expressionAttributeValues().get(":cancelled").s());
+        assertEquals("CANCELLED", request.expressionAttributeValues().get(":errorCode").s());
+        assertEquals("operator cancel", request.expressionAttributeValues().get(":reason").s());
+
+        // Stale worker transition or second conditional update fails closed with empty Optional.
+        assertTrue(store.cancelExecution("tenant-1", "exec-1", 3L, "operator cancel", now + 1)
+            .await().indefinitely().isEmpty());
+    }
+
+    @Test
+    void cancelWaitingExternalWritesAwaitUnitReleaseAcknowledgementAtomically() {
+        var client = mock(DynamoDbClient.class);
+        var store = new DynamoExecutionStateStore(client, mockConfig("tpf_execution", "tpf_execution_key"));
+        long now = 1_700_000_000_000L;
+        Map<String, AttributeValue> waitingItem = new HashMap<>(executionItem("tenant-1", "exec-await", "key-await", now / 1000 + 3600));
+        waitingItem.put("status", AttributeValue.builder().s(ExecutionStatus.WAITING_EXTERNAL.name()).build());
+        waitingItem.put("version", AttributeValue.builder().n("2").build());
+        waitingItem.put("await_unit_id", AttributeValue.builder().s("unit-1").build());
+
+        Map<String, AttributeValue> cancelledItem = new HashMap<>(waitingItem);
+        cancelledItem.put("status", AttributeValue.builder().s(ExecutionStatus.CANCELLED.name()).build());
+        cancelledItem.put("version", AttributeValue.builder().n("3").build());
+        cancelledItem.put("error_code", AttributeValue.builder().s(ExecutionStatus.CANCELLED.name()).build());
+        cancelledItem.put("error_message", AttributeValue.builder().s("abort wait").build());
+
+        when(client.getItem(any(GetItemRequest.class))).thenAnswer(call -> {
+            GetItemRequest req = call.getArgument(0);
+            if ("tpf_execution".equals(req.tableName())) {
+                return GetItemResponse.builder().item(waitingItem).build();
+            }
+            return GetItemResponse.builder().item(Map.of()).build();
+        });
+        when(client.transactWriteItems(any(TransactWriteItemsRequest.class)))
+            .thenReturn(software.amazon.awssdk.services.dynamodb.model.TransactWriteItemsResponse.builder().build());
+        // After commitAwaitRelease, DynamoExecutionStateStore reloads the updated execution item.
+        when(client.getItem(argThat((GetItemRequest req) -> req != null && "tpf_execution".equals(req.tableName()))))
+            .thenReturn(GetItemResponse.builder().item(waitingItem).build())
+            .thenReturn(GetItemResponse.builder().item(cancelledItem).build());
+
+        ExecutionRecord<Object, Object> cancelled = store.cancelExecution(
+            "tenant-1", "exec-await", 2L, "abort wait", now).await().indefinitely().orElseThrow();
+        assertEquals(ExecutionStatus.CANCELLED, cancelled.status());
+        assertEquals(3L, cancelled.version());
+        verify(client).transactWriteItems(any(TransactWriteItemsRequest.class));
+        verify(client, never()).updateItem(any(UpdateItemRequest.class));
+    }
+
+    @Test
     void orphanKeyReadRemainsAbsentWithoutCleanupWrites() {
         var client = mock(DynamoDbClient.class);
         var store = new DynamoExecutionStateStore(client, mockConfig("tpf_execution", "tpf_execution_key"));

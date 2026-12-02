@@ -24,7 +24,7 @@ import static org.mockito.Mockito.when;
 class AwsDurableHostServicesStreamTest {
     @org.junit.jupiter.params.ParameterizedTest
     @org.junit.jupiter.params.provider.EnumSource(value = ExecutionStatus.class,
-        names = {"SUCCEEDED", "FAILED", "DLQ", "REMOTE_OUTCOME_UNKNOWN"})
+        names = {"SUCCEEDED", "FAILED", "DLQ", "REMOTE_OUTCOME_UNKNOWN", "CANCELLED"})
     void unregisteredTerminalExecutionIsConfirmedByCurrentSemanticAuthority(ExecutionStatus status) {
         var services = services();
         when(services.controlPlane.getExecutionSemanticCheckpoint("tenant", "execution"))
