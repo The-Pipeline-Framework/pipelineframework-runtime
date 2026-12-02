@@ -1,5 +1,6 @@
 package org.pipelineframework.aws.durable;
 
+import tools.jackson.core.JacksonException;
 import tools.jackson.databind.DeserializationFeature;
 import tools.jackson.databind.ObjectMapper;
 import tools.jackson.databind.cfg.DateTimeFeature;
@@ -21,6 +22,7 @@ import software.amazon.lambda.durable.DurableContext;
 import software.amazon.lambda.durable.DurableConfig;
 import software.amazon.lambda.durable.DurableHandler;
 import software.amazon.lambda.durable.TypeToken;
+import software.amazon.lambda.durable.exception.SerDesException;
 import software.amazon.lambda.durable.model.WaitForConditionResult;
 import software.amazon.lambda.durable.serde.SerDes;
 import software.amazon.awssdk.core.client.config.ClientOverrideConfiguration;
@@ -61,7 +63,14 @@ public final class AwsDurableCoordinatorHandler
             .withSerDes(new SerDes() {
                 @Override
                 public String serialize(Object value) {
-                    return value == null ? null : objectMapper.writeValueAsString(value);
+                    if (value == null) {
+                        return null;
+                    }
+                    try {
+                        return objectMapper.writeValueAsString(value);
+                    } catch (JacksonException e) {
+                        throw new SerDesException("Serialization failed for type: " + value.getClass().getName(), e);
+                    }
                 }
 
                 @Override
@@ -69,7 +78,11 @@ public final class AwsDurableCoordinatorHandler
                     if (data == null) {
                         return null;
                     }
-                    return objectMapper.readValue(data, objectMapper.constructType(typeToken.getType()));
+                    try {
+                        return objectMapper.readValue(data, objectMapper.constructType(typeToken.getType()));
+                    } catch (JacksonException e) {
+                        throw new SerDesException("Deserialization failed for type: " + typeToken.getType().getTypeName(), e);
+                    }
                 }
             })
             .build();
