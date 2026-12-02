@@ -6,8 +6,8 @@ import java.util.List;
 import java.util.Objects;
 import java.util.Optional;
 
-import com.fasterxml.jackson.core.JsonProcessingException;
-import com.fasterxml.jackson.databind.ObjectMapper;
+import tools.jackson.core.JacksonException;
+import tools.jackson.databind.ObjectMapper;
 import org.pipelineframework.aws.durable.model.AwsDurableCallbackBinding;
 import org.pipelineframework.aws.durable.model.AwsDurableCallbackSignal;
 import software.amazon.awssdk.core.SdkBytes;
@@ -48,7 +48,7 @@ public final class AwsDurableCallbackClient {
                 .result(SdkBytes.fromUtf8String(mapper.writeValueAsString(signal)))
                 .build());
             return clock.millis();
-        } catch (JsonProcessingException exception) {
+        } catch (JacksonException exception) {
             throw new IllegalStateException("callback signal could not be serialized", exception);
         }
     }

@@ -1,8 +1,8 @@
 package org.pipelineframework.aws.durable;
 
-import com.fasterxml.jackson.databind.JsonNode;
-import com.fasterxml.jackson.databind.ObjectMapper;
-import com.fasterxml.jackson.dataformat.yaml.YAMLFactory;
+import tools.jackson.databind.JsonNode;
+import tools.jackson.databind.ObjectMapper;
+import tools.jackson.dataformat.yaml.YAMLFactory;
 import java.io.InputStreamReader;
 import java.nio.charset.StandardCharsets;
 import java.util.Map;
@@ -123,7 +123,7 @@ class AwsDurableSharedRestDeploymentTest {
     private static JsonNode template(String name) throws Exception {
         try (var input = AwsDurableSharedRestDeploymentTest.class.getResourceAsStream("/" + name)) {
             assertNotNull(input);
-            return new ObjectMapper(new YAMLFactory()).readTree(input);
+            return tools.jackson.dataformat.yaml.YAMLMapper.builder().build().readTree(input);
         }
     }
 }

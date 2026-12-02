@@ -13,9 +13,8 @@ import static org.mockito.Mockito.when;
 import java.time.Duration;
 import java.util.Optional;
 
-import com.fasterxml.jackson.databind.ObjectMapper;
-import com.fasterxml.jackson.databind.node.ObjectNode;
-import com.fasterxml.jackson.datatype.jdk8.Jdk8Module;
+import tools.jackson.databind.ObjectMapper;
+import tools.jackson.databind.node.ObjectNode;
 import io.smallrye.mutiny.Uni;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.params.ParameterizedTest;
@@ -32,7 +31,7 @@ import software.amazon.awssdk.services.lambda.model.InvokeResponse;
 import software.amazon.awssdk.services.lambda.model.InvocationType;
 
 class AwsDurableExecutionAdmissionTest {
-    private static final ObjectMapper JSON = new ObjectMapper().registerModule(new Jdk8Module());
+    private static final ObjectMapper JSON = tools.jackson.databind.json.JsonMapper.builder().build();
     private final PipelineControlPlane controlPlane = mock(PipelineControlPlane.class);
     private final AwsDurableCallbackBindingRepository bindings = mock(AwsDurableCallbackBindingRepository.class);
     private final AwsDurableInputDecoder decoder = mock(AwsDurableInputDecoder.class);

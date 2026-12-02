@@ -18,14 +18,14 @@
             <dependency>
                 <groupId>io.quarkus.platform</groupId>
                 <artifactId>quarkus-bom</artifactId>
-                <version>3.39.2</version>
+                <version>4.0.1</version>
                 <type>pom</type>
                 <scope>import</scope>
             </dependency>
             <dependency>
                 <groupId>io.quarkus.platform</groupId>
                 <artifactId>quarkus-amazon-services-bom</artifactId>
-                <version>3.39.2</version>
+                <version>4.0.1</version>
                 <type>pom</type>
                 <scope>import</scope>
             </dependency>
@@ -102,7 +102,7 @@
             <plugin>
                 <groupId>io.quarkus</groupId>
                 <artifactId>quarkus-maven-plugin</artifactId>
-                <version>3.39.2</version>
+                <version>4.0.1</version>
                 <extensions>true</extensions>
                 <executions>
                     <execution>
@@ -151,7 +151,7 @@
                                 <artifactId>worker</artifactId>
                                 <runtimeId>hosted-rest-worker-command-app</runtimeId>
                                 <packagePath>.</packagePath>
-                                <entryPackagePath>lib/io.quarkus.quarkus-amazon-lambda-http-3.39.2.jar</entryPackagePath>
+                                <entryPackagePath>lib/io.quarkus.quarkus-amazon-lambda-http-4.0.1.jar</entryPackagePath>
                                 <entryClass>io.quarkus.amazon.lambda.http.LambdaHttpHandler</entryClass>
                                 <trigger>AWS_DURABLE_REST_WORKER</trigger>
                                 <bindingIds>

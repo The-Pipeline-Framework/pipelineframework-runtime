@@ -1,10 +1,10 @@
 package org.pipelineframework.aws.durable;
 
-import java.io.IOException;
 import java.nio.charset.StandardCharsets;
 
-import com.fasterxml.jackson.databind.ObjectMapper;
-import com.fasterxml.jackson.datatype.jdk8.Jdk8Module;
+import tools.jackson.databind.DeserializationFeature;
+import tools.jackson.databind.ObjectMapper;
+import tools.jackson.databind.json.JsonMapper;
 import org.pipelineframework.aws.durable.model.AwsDurableActionRequest;
 import org.pipelineframework.aws.durable.model.AwsDurableActionResponse;
 import software.amazon.awssdk.core.SdkBytes;
@@ -21,7 +21,9 @@ public final class LambdaAwsDurableActionInvoker implements AwsDurableActionInvo
     public LambdaAwsDurableActionInvoker(LambdaClient lambdaClient, String functionName) {
         this.lambdaClient = java.util.Objects.requireNonNull(lambdaClient, "lambdaClient");
         this.functionName = required(functionName, "functionName");
-        this.mapper = new ObjectMapper().registerModule(new Jdk8Module());
+        this.mapper = JsonMapper.builder()
+            .enable(DeserializationFeature.FAIL_ON_UNKNOWN_PROPERTIES)
+            .build();
     }
 
     @Override
@@ -36,7 +38,7 @@ public final class LambdaAwsDurableActionInvoker implements AwsDurableActionInvo
                 throw new IllegalStateException("TPF action Lambda failed: " + response.functionError());
             }
             return mapper.readValue(response.payload().asString(StandardCharsets.UTF_8), AwsDurableActionResponse.class);
-        } catch (IOException exception) {
+        } catch (tools.jackson.core.JacksonException exception) {
             throw new IllegalStateException("TPF action response was not valid JSON", exception);
         }
     }

@@ -16,8 +16,7 @@ import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.TimeUnit;
 
-import com.fasterxml.jackson.databind.ObjectMapper;
-import com.fasterxml.jackson.datatype.jdk8.Jdk8Module;
+import tools.jackson.databind.ObjectMapper;
 import io.smallrye.mutiny.Uni;
 import org.junit.jupiter.api.Test;
 import org.mockito.ArgumentCaptor;
@@ -177,7 +176,7 @@ class AwsDurableHttpSubmissionTest {
             submission.admissionPolicy = mock(ControlPlaneAdmissionPolicy.class);
             submission.releases = mock(PipelineReleaseRegistry.class);
             submission.lambda = mock(LambdaClient.class);
-            submission.mapper = new ObjectMapper().registerModule(new Jdk8Module());
+            submission.mapper = tools.jackson.databind.json.JsonMapper.builder().build();
             submission.codec = new JsonTransitionPayloadCodec();
             submission.coordinatorFunctionFamily = Optional.of(FAMILY);
             when(submission.config.mode()).thenReturn(OrchestratorMode.QUEUE_ASYNC);

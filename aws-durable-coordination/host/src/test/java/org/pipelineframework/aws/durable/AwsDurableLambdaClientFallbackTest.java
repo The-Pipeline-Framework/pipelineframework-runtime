@@ -2,7 +2,7 @@ package org.pipelineframework.aws.durable;
 
 import static org.assertj.core.api.Assertions.assertThat;
 
-import io.quarkus.test.QuarkusUnitTest;
+import io.quarkus.test.QuarkusExtensionTest;
 import jakarta.enterprise.inject.Instance;
 import jakarta.inject.Inject;
 import org.junit.jupiter.api.Test;
@@ -14,7 +14,7 @@ import software.amazon.awssdk.services.lambda.LambdaClient;
 @Isolated
 class AwsDurableLambdaClientFallbackTest {
     @RegisterExtension
-    static final QuarkusUnitTest application = LambdaClientAugmentation.fallback();
+    static final QuarkusExtensionTest application = LambdaClientAugmentation.fallback();
 
     @Inject
     Instance<LambdaClient> clients;

@@ -15,7 +15,7 @@ import org.pipelineframework.orchestrator.AwaitSemanticSelection;
 import org.pipelineframework.config.pipeline.PipelineJson;
 import org.pipelineframework.awaitable.AwaitInteractionCursor;
 
-import com.fasterxml.jackson.databind.ObjectMapper;
+import tools.jackson.databind.ObjectMapper;
 import io.smallrye.mutiny.Uni;
 import org.junit.jupiter.api.Test;
 import org.pipelineframework.awaitable.AwaitInteractionStatus;

@@ -9,9 +9,10 @@ import java.util.Optional;
 import java.util.Set;
 import java.util.function.Function;
 
-import com.fasterxml.jackson.databind.ObjectMapper;
-import com.fasterxml.jackson.core.StreamReadFeature;
-import com.fasterxml.jackson.core.JsonFactory;
+import tools.jackson.core.StreamReadFeature;
+import tools.jackson.core.json.JsonFactory;
+import tools.jackson.databind.ObjectMapper;
+import tools.jackson.databind.json.JsonMapper;
 import io.smallrye.config.ConfigSourceContext;
 import io.smallrye.config.ConfigSourceFactory;
 import io.smallrye.config.ConfigValue;
@@ -468,17 +469,15 @@ public final class AwsDurableDeploymentConfigSourceFactory implements ConfigSour
             "worker.sqs.artifact-digest", "worker.sqs.visibility-timeout",
             "worker.sqs.request-queue-url", "worker.sqs.response-queue-url");
         try {
-            var mapper = new ObjectMapper(JsonFactory.builder().enable(StreamReadFeature.STRICT_DUPLICATE_DETECTION).build());
+            var mapper = JsonMapper.builder().enable(StreamReadFeature.STRICT_DUPLICATE_DETECTION).build();
             var object = mapper.readTree(encoded.orElseThrow());
             if (!object.isObject()) throw new IllegalArgumentException("Deployment settings must be an object");
             var settings = new java.util.HashMap<String, String>();
-            var entries = object.fields();
-            while (entries.hasNext()) {
-                var entry = entries.next();
-                if (!allowed.contains(entry.getKey()) || !entry.getValue().isTextual()) {
+            for (var entry : object.properties()) {
+                if (!allowed.contains(entry.getKey()) || !entry.getValue().isString()) {
                     throw new IllegalArgumentException("Unsupported deployment setting");
                 }
-                settings.put("pipeline.orchestrator." + entry.getKey(), entry.getValue().asText());
+                settings.put("pipeline.orchestrator." + entry.getKey(), entry.getValue().asString());
             }
             return Map.copyOf(settings);
         } catch (Exception invalid) {
@@ -567,16 +566,16 @@ public final class AwsDurableDeploymentConfigSourceFactory implements ConfigSour
 
     static Map<String, String> parseAppParameterBundle(String rawJson, String purpose) {
         try {
-            var mapper = new ObjectMapper(JsonFactory.builder().enable(StreamReadFeature.STRICT_DUPLICATE_DETECTION).build());
+            var mapper = JsonMapper.builder(JsonFactory.builder()
+                .enable(StreamReadFeature.STRICT_DUPLICATE_DETECTION)
+                .build()).build();
             var node = mapper.readTree(rawJson);
             if (node == null || !node.isObject()) {
                 throw new IllegalStateException("Pinned application " + purpose + " bundle must be a JSON object");
             }
             var parsed = new java.util.LinkedHashMap<String, String>();
             var normalizedSeen = new java.util.HashSet<String>();
-            var fields = node.fields();
-            while (fields.hasNext()) {
-                var entry = fields.next();
+            for (var entry : node.properties()) {
                 String key = entry.getKey();
                 if (parsed.size() >= MAX_APP_BUNDLE_ENTRIES) {
                     throw new IllegalStateException("Pinned application " + purpose + " bundle exceeds maximum entry count");
@@ -584,13 +583,13 @@ public final class AwsDurableDeploymentConfigSourceFactory implements ConfigSour
                 if (key == null || !key.matches(APP_KEY_PATTERN) || isReservedAppKey(key)) {
                     throw new IllegalStateException("Pinned application " + purpose + " contains an invalid or reserved key");
                 }
-                if (entry.getValue() == null || !entry.getValue().isTextual()) {
+                if (entry.getValue() == null || !entry.getValue().isString()) {
                     throw new IllegalStateException("Pinned application " + purpose + " values must be strings");
                 }
                 if (!normalizedSeen.add(normalizeAppKey(key))) {
                     throw new IllegalStateException("Pinned application " + purpose + " contains colliding key names");
                 }
-                parsed.put(key, entry.getValue().asText());
+                parsed.put(key, entry.getValue().stringValue());
             }
             return Map.copyOf(parsed);
         } catch (IllegalStateException invalid) {

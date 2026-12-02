@@ -1,14 +1,15 @@
 package org.pipelineframework.aws.durable;
 
 import static org.assertj.core.api.Assertions.assertThat;
+import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
 import java.util.Optional;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicReference;
 
-import com.fasterxml.jackson.databind.ObjectMapper;
-import com.fasterxml.jackson.datatype.jdk8.Jdk8Module;
+import tools.jackson.core.JacksonException;
+import tools.jackson.databind.ObjectMapper;
 import org.junit.jupiter.api.Test;
 import org.pipelineframework.aws.durable.model.AwsDurableActionResponse;
 import org.pipelineframework.aws.durable.model.AwsDurableAwaitIdentity;
@@ -17,11 +18,12 @@ import org.pipelineframework.aws.durable.model.AwsDurableExecutionCheckpoint;
 import org.pipelineframework.aws.durable.model.AwsDurableExecutionInput;
 import org.pipelineframework.aws.durable.model.AwsDurableExecutionOutput;
 import software.amazon.lambda.durable.TypeToken;
+import software.amazon.lambda.durable.exception.SerDesException;
 import software.amazon.lambda.durable.model.ExecutionStatus;
 import software.amazon.lambda.durable.testing.LocalDurableTestRunner;
 
 class AwsDurableCoordinatorHandlerTest {
-    private static final ObjectMapper JSON = new ObjectMapper().registerModule(new Jdk8Module());
+    private static final ObjectMapper JSON = tools.jackson.databind.json.JsonMapper.builder().build();
 
     private static AwsDurableActionResponse waiting(AwsDurableExecutionCheckpoint execution, String interaction, String correlation) {
         return AwsDurableActionResponse.observation("WAITING_EXTERNAL", Optional.of(
@@ -47,6 +49,27 @@ class AwsDurableCoordinatorHandlerTest {
 
         assertThat(replayed).isEqualTo(input);
         assertThat(replayed.resumeExecutionId()).contains("execution-a");
+    }
+
+    @Test
+    void durableSerDesWrapsJacksonFailuresInSerDesExceptionAndPreservesNullHandling() {
+        AwsDurableCoordinatorHandler handler = new AwsDurableCoordinatorHandler(request -> {
+            throw new AssertionError("serialization must not invoke an action");
+        });
+        var serDes = handler.getConfiguration().getSerDes();
+
+        assertThat(serDes.serialize(null)).isNull();
+        assertThat(serDes.deserialize(null, TypeToken.get(AwsDurableExecutionInput.class))).isNull();
+
+        var selfReferential = new java.util.HashMap<String, Object>();
+        selfReferential.put("self", selfReferential);
+        assertThatThrownBy(() -> serDes.serialize(selfReferential))
+            .isInstanceOf(SerDesException.class)
+            .hasCauseInstanceOf(JacksonException.class);
+
+        assertThatThrownBy(() -> serDes.deserialize("{not-json", TypeToken.get(AwsDurableExecutionInput.class)))
+            .isInstanceOf(SerDesException.class)
+            .hasCauseInstanceOf(JacksonException.class);
     }
 
     @org.junit.jupiter.params.ParameterizedTest

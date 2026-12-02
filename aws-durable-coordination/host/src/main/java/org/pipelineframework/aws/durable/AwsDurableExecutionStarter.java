@@ -3,10 +3,8 @@ package org.pipelineframework.aws.durable;
 import java.time.Duration;
 import java.util.Objects;
 
-import com.fasterxml.jackson.core.JsonProcessingException;
-import com.fasterxml.jackson.databind.ObjectMapper;
-import com.fasterxml.jackson.datatype.jdk8.Jdk8Module;
-import com.fasterxml.jackson.datatype.jsr310.JavaTimeModule;
+import tools.jackson.core.JacksonException;
+import tools.jackson.databind.ObjectMapper;
 import org.pipelineframework.aws.durable.model.AwsDurableExecutionInput;
 import org.pipelineframework.aws.durable.model.AwsDurableExecutionNames;
 import org.pipelineframework.aws.durable.model.AwsDurableStartResponse;
@@ -30,9 +28,7 @@ public final class AwsDurableExecutionStarter {
         String qualifier
     ) {
         this.lambda = Objects.requireNonNull(lambda, "lambda");
-        this.mapper = Objects.requireNonNull(mapper, "mapper").copy()
-            .registerModule(new Jdk8Module())
-            .registerModule(new JavaTimeModule());
+        this.mapper = Objects.requireNonNull(mapper, "mapper");
         this.functionName = required(functionName, "functionName");
         this.qualifier = required(qualifier, "qualifier");
     }
@@ -77,7 +73,7 @@ public final class AwsDurableExecutionStarter {
             return new StartOutcome(new AwsDurableStartResponse(executionName, response.statusCode()), false);
         } catch (DurableExecutionAlreadyStartedException duplicate) {
             return new StartOutcome(new AwsDurableStartResponse(executionName, 202), true);
-        } catch (JsonProcessingException malformed) {
+        } catch (JacksonException malformed) {
             throw new IllegalArgumentException("durable execution input could not be serialized", malformed);
         }
     }

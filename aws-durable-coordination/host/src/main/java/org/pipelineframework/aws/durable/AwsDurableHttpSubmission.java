@@ -8,8 +8,8 @@ import java.util.Optional;
 import java.util.UUID;
 import java.util.regex.Pattern;
 
-import com.fasterxml.jackson.core.JsonProcessingException;
-import com.fasterxml.jackson.databind.ObjectMapper;
+import tools.jackson.core.JacksonException;
+import tools.jackson.databind.ObjectMapper;
 import io.quarkus.arc.lookup.LookupIfProperty;
 import io.smallrye.mutiny.Multi;
 import io.smallrye.mutiny.Uni;
@@ -144,7 +144,7 @@ public class AwsDurableHttpSubmission implements AsyncExecutionSubmission {
     private String serializeInput(SerializedTransitionPayload input) {
         try {
             return PipelineJson.mapper().writeValueAsString(input);
-        } catch (JsonProcessingException invalid) {
+        } catch (JacksonException invalid) {
             throw new IllegalArgumentException("HTTP input could not be serialized", invalid);
         }
     }
