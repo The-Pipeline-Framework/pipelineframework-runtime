@@ -91,15 +91,12 @@ class QueueAsyncCancelFlow {
     }
     ExecutionCancelPlan plan = ExecutionCancelPlan.from(optional.get(), expectedVersion, reason);
     if (plan.alreadyCancelled()) {
-      return Uni.createFrom().item(new ExecutionCancelResult(
-          plan.previous().tenantId(),
-          plan.previous().executionId(),
+      return cancelPendingAwaits(
+          plan.previous(),
           ExecutionStatus.CANCELLED,
-          ExecutionStatus.CANCELLED,
-          plan.previous().version(),
           true,
-          0,
-          plan.normalizedReason()));
+          plan.normalizedReason(),
+          now);
     }
     return executionStateStore.cancelExecution(
             tenantId,
@@ -108,7 +105,12 @@ class QueueAsyncCancelFlow {
             plan.normalizedReason(),
             now)
         .onItem().transformToUni(cancelled -> cancelled
-            .map(record -> cancelPendingAwaits(plan, record, now))
+            .map(record -> cancelPendingAwaits(
+                record,
+                plan.previous().status(),
+                false,
+                plan.normalizedReason(),
+                now))
             .orElseGet(() -> executionStateStore.getExecution(tenantId, executionId)
                 .onItem().transformToUni(raced -> {
                   if (raced.isPresent() && raced.get().status() == ExecutionStatus.CANCELLED) {
@@ -117,15 +119,12 @@ class QueueAsyncCancelFlow {
                         current.errorMessage() != null && !current.errorMessage().isBlank()
                             ? current.errorMessage()
                             : plan.normalizedReason());
-                    return Uni.createFrom().item(new ExecutionCancelResult(
-                        current.tenantId(),
-                        current.executionId(),
+                    return cancelPendingAwaits(
+                        current,
                         ExecutionStatus.CANCELLED,
-                        ExecutionStatus.CANCELLED,
-                        current.version(),
                         true,
-                        0,
-                        retainedReason));
+                        retainedReason,
+                        now);
                   }
                   return Uni.createFrom().failure(new IllegalStateException(
                       "Execution " + executionId + " changed before cancellation could be admitted"));
@@ -133,8 +132,10 @@ class QueueAsyncCancelFlow {
   }
 
   private Uni<ExecutionCancelResult> cancelPendingAwaits(
-      ExecutionCancelPlan plan,
       ExecutionRecord<Object, Object> cancelledRecord,
+      ExecutionStatus previousStatus,
+      boolean alreadyCancelled,
+      String reason,
       long now) {
     Uni<Integer> cancelledAwaits = awaitCoordinator == null
         ? Uni.createFrom().item(0)
@@ -142,25 +143,28 @@ class QueueAsyncCancelFlow {
             cancelledRecord.tenantId(),
             cancelledRecord.executionId(),
             cancelledRecord.awaitUnitId(),
-            plan.normalizedReason(),
+            reason,
             now);
     return cancelledAwaits.onItem().transform(count -> {
-      LOG.infof(
-          "Cancelled execution tenant=%s executionId=%s previousStatus=%s version=%d cancelledAwaits=%d",
-          cancelledRecord.tenantId(),
-          cancelledRecord.executionId(),
-          plan.previous().status(),
-          cancelledRecord.version(),
-          count);
+      if (!alreadyCancelled || count > 0) {
+        LOG.infof(
+            "Cancelled execution tenant=%s executionId=%s previousStatus=%s version=%d alreadyCancelled=%s cancelledAwaits=%d",
+            cancelledRecord.tenantId(),
+            cancelledRecord.executionId(),
+            previousStatus,
+            cancelledRecord.version(),
+            alreadyCancelled,
+            count);
+      }
       return new ExecutionCancelResult(
           cancelledRecord.tenantId(),
           cancelledRecord.executionId(),
-          plan.previous().status(),
+          previousStatus,
           cancelledRecord.status(),
           cancelledRecord.version(),
-          false,
+          alreadyCancelled,
           count,
-          plan.normalizedReason());
+          reason);
     });
   }
 

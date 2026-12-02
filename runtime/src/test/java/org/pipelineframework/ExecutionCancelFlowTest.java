@@ -114,9 +114,22 @@ class ExecutionCancelFlowTest {
             awaitStore.get("tenant-1", await1.interactionId()).await().indefinitely().orElseThrow().status());
         assertEquals(AwaitInteractionStatus.CANCELLED,
             awaitStore.get("tenant-1", await2.interactionId()).await().indefinitely().orElseThrow().status());
-        // Late await completion cannot reopen the cancelled execution.
+        // Late await completion cannot reopen the cancelled execution, and await release acknowledgement is recorded.
         assertTrue(store.markAwaitCompleted("tenant-1", waiting.executionId(), awaitUnitId, 2, now + 100)
             .await().indefinitely().isEmpty());
+        assertTrue(store.getAwaitUnitReleaseAcknowledgement("tenant-1", waiting.executionId(), awaitUnitId)
+            .await().indefinitely().isPresent());
+
+        // Idempotent replay of cancel still cleans up any straggling non-terminal await interaction.
+        AwaitInteractionRecord straggler = createAwait(awaitStore, waiting.executionId(), awaitUnitId, "corr-3", now + 10);
+        ExecutionCancelResult replayWithCleanup = cancelFlow.cancel(
+            "tenant-1", waiting.executionId(), waiting.version(), "retry cleanup").await().indefinitely();
+        assertTrue(replayWithCleanup.alreadyCancelled());
+        assertEquals(waitingCancel.version(), replayWithCleanup.version());
+        assertEquals("user aborted wait", replayWithCleanup.reason());
+        assertEquals(1, replayWithCleanup.cancelledAwaits());
+        assertEquals(AwaitInteractionStatus.CANCELLED,
+            awaitStore.get("tenant-1", straggler.interactionId()).await().indefinitely().orElseThrow().status());
 
         // 4. WAIT_RETRY
         ExecutionRecord<Object, Object> retryBase = create(store, "exec-retry", now);
@@ -216,10 +229,11 @@ class ExecutionCancelFlowTest {
         assertEquals(ExecutionStatus.QUEUED,
             readModel.getExecutionStatus("tenant-1", dlq.executionId()).await().indefinitely().status());
 
+        long claimNow = Math.max(now + 10, System.currentTimeMillis());
         ExecutionRecord<Object, Object> claimed = store.claimLease(
-            "tenant-1", dlq.executionId(), "worker-2", now + 10, 30_000L).await().indefinitely().orElseThrow();
+            "tenant-1", dlq.executionId(), "worker-2", claimNow, 30_000L).await().indefinitely().orElseThrow();
         store.markSucceeded(
-            "tenant-1", claimed.executionId(), claimed.version(), "t-ok", List.of("recovered-output"), now + 20)
+            "tenant-1", claimed.executionId(), claimed.version(), "t-ok", List.of("recovered-output"), claimNow + 10)
             .await().indefinitely().orElseThrow();
 
         var statusDto = readModel.getExecutionStatus("tenant-1", dlq.executionId()).await().indefinitely();

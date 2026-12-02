@@ -1933,6 +1933,10 @@ public class DynamoExecutionStateStore implements ExecutionStateStore, NativeExe
         String reason,
         long nowEpochMs
     ) {
+        Optional<ExecutionRecord<Object, Object>> current = getExecutionBlocking(tenantId, executionId, nowEpochMs);
+        if (current.filter(record -> record.version() == expectedVersion).isEmpty()) {
+            return Optional.empty();
+        }
         String normalizedReason = reason == null || reason.isBlank() ? "operator" : reason.trim();
         Map<String, String> names = Map.ofEntries(
             Map.entry("#status", STATUS),
@@ -1972,6 +1976,12 @@ public class DynamoExecutionStateStore implements ExecutionStateStore, NativeExe
             .expressionAttributeValues(values)
             .returnValues(ReturnValue.ALL_NEW)
             .build();
+        if (current.filter(execution -> execution.status() == ExecutionStatus.WAITING_EXTERNAL
+            && execution.awaitUnitId() != null && !execution.awaitUnitId().isBlank()).isPresent()) {
+            ExecutionRecord<Object, Object> execution = current.orElseThrow();
+            return commitAwaitRelease(request, execution, execution.awaitUnitId(),
+                AwaitReleaseDisposition.TERMINAL_FAILED, nowEpochMs);
+        }
         try {
             Map<String, AttributeValue> attributes = dynamoClient().updateItem(request).attributes();
             if (attributes == null || attributes.isEmpty()) {

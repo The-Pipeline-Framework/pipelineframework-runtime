@@ -1257,11 +1257,37 @@ public class AwaitCoordinator {
             }
             return io.smallrye.mutiny.Multi.createFrom().iterable(active)
                 .onItem().transformToUniAndConcatenate(record ->
-                    store.cancel(tenantId, record.interactionId(), record.version(), reason, nowEpochMs)
-                        .onItem().transform(updated -> updated.isPresent() ? 1 : 0))
+                    cancelInteractionWithRetryAndRelease(store, tenantId, record, reason, nowEpochMs))
                 .collect().asList()
                 .onItem().transform(counts -> counts.stream().mapToInt(Integer::intValue).sum());
         });
+    }
+
+    private Uni<Integer> cancelInteractionWithRetryAndRelease(
+        AwaitInteractionStore store,
+        String tenantId,
+        AwaitInteractionRecord record,
+        String reason,
+        long nowEpochMs
+    ) {
+        return store.cancel(tenantId, record.interactionId(), record.version(), reason, nowEpochMs)
+            .onItem().transformToUni(updated -> {
+                if (updated.isPresent()) {
+                    return releaseAdmission(updated.orElseThrow()).replaceWith(1);
+                }
+                return store.get(tenantId, record.interactionId())
+                    .onItem().transformToUni(refreshed -> {
+                        if (refreshed.isEmpty() || refreshed.orElseThrow().status() == null
+                            || refreshed.orElseThrow().status().terminal()) {
+                            return Uni.createFrom().item(0);
+                        }
+                        AwaitInteractionRecord latest = refreshed.orElseThrow();
+                        return store.cancel(tenantId, latest.interactionId(), latest.version(), reason, nowEpochMs)
+                            .onItem().transformToUni(retried -> retried.isPresent()
+                                ? releaseAdmission(retried.orElseThrow()).replaceWith(1)
+                                : Uni.createFrom().item(0));
+                    });
+            });
     }
 
     /** Finds bounded itemized-Await continuation work from the selected durable interaction provider. */

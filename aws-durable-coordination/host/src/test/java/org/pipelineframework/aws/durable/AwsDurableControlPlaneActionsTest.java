@@ -225,10 +225,10 @@ class AwsDurableControlPlaneActionsTest {
         var wrongReleasePin = new AwsDurableExecutionCheckpoint(
             "tenant-1", "execution-1", "pipeline-1", "contract-1", "foreign-release");
         assertThatThrownBy(() -> actions(controlPlane).invoke(
-            AwsDurableActionRequest.cancel(wrongReleasePin, 3L, "operator cancel")))
+            AwsDurableActionRequest.cancel(wrongReleasePin, 3L, "wrong-pin-cancel")))
             .isInstanceOf(IllegalStateException.class)
             .hasMessageContaining("Release pin");
-        verify(controlPlane, never()).cancelExecution("tenant-1", "execution-1", 3L, "wrong");
+        verify(controlPlane, never()).cancelExecution("tenant-1", "execution-1", 3L, "wrong-pin-cancel");
     }
 
     @Test

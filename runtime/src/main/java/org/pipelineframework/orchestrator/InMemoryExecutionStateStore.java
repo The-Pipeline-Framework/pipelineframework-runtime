@@ -1116,6 +1116,11 @@ public class InMemoryExecutionStateStore implements ExecutionStateStore, NativeE
                     current.pagingState(),
                     current.awaitOccurrenceCause(),
                     current.dispatchPin());
+                if (current.status() == ExecutionStatus.WAITING_EXTERNAL
+                    && current.awaitUnitId() != null && !current.awaitUnitId().isBlank()) {
+                    retainAwaitRelease(current, updated, current.awaitUnitId(),
+                        AwaitReleaseDisposition.TERMINAL_FAILED, nowEpochMs);
+                }
                 executionsByScopedId.put(scopedId, updated);
                 return Optional.of(updated);
             }
