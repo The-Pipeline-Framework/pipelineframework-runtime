@@ -32,23 +32,34 @@ public final class BranchAwareOneToOneExecution {
         boolean perItemOperation,
         BiFunction<I, PipelineStepTelemetry.ReplayScope, Uni<O>> invocation
     ) {
+        return execute(stepClass, stepClass.getName(), item, perItemOperation, invocation);
+    }
+
+    @SuppressWarnings("unchecked")
+    public <I, O> Uni<O> execute(
+        Class<?> stepClass,
+        String stepKey,
+        I item,
+        boolean perItemOperation,
+        BiFunction<I, PipelineStepTelemetry.ReplayScope, Uni<O>> invocation
+    ) {
         if (descriptor.filter(candidate -> candidate.afterStepObserver()
             && tracker.wasLastStepSkipped(item)).isPresent()) {
             tracker.recordSkipped(item);
-            return PipelineStepExecutor.skippedUni(stepClass, item, descriptor, telemetry);
+            return PipelineStepExecutor.skippedUni(stepClass, stepKey, item, descriptor, telemetry);
         }
         I applicable = descriptor.isEmpty() ? item : (I) descriptor.orElseThrow().applicableItem(item);
         if (applicable == null) {
             tracker.recordSkipped(item);
-            return PipelineStepExecutor.skippedUni(stepClass, item, descriptor, telemetry);
+            return PipelineStepExecutor.skippedUni(stepClass, stepKey, item, descriptor, telemetry);
         }
         PipelineStepTelemetry.ReplayScope replayScope =
-            telemetry.beginReplayStep(stepClass, perItemOperation, applicable);
+            telemetry.beginReplayStep(stepClass, stepKey, perItemOperation, applicable);
         Uni<O> result = invocation.apply(applicable, replayScope)
             .onItem().invoke(output -> {
                 tracker.recordExecuted(output);
                 telemetry.recordOutput(replayScope, output);
             });
-        return telemetry.instrument(stepClass, result, perItemOperation, replayScope);
+        return telemetry.instrument(stepClass, stepKey, result, perItemOperation, replayScope);
     }
 }

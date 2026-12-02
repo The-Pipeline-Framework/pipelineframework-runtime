@@ -17,6 +17,7 @@ import io.smallrye.mutiny.infrastructure.Infrastructure;
 import org.pipelineframework.context.PipelineContext;
 import org.pipelineframework.step.ConfigurableStep;
 import org.pipelineframework.step.StepOneToOne;
+import org.pipelineframework.telemetry.TelemetryStepIdentity;
 import org.pipelineframework.type.CanonicalTypeCatalogue;
 
 /**
@@ -29,7 +30,7 @@ import org.pipelineframework.type.CanonicalTypeCatalogue;
  * standard Java executor and coordinator.</p>
  */
 public final class CanonicalFunctionHostStep extends ConfigurableStep
-    implements StepOneToOne<TypedDurablePayload, TypedDurablePayload> {
+    implements StepOneToOne<TypedDurablePayload, TypedDurablePayload>, TelemetryStepIdentity {
 
     public static final String FUNCTION_PATH_PREFIX = "/tpf/functions/";
     public static final String STEP_ID_HEADER = "X-TPF-Step-Id";
@@ -126,6 +127,11 @@ public final class CanonicalFunctionHostStep extends ConfigurableStep
 
     public Spec spec() {
         return spec;
+    }
+
+    @Override
+    public String telemetryStepKey() {
+        return TelemetryStepIdentity.polyglotKey(spec.stepId());
     }
 
     @Override

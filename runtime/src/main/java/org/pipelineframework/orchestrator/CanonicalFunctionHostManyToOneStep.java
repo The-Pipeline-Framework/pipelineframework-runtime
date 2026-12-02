@@ -19,6 +19,7 @@ import io.smallrye.mutiny.Multi;
 import io.smallrye.mutiny.Uni;
 import org.pipelineframework.step.ConfigurableStep;
 import org.pipelineframework.step.StepManyToOne;
+import org.pipelineframework.telemetry.TelemetryStepIdentity;
 import org.pipelineframework.type.CanonicalTypeCatalogue;
 
 /**
@@ -30,7 +31,7 @@ import org.pipelineframework.type.CanonicalTypeCatalogue;
  * materialization and zero blocking pipe threads.</p>
  */
 public final class CanonicalFunctionHostManyToOneStep extends ConfigurableStep
-    implements StepManyToOne<TypedDurablePayload, TypedDurablePayload> {
+    implements StepManyToOne<TypedDurablePayload, TypedDurablePayload>, TelemetryStepIdentity {
 
     public static final String REDUCE_SUFFIX = "/reduce";
     public static final String STREAMING_BODY_DIGEST_SENTINEL = "STREAMING-NDJSON-V1";
@@ -120,6 +121,11 @@ public final class CanonicalFunctionHostManyToOneStep extends ConfigurableStep
 
     public Spec spec() {
         return spec;
+    }
+
+    @Override
+    public String telemetryStepKey() {
+        return TelemetryStepIdentity.polyglotKey(spec.stepId());
     }
 
     @Override

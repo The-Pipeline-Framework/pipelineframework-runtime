@@ -54,11 +54,18 @@ final class PipelineStepInstrumentation {
         Class<?> stepClass, Uni<T> result, PipelineRunContext runContext, boolean perItem,
         ExecutionReplayTracker.StepExecutionScope replayScope
     ) {
+        return instrument(PipelineMetricAttributes.resolveStepClassName(stepClass), result, runContext, perItem, replayScope);
+    }
+
+    <T> Uni<T> instrument(
+        String stepKey, Uni<T> result, PipelineRunContext runContext, boolean perItem,
+        ExecutionReplayTracker.StepExecutionScope replayScope
+    ) {
         if (runContext == null || !runContext.enabled()) {
             return result;
         }
         return Uni.createFrom().deferred(() -> {
-            StepObservation.Started observation = started(stepClass, perItem);
+            StepObservation.Started observation = started(stepKey, perItem);
             StepTelemetryDerivation.StartedSignals signals = StepTelemetryDerivation.started(
                 observation, attributes.step(observation.context().stepClass()),
                 spanAttributes.step(observation.context().stepClass()));
@@ -78,11 +85,18 @@ final class PipelineStepInstrumentation {
         Class<?> stepClass, Multi<T> result, PipelineRunContext runContext, boolean perItem,
         ExecutionReplayTracker.StepExecutionScope replayScope
     ) {
+        return instrument(PipelineMetricAttributes.resolveStepClassName(stepClass), result, runContext, perItem, replayScope);
+    }
+
+    <T> Multi<T> instrument(
+        String stepKey, Multi<T> result, PipelineRunContext runContext, boolean perItem,
+        ExecutionReplayTracker.StepExecutionScope replayScope
+    ) {
         if (runContext == null || !runContext.enabled()) {
             return result;
         }
         return Multi.createFrom().deferred(() -> {
-            StepObservation.Started observation = started(stepClass, perItem);
+            StepObservation.Started observation = started(stepKey, perItem);
             StepTelemetryDerivation.StartedSignals signals = StepTelemetryDerivation.started(
                 observation, attributes.step(observation.context().stepClass()),
                 spanAttributes.step(observation.context().stepClass()));
@@ -100,9 +114,8 @@ final class PipelineStepInstrumentation {
         });
     }
 
-    private static StepObservation.Started started(Class<?> stepClass, boolean perItem) {
-        return new StepObservation.Started(new StepObservation.Context(
-            PipelineMetricAttributes.resolveStepClassName(stepClass), perItem), Instant.now());
+    private static StepObservation.Started started(String stepKey, boolean perItem) {
+        return new StepObservation.Started(new StepObservation.Context(stepKey, perItem), Instant.now());
     }
 
     private void finish(

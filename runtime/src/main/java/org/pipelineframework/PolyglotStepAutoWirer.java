@@ -57,6 +57,7 @@ import org.pipelineframework.query.QueryStepDescriptor;
 import org.pipelineframework.query.QueryStepSupport;
 import org.pipelineframework.step.ConfigurableStep;
 import org.pipelineframework.step.StepOneToOne;
+import org.pipelineframework.telemetry.TelemetryStepIdentity;
 import org.pipelineframework.type.CanonicalTypeCatalogue;
 
 /**
@@ -431,7 +432,7 @@ public class PolyglotStepAutoWirer {
     }
 
     static final class BoundPolyglotQueryStep extends ConfigurableStep
-        implements StepOneToOne<TypedDurablePayload, TypedDurablePayload> {
+        implements StepOneToOne<TypedDurablePayload, TypedDurablePayload>, TelemetryStepIdentity {
         private final QueryStepSupport querySupport;
         private final QueryStepDescriptor descriptor;
         private final CanonicalTypeCatalogue catalogue;
@@ -453,6 +454,11 @@ public class PolyglotStepAutoWirer {
             this.outputType = outputType;
             this.outputFp = outputFp;
             this.catalogFp = catalogFp;
+        }
+
+        @Override
+        public String telemetryStepKey() {
+            return TelemetryStepIdentity.polyglotKey(descriptor.stepId());
         }
 
         @Override
@@ -478,7 +484,7 @@ public class PolyglotStepAutoWirer {
     }
 
     static final class BoundPolyglotCommandStep extends ConfigurableStep
-        implements StepOneToOne<TypedDurablePayload, TypedDurablePayload> {
+        implements StepOneToOne<TypedDurablePayload, TypedDurablePayload>, TelemetryStepIdentity {
         private final CommandStepSupport commandSupport;
         private final CommandDescriptor descriptor;
         private final CanonicalTypeCatalogue catalogue;
@@ -506,6 +512,11 @@ public class PolyglotStepAutoWirer {
             this.outputType = outputType;
             this.outputFp = outputFp;
             this.catalogFp = catalogFp;
+        }
+
+        @Override
+        public String telemetryStepKey() {
+            return TelemetryStepIdentity.polyglotKey(stepId);
         }
 
         @Override

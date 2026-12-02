@@ -28,6 +28,7 @@ import io.smallrye.mutiny.Multi;
 import io.smallrye.mutiny.infrastructure.Infrastructure;
 import org.pipelineframework.step.ConfigurableStep;
 import org.pipelineframework.step.StepOneToMany;
+import org.pipelineframework.telemetry.TelemetryStepIdentity;
 import org.pipelineframework.type.CanonicalTypeCatalogue;
 
 /**
@@ -47,7 +48,7 @@ import org.pipelineframework.type.CanonicalTypeCatalogue;
  * </ul>
  */
 public final class CanonicalFunctionHostOneToManyStep extends ConfigurableStep
-    implements StepOneToMany<TypedDurablePayload, TypedDurablePayload> {
+    implements StepOneToMany<TypedDurablePayload, TypedDurablePayload>, TelemetryStepIdentity {
 
     public static final String STREAM_SUFFIX = "/stream";
     private static final String PROTOCOL = "function-host-stream";
@@ -137,6 +138,11 @@ public final class CanonicalFunctionHostOneToManyStep extends ConfigurableStep
 
     public Spec spec() {
         return spec;
+    }
+
+    @Override
+    public String telemetryStepKey() {
+        return TelemetryStepIdentity.polyglotKey(spec.stepId());
     }
 
     @Override
