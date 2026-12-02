@@ -9,8 +9,11 @@ public final class PersistenceConstants {
         "org.pipelineframework.plugin.persistence.provider.VThreadPersistenceProvider";
     public static final String REACTIVE_PROVIDER_CLASS =
         "org.pipelineframework.plugin.persistence.provider.ReactivePanachePersistenceProvider";
+    public static final String STATELESS_REACTIVE_PROVIDER_CLASS =
+        "org.pipelineframework.plugin.persistence.provider.StatelessReactivePersistenceProvider";
     public static final String VTHREAD_PROVIDER_SIMPLE = "VThreadPersistenceProvider";
     public static final String REACTIVE_PROVIDER_SIMPLE = "ReactivePanachePersistenceProvider";
+    public static final String STATELESS_REACTIVE_PROVIDER_SIMPLE = "StatelessReactivePersistenceProvider";
 
     /**
      * Prevents instantiation of this utility class.

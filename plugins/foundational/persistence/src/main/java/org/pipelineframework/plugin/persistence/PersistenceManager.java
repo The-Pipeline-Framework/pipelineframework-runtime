@@ -148,8 +148,9 @@ public class PersistenceManager {
             warnIfThreadSafetyDefault(provider);
             return provider.threadSafety();
         }
-        providers.forEach(this::warnIfThreadSafetyDefault);
-        boolean allSafe = providers.stream()
+        List<PersistenceProvider<?>> defaultCandidates = defaultEligibleProviders();
+        defaultCandidates.forEach(this::warnIfThreadSafetyDefault);
+        boolean allSafe = defaultCandidates.stream()
             .allMatch(provider -> provider.threadSafety() == ThreadSafety.SAFE);
         return allSafe ? ThreadSafety.SAFE : ThreadSafety.UNSAFE;
     }
@@ -210,7 +211,7 @@ public class PersistenceManager {
             }
             return provider;
         }
-        for (PersistenceProvider<?> provider : providers) {
+        for (PersistenceProvider<?> provider : defaultEligibleProviders()) {
             if (!provider.supports(entity)) {
                 continue;
             }
@@ -220,6 +221,19 @@ public class PersistenceManager {
             return provider;
         }
         return null;
+    }
+
+    private List<PersistenceProvider<?>> defaultEligibleProviders() {
+        List<PersistenceProvider<?>> nonOptIn = providers.stream()
+            .filter(provider -> !isOptInOnlyProvider(provider))
+            .toList();
+        return nonOptIn.isEmpty() ? providers : nonOptIn;
+    }
+
+    private boolean isOptInOnlyProvider(PersistenceProvider<?> provider) {
+        String className = providerClassName(provider);
+        return className.equals(PersistenceConstants.STATELESS_REACTIVE_PROVIDER_CLASS)
+            || className.equals(PersistenceConstants.STATELESS_REACTIVE_PROVIDER_CLASS + "_Subclass");
     }
 
     /**

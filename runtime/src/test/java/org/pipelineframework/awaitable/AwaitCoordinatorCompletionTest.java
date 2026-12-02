@@ -978,10 +978,10 @@ class AwaitCoordinatorCompletionTest {
         TransitionAwaitSuspension exported = coordinator.suspensionSnapshot(
             new AwaitSuspendedException("tenant-1", "exec-1", created.record().unitId(), 1))
             .await().indefinitely();
-        com.fasterxml.jackson.databind.node.ObjectNode serialized =
-            (com.fasterxml.jackson.databind.node.ObjectNode) PipelineJson.mapper().valueToTree(exported);
+        tools.jackson.databind.node.ObjectNode serialized =
+            (tools.jackson.databind.node.ObjectNode) PipelineJson.mapper().valueToTree(exported);
         serialized.withArray("interactions").forEach(interaction ->
-            ((com.fasterxml.jackson.databind.node.ObjectNode) interaction.path("transportMetadata"))
+            ((tools.jackson.databind.node.ObjectNode) interaction.path("transportMetadata"))
                 .remove("tpf.await.completion.projector"));
         TransitionAwaitSuspension imported = PipelineJson.mapper().treeToValue(
             serialized, TransitionAwaitSuspension.class);

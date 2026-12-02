@@ -4,10 +4,10 @@ import static org.junit.jupiter.api.Assertions.*;
 import java.util.*;
 import java.math.BigDecimal;
 import java.time.Instant;
-import com.fasterxml.jackson.databind.DeserializationFeature;
-import com.fasterxml.jackson.databind.JsonNode;
-import com.fasterxml.jackson.databind.node.ArrayNode;
-import com.fasterxml.jackson.databind.node.ObjectNode;
+import tools.jackson.databind.DeserializationFeature;
+import tools.jackson.databind.JsonNode;
+import tools.jackson.databind.node.ArrayNode;
+import tools.jackson.databind.node.ObjectNode;
 import org.junit.jupiter.api.Test;
 import org.pipelineframework.config.pipeline.PipelineJson;
 import org.pipelineframework.connector.*;
@@ -128,7 +128,12 @@ class CommandRecoveryRecordCodecTest {
             ObjectNode input = (ObjectNode) root.path("input").path("value");
             if (mutation.equals("nanosecond")) {
                 ObjectNode nested = (ObjectNode) input.path("evidence");
-                nested.put("observedAt", nested.path("observedAt").decimalValue().add(new BigDecimal("0.000000001")));
+                JsonNode observedAt = nested.path("observedAt");
+                if (observedAt.isString()) {
+                    nested.put("observedAt", Instant.parse(observedAt.asString()).plusNanos(1).toString());
+                } else {
+                    nested.put("observedAt", observedAt.decimalValue().add(new BigDecimal("0.000000001")));
+                }
             } else {
                 input.put("amount", input.path("amount").decimalValue().add(new BigDecimal("0.000000000000000000001")));
             }

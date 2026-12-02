@@ -251,7 +251,7 @@ class RestTransitionWorkerResourceTest {
     void responseReturnsToOriginatingVertxContext(boolean failed) throws Exception {
         var vertx = io.vertx.core.Vertx.vertx();
         try {
-            var base = (io.vertx.core.impl.ContextInternal) vertx.getOrCreateContext();
+            var base = (io.vertx.core.internal.ContextInternal) vertx.getOrCreateContext();
             var origin = base.duplicate();
             var provider = base.duplicate();
             org.junit.jupiter.api.Assertions.assertNotSame(origin, provider);

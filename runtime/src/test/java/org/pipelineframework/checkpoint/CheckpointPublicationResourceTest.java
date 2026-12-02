@@ -53,7 +53,7 @@ class CheckpointPublicationResourceTest {
 
     private static final class TestHandler implements CheckpointSubscriptionHandler {
         private String lastPublication;
-        private com.fasterxml.jackson.databind.JsonNode lastPayload;
+        private tools.jackson.databind.JsonNode lastPayload;
         private String lastTenantId;
         private String lastIdempotencyKey;
 
@@ -64,7 +64,7 @@ class CheckpointPublicationResourceTest {
 
         @Override
         public Uni<RunAsyncAcceptedDto> admit(
-            com.fasterxml.jackson.databind.JsonNode payload,
+            tools.jackson.databind.JsonNode payload,
             String tenantId,
             String idempotencyKey
         ) {

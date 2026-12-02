@@ -93,7 +93,7 @@ class SqsHostManagedResponseTest {
         var original = descriptor(hostManaged("http://sqs.local/requests"));
         Map<String, Object> decoded = PipelineJson.mapper().readValue(
             PipelineJson.mapper().writeValueAsBytes(original.transportConfig()),
-            new com.fasterxml.jackson.core.type.TypeReference<Map<String, Object>>() {});
+            new tools.jackson.core.type.TypeReference<Map<String, Object>>() {});
         assertEquals(original.transportConfig(), decoded);
         assertEquals("HOST_MANAGED", dispatch(adapter(mock(SqsClient.class), false), descriptor(decoded)).metadata().get("responseMode"));
     }

@@ -510,7 +510,7 @@ class PipelineReplayExecutionTest {
                 if (persisted == expected) {
                     return;
                 }
-            } catch (java.io.IOException ignored) {
+            } catch (java.io.IOException | tools.jackson.core.JacksonException ignored) {
                 // A scheduled flush can replace a fragment while the test reads it.
             }
             Thread.sleep(25);

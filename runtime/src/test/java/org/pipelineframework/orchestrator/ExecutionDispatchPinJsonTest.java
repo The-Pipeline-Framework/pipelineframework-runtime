@@ -15,7 +15,7 @@ class ExecutionDispatchPinJsonTest {
             Optional.empty(), Optional.empty(), Optional.empty(), Optional.empty(), Optional.of("initial-v1"), Optional.of(pin));
         String json = PipelineJson.mapper().writeValueAsString(record);
         assertEquals(record, PipelineJson.mapper().readValue(json, ExecutionRecord.class));
-        var legacy = (com.fasterxml.jackson.databind.node.ObjectNode) PipelineJson.mapper().readTree(json);
+        var legacy = (tools.jackson.databind.node.ObjectNode) PipelineJson.mapper().readTree(json);
         legacy.remove("dispatchPin");
         assertTrue(PipelineJson.mapper().treeToValue(legacy, ExecutionRecord.class).dispatchPin().isEmpty());
     }
@@ -25,7 +25,7 @@ class ExecutionDispatchPinJsonTest {
         var command = ExecutionDispatchPinPersistenceTest.command("json-pin", ExecutionDispatchPinPersistenceTest.PIN);
         String json = PipelineJson.mapper().writeValueAsString(command);
         assertEquals(command, PipelineJson.mapper().readValue(json, ExecutionCreateCommand.class));
-        var legacy = (com.fasterxml.jackson.databind.node.ObjectNode) PipelineJson.mapper().readTree(json);
+        var legacy = (tools.jackson.databind.node.ObjectNode) PipelineJson.mapper().readTree(json);
         legacy.remove("dispatchPin");
         assertTrue(PipelineJson.mapper().treeToValue(legacy, ExecutionCreateCommand.class).dispatchPin().isEmpty());
     }

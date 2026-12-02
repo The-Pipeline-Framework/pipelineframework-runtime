@@ -25,6 +25,7 @@ import java.util.concurrent.atomic.AtomicReference;
 import jakarta.inject.Inject;
 
 import io.quarkus.vertx.core.runtime.context.VertxContextSafetyToggle;
+import io.smallrye.common.vertx.ContextLocals;
 import io.smallrye.common.vertx.VertxContext;
 import io.smallrye.mutiny.Uni;
 import io.smallrye.mutiny.subscription.Cancellable;
@@ -135,7 +136,7 @@ public class PersistenceService<T> implements ReactiveSideEffectService<T>, Para
         Context context = Vertx.currentContext();
         return context != null
             && VertxContext.isDuplicatedContext(context)
-            && Boolean.TRUE.equals(context.getLocal(PersistenceConstants.SESSION_ON_DEMAND_KEY));
+            && Boolean.TRUE.equals(ContextLocals.get(context, PersistenceConstants.SESSION_ON_DEMAND_KEY, null));
     }
 
     /**
@@ -161,13 +162,16 @@ public class PersistenceService<T> implements ReactiveSideEffectService<T>, Para
             return false;
         }
         if (configured.equals(PersistenceConstants.REACTIVE_PROVIDER_CLASS)
-            || configured.equals(PersistenceConstants.REACTIVE_PROVIDER_SIMPLE)) {
+            || configured.equals(PersistenceConstants.REACTIVE_PROVIDER_SIMPLE)
+            || configured.equals(PersistenceConstants.STATELESS_REACTIVE_PROVIDER_CLASS)
+            || configured.equals(PersistenceConstants.STATELESS_REACTIVE_PROVIDER_SIMPLE)) {
             return true;
         }
         throw new IllegalStateException(
             "Unknown persistence.provider.class value '" + configured + "'. "
                 + "Supported values are "
-                + PersistenceConstants.REACTIVE_PROVIDER_CLASS + " and "
+                + PersistenceConstants.REACTIVE_PROVIDER_CLASS + ", "
+                + PersistenceConstants.STATELESS_REACTIVE_PROVIDER_CLASS + ", and "
                 + PersistenceConstants.VTHREAD_PROVIDER_CLASS + ".");
     }
 
@@ -196,7 +200,7 @@ public class PersistenceService<T> implements ReactiveSideEffectService<T>, Para
                         return;
                     }
                     terminated[0] = true;
-                    context.removeLocal(PersistenceConstants.SESSION_ON_DEMAND_KEY);
+                    ContextLocals.remove(context, PersistenceConstants.SESSION_ON_DEMAND_KEY);
                     Cancellable subscription = subscriptionRef.getAndSet(null);
                     if (subscription != null) {
                         subscription.cancel();
@@ -208,14 +212,14 @@ public class PersistenceService<T> implements ReactiveSideEffectService<T>, Para
                     if (terminated[0]) {
                         return;
                     }
-                    context.putLocal(PersistenceConstants.SESSION_ON_DEMAND_KEY, Boolean.TRUE);
+                    ContextLocals.put(context, PersistenceConstants.SESSION_ON_DEMAND_KEY, Boolean.TRUE);
                     try {
                         Cancellable subscription = persistenceManager.persist(item)
                             .subscribe().with(result -> {
-                                context.removeLocal(PersistenceConstants.SESSION_ON_DEMAND_KEY);
+                                ContextLocals.remove(context, PersistenceConstants.SESSION_ON_DEMAND_KEY);
                                 emitter.complete(result);
                             }, failure -> {
-                                context.removeLocal(PersistenceConstants.SESSION_ON_DEMAND_KEY);
+                                ContextLocals.remove(context, PersistenceConstants.SESSION_ON_DEMAND_KEY);
                                 emitter.fail(failure);
                             });
                         if (terminated[0]) {
@@ -224,7 +228,7 @@ public class PersistenceService<T> implements ReactiveSideEffectService<T>, Para
                             subscriptionRef.set(subscription);
                         }
                     } catch (Throwable t) {
-                        context.removeLocal(PersistenceConstants.SESSION_ON_DEMAND_KEY);
+                        ContextLocals.remove(context, PersistenceConstants.SESSION_ON_DEMAND_KEY);
                         emitter.fail(t);
                     }
                 }

@@ -26,6 +26,7 @@ import org.pipelineframework.awaitable.AwaitInteractionNotFoundException;
 import org.pipelineframework.awaitable.AwaitInteractionStatus;
 import org.pipelineframework.awaitable.AwaitInteractionTerminalException;
 import org.pipelineframework.config.pipeline.PipelineJson;
+import org.pipelineframework.runtime.PipelineShutdownCoordinator;
 
 class KafkaAwaitCompletionConsumerTest {
 
@@ -181,6 +182,50 @@ class KafkaAwaitCompletionConsumerTest {
 
         assertEquals(Boolean.TRUE, acked.get());
         assertEquals(null, nacked.get());
+    }
+
+    @Test
+    void drainingHoldsInFlightCompletionUntilAckedAndNacksNewArrivals() throws Exception {
+        PipelineExecutionService executionService = mock(PipelineExecutionService.class);
+        CompletableFuture<AwaitCompletionResult> pendingCompletion = new CompletableFuture<>();
+        when(executionService.completeAwaitInteraction(any(AwaitCompletionCommand.class)))
+            .thenReturn(Uni.createFrom().completionStage(pendingCompletion));
+
+        PipelineShutdownCoordinator coordinator = new PipelineShutdownCoordinator();
+        try {
+            KafkaAwaitCompletionConsumer consumer = new KafkaAwaitCompletionConsumer(executionService);
+            consumer.shutdownCoordinator = coordinator;
+
+            String payload = """
+                {
+                  "tenantId": "tenant-1",
+                  "interactionId": "interaction-1",
+                  "idempotencyKey": "completion-1",
+                  "responsePayload": {"decision": "approved"}
+                }
+                """;
+            AtomicReference<Boolean> firstAcked = new AtomicReference<>(false);
+            CompletableFuture<Void> firstStage = consumer.consume(message(payload, firstAcked, new AtomicReference<>()))
+                .toCompletableFuture();
+
+            assertEquals(1L, coordinator.inFlightCount());
+            CompletableFuture<Boolean> drain = coordinator.awaitDrain(Duration.ofSeconds(5)).toCompletableFuture();
+            assertEquals(Boolean.FALSE, drain.isDone());
+
+            AtomicReference<Throwable> secondNacked = new AtomicReference<>();
+            consumer.consume(message(payload, new AtomicReference<>(false), secondNacked))
+                .toCompletableFuture()
+                .get(2, TimeUnit.SECONDS);
+            assertNotNull(secondNacked.get());
+
+            pendingCompletion.complete(new AwaitCompletionResult(record(), false));
+            firstStage.get(2, TimeUnit.SECONDS);
+            assertEquals(Boolean.TRUE, firstAcked.get());
+            assertEquals(Boolean.TRUE, drain.get(2, TimeUnit.SECONDS));
+            assertEquals(0L, coordinator.inFlightCount());
+        } finally {
+            coordinator.closeScheduler();
+        }
     }
 
     private static Message<String> message(

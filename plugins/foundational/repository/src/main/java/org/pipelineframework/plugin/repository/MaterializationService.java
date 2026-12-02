@@ -22,8 +22,8 @@ import java.util.Map;
 import jakarta.enterprise.context.ApplicationScoped;
 import jakarta.inject.Inject;
 
-import com.fasterxml.jackson.core.type.TypeReference;
-import com.fasterxml.jackson.databind.ObjectMapper;
+import tools.jackson.core.type.TypeReference;
+import tools.jackson.databind.ObjectMapper;
 import io.quarkus.arc.Unremovable;
 import io.smallrye.mutiny.Uni;
 import org.pipelineframework.config.pipeline.PipelineJson;
@@ -38,7 +38,7 @@ public class MaterializationService {
 
     private static final TypeReference<Map<String, Object>> MAP_TYPE = new TypeReference<>() {
     };
-    private static final ObjectMapper MAPPER = PipelineJson.mapper().copy().findAndRegisterModules();
+    private static final ObjectMapper MAPPER = PipelineJson.rebuild().findAndAddModules().build();
 
     @Inject
     RepositoryManager repositoryManager;

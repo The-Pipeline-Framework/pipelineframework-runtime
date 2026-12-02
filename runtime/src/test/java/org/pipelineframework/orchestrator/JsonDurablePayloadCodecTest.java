@@ -71,7 +71,7 @@ class JsonDurablePayloadCodecTest {
 
     @Test
     void roundTripsMaterializedResultsContainingMarkerUnions() {
-        var type = com.fasterxml.jackson.databind.type.TypeFactory.defaultInstance()
+        var type = tools.jackson.databind.type.TypeFactory.createDefaultInstance()
             .constructCollectionType(java.util.List.class, ApplicationResult.class);
         var resultBinding = binding(type);
         var results = java.util.List.of(new ApplicationResult("application-7", new ApplicationCompletion.Completed("ok")));
@@ -128,7 +128,7 @@ class JsonDurablePayloadCodecTest {
         var markerBinding = new CanonicalPayloadBinding("ApplicationCompletion", "expression", "catalog", ApplicationCompletion.class);
         var value = new ApplicationCompletion.Completed("done");
         assertEquals(value, codec.decode(codec.encode(value, markerBinding), markerBinding));
-        var genericType = com.fasterxml.jackson.databind.type.TypeFactory.defaultInstance()
+        var genericType = tools.jackson.databind.type.TypeFactory.createDefaultInstance()
             .constructParametricType(GenericStatus.class, ApplicationCompletion.class);
         var genericBinding = binding(genericType);
         GenericStatus<ApplicationCompletion> generic = new GenericStatus.Present<>(value);
@@ -189,7 +189,7 @@ class JsonDurablePayloadCodecTest {
         assertThrows(IllegalArgumentException.class, () -> codec.encode(new Undeclared(), unionBinding));
     }
 
-    private static CanonicalPayloadBinding binding(com.fasterxml.jackson.databind.JavaType type) {
+    private static CanonicalPayloadBinding binding(tools.jackson.databind.JavaType type) {
         return new CanonicalPayloadBinding("Result", "expression", "catalog", type.getRawClass(), type);
     }
 
@@ -227,7 +227,7 @@ class JsonDurablePayloadCodecTest {
     void retainsOrdinaryEnumsWithConstantSpecificBodiesAtRootAndNestedPositions() {
         var enumBinding = new CanonicalPayloadBinding("Mode", "expression", "catalog", OrdinaryMode.class);
         assertEquals(OrdinaryMode.FIRST, codec.decode(codec.encode(OrdinaryMode.FIRST, enumBinding), enumBinding));
-        var holderType = com.fasterxml.jackson.databind.type.TypeFactory.defaultInstance()
+        var holderType = tools.jackson.databind.type.TypeFactory.createDefaultInstance()
             .constructParametricType(Box.class, OrdinaryMode.class);
         var holderBinding = binding(holderType);
         var value = new Box<>(OrdinaryMode.SECOND);

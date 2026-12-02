@@ -11,10 +11,10 @@ import java.lang.reflect.Field;
 import java.util.Base64;
 import java.util.Optional;
 
-import com.fasterxml.jackson.databind.ObjectMapper;
-import com.fasterxml.jackson.core.JsonProcessingException;
-import com.fasterxml.jackson.databind.annotation.JsonDeserialize;
-import com.fasterxml.jackson.databind.annotation.JsonPOJOBuilder;
+import tools.jackson.databind.ObjectMapper;
+import tools.jackson.core.JacksonException;
+import tools.jackson.databind.annotation.JsonDeserialize;
+import tools.jackson.databind.annotation.JsonPOJOBuilder;
 import com.google.protobuf.StringValue;
 import org.junit.jupiter.api.Test;
 import org.pipelineframework.cache.ProtobufMessageParser;
@@ -112,7 +112,7 @@ class RedisCacheProviderCodecTest {
         ObjectMapper mapper = mock(ObjectMapper.class);
         provider.objectMapper = mapper;
         when(mapper.writeValueAsString(org.mockito.ArgumentMatchers.any()))
-            .thenThrow(new JsonProcessingException("cannot serialize") { });
+            .thenThrow(new JacksonException("cannot serialize") { });
 
         Object value = new Object();
         assertEquals(value, provider.cache("key", value).await().indefinitely());
