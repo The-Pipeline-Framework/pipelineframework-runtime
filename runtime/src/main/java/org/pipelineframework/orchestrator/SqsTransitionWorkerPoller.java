@@ -14,6 +14,7 @@ import jakarta.inject.Inject;
 
 import io.quarkus.runtime.StartupEvent;
 import org.jboss.logging.Logger;
+import org.pipelineframework.runtime.PipelineShutdownCoordinator;
 import software.amazon.awssdk.http.urlconnection.UrlConnectionHttpClient;
 import software.amazon.awssdk.regions.Region;
 import software.amazon.awssdk.services.sqs.SqsClient;
@@ -38,9 +39,13 @@ public class SqsTransitionWorkerPoller {
     @Inject
     SqsTransitionWorkerAction transitionWorkerAction;
 
+    @Inject
+    PipelineShutdownCoordinator shutdownCoordinator;
+
     private volatile SqsClient client;
     private volatile ExecutorService pollExecutor;
     private volatile Future<?> pollFuture;
+    private volatile AutoCloseable drainHookRegistration;
     private volatile boolean running;
 
     @PostConstruct
@@ -91,7 +96,13 @@ public class SqsTransitionWorkerPoller {
         if (orchestratorConfig.processLoopsDisabled() || !enabled() || running) {
             return;
         }
+        if (shutdownCoordinator != null && shutdownCoordinator.isDraining()) {
+            return;
+        }
         running = true;
+        if (shutdownCoordinator != null) {
+            drainHookRegistration = shutdownCoordinator.registerDrainHook(this::stopPollingForDrain);
+        }
         pollExecutor = Executors.newSingleThreadExecutor(Thread.ofVirtual()
             .name("tpf-sqs-transition-worker-poller-", 0)
             .factory());
@@ -113,8 +124,12 @@ public class SqsTransitionWorkerPoller {
         LOG.infof("SQS transition worker poller enabled requestQueueUrl=%s", requestQueueUrl());
     }
 
+    void stopPollingForDrain() {
+        running = false;
+    }
+
     int pollOnce() {
-        if (!enabled()) {
+        if (!enabled() || (shutdownCoordinator != null && shutdownCoordinator.isDraining())) {
             return 0;
         }
         ReceiveMessageRequest request = ReceiveMessageRequest.builder()
@@ -134,6 +149,9 @@ public class SqsTransitionWorkerPoller {
         if (message == null || message.receiptHandle() == null) {
             return;
         }
+        PipelineShutdownCoordinator.DrainPermit permit = shutdownCoordinator != null
+            ? shutdownCoordinator.trackAdmitted()
+            : null;
         try {
             SqsMessageDisposition disposition = transitionWorkerAction.handle(SqsInboundMessage.from(message))
                 .await().indefinitely();
@@ -142,6 +160,10 @@ public class SqsTransitionWorkerPoller {
             }
         } catch (RuntimeException e) {
             LOG.errorf(e, "Failed invoking SQS transition-worker action id=%s", message.messageId());
+        } finally {
+            if (permit != null) {
+                permit.close();
+            }
         }
     }
 
@@ -205,6 +227,15 @@ public class SqsTransitionWorkerPoller {
     @PreDestroy
     void shutdown() {
         running = false;
+        AutoCloseable activeDrainHook = drainHookRegistration;
+        drainHookRegistration = null;
+        if (activeDrainHook != null) {
+            try {
+                activeDrainHook.close();
+            } catch (Exception ignored) {
+                // Best-effort unregister during container teardown.
+            }
+        }
         Future<?> activePollFuture = pollFuture;
         if (activePollFuture != null) {
             activePollFuture.cancel(true);

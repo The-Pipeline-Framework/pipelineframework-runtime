@@ -324,7 +324,7 @@ public class DynamoAwaitInteractionStore implements
             key.forEach((name, value) -> values.put(name, value.s()));
             return java.util.Base64.getUrlEncoder().withoutPadding().encodeToString(
                 PipelineJson.mapper().writeValueAsBytes(values));
-        } catch (java.io.IOException failure) {
+        } catch (tools.jackson.core.JacksonException failure) {
             throw new IllegalArgumentException("Cannot encode Await unit cursor", failure);
         }
     }
@@ -332,7 +332,7 @@ public class DynamoAwaitInteractionStore implements
     private Map<String, AttributeValue> decodeUnitPosition(AwaitInteractionCursor cursor) {
         try {
             var values = PipelineJson.mapper().readValue(java.util.Base64.getUrlDecoder().decode(cursor.position()),
-                new com.fasterxml.jackson.core.type.TypeReference<Map<String, String>>() {});
+                new tools.jackson.core.type.TypeReference<Map<String, String>>() {});
             if (!values.keySet().equals(java.util.Set.of(TENANT_ID, INTERACTION_ID, QUERY_UNIT_KEY, QUERY_UNIT_SORT))
                 || !cursor.tenantId().equals(values.get(TENANT_ID))
                 || !scopedKey(cursor.tenantId(), cursor.unitId()).equals(values.get(QUERY_UNIT_KEY))
@@ -342,7 +342,7 @@ public class DynamoAwaitInteractionStore implements
             Map<String, AttributeValue> key = new HashMap<>();
             values.forEach((name, value) -> key.put(name, avS(value)));
             return Map.copyOf(key);
-        } catch (java.io.IOException failure) {
+        } catch (tools.jackson.core.JacksonException failure) {
             throw new IllegalArgumentException("Cannot decode Await unit cursor", failure);
         }
     }

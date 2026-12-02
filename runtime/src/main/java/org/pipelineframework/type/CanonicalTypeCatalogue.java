@@ -23,12 +23,12 @@ import java.util.UUID;
 import java.util.regex.Pattern;
 import java.util.regex.PatternSyntaxException;
 
-import com.fasterxml.jackson.databind.DeserializationFeature;
-import com.fasterxml.jackson.databind.JsonNode;
-import com.fasterxml.jackson.databind.ObjectMapper;
-import com.fasterxml.jackson.databind.cfg.JsonNodeFeature;
-import com.fasterxml.jackson.databind.node.ArrayNode;
-import com.fasterxml.jackson.databind.node.ObjectNode;
+import tools.jackson.databind.DeserializationFeature;
+import tools.jackson.databind.JsonNode;
+import tools.jackson.databind.ObjectMapper;
+import tools.jackson.databind.cfg.JsonNodeFeature;
+import tools.jackson.databind.node.ArrayNode;
+import tools.jackson.databind.node.ObjectNode;
 import org.pipelineframework.config.pipeline.PipelineJson;
 import org.pipelineframework.config.template.PipelineTemplateWrapperConstraintValidator;
 import org.pipelineframework.orchestrator.release.PipelineContractDescriptor;
@@ -42,9 +42,10 @@ import org.pipelineframework.orchestrator.release.PipelineContractDescriptorLoad
  */
 public final class CanonicalTypeCatalogue {
     private static final String DEFINITIONS_REFERENCE_PREFIX = "#/$defs/";
-    private static final ObjectMapper JSON = PipelineJson.mapper().copy()
+    private static final ObjectMapper JSON = PipelineJson.rebuild()
         .enable(DeserializationFeature.USE_BIG_DECIMAL_FOR_FLOATS)
-        .configure(JsonNodeFeature.STRIP_TRAILING_BIGDECIMAL_ZEROES, false);
+        .disable(JsonNodeFeature.STRIP_TRAILING_BIGDECIMAL_ZEROES)
+        .build();
     private static final Pattern EMAIL = Pattern.compile("^[^\\s@]+@[^\\s@]+\\.[^\\s@]+$");
 
     /** Shared exact-decimal JSON mapper preserving full BigDecimal precision and trailing zeroes. */
@@ -126,7 +127,7 @@ public final class CanonicalTypeCatalogue {
         reachableDefinitions(root).forEach(name -> definitions.set(name, schemaDefinition(requireType(name))));
         try {
             return JSON.writeValueAsString(root);
-        } catch (IOException failure) {
+        } catch (tools.jackson.core.JacksonException failure) {
             throw new IllegalStateException("Failed to serialize canonical schema for '" + typeName + "'", failure);
         }
     }
@@ -180,13 +181,13 @@ public final class CanonicalTypeCatalogue {
         JsonNode value;
         try {
             value = JSON.readTree(Objects.requireNonNull(payload, "model arguments JSON must not be null"));
-        } catch (IOException failure) {
+        } catch (tools.jackson.core.JacksonException failure) {
             throw new IllegalArgumentException("payload is not valid JSON", failure);
         }
         validateNamed(typeName, value, "$", new ArrayList<>());
         try {
             return JSON.writeValueAsString(sorted(value));
-        } catch (IOException failure) {
+        } catch (tools.jackson.core.JacksonException failure) {
             throw new IllegalStateException("Failed to canonicalize model arguments", failure);
         }
     }
@@ -349,9 +350,7 @@ public final class CanonicalTypeCatalogue {
         }
         Map<String, JsonNode> fields = new TreeMap<>();
         definition.path("fields").forEach(field -> fields.put(text(field, "name"), field));
-        Iterator<String> names = value.fieldNames();
-        while (names.hasNext()) {
-            String name = names.next();
+        for (String name : value.propertyNames()) {
             if (!fields.containsKey(name)) {
                 throw invalid(path + "." + name, "unknown field");
             }
@@ -421,7 +420,7 @@ public final class CanonicalTypeCatalogue {
                 if (!value.isObject()) {
                     throw invalid(path, "expected map object");
                 }
-                value.fields().forEachRemaining(entry ->
+                value.properties().forEach(entry ->
                     validateReference(expression.path("value"), entry.getValue(), path + "." + entry.getKey(), stack));
             }
             default -> throw new IllegalStateException("Unsupported canonical type expression: " + expression);
@@ -527,8 +526,7 @@ public final class CanonicalTypeCatalogue {
     private static JsonNode sorted(JsonNode value) {
         if (value.isObject()) {
             ObjectNode sorted = JSON.createObjectNode();
-            List<String> names = new ArrayList<>();
-            value.fieldNames().forEachRemaining(names::add);
+            List<String> names = new ArrayList<>(value.propertyNames());
             names.stream().sorted().forEach(name -> sorted.set(name, sorted(value.get(name))));
             return sorted;
         }

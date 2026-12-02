@@ -16,12 +16,15 @@
 
 package org.pipelineframework.runtime;
 
+import java.util.Map;
+import java.util.Objects;
 import java.util.Optional;
 import java.util.Set;
 import java.util.concurrent.Callable;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.CompletionStage;
 import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.ConcurrentMap;
 import java.util.concurrent.Executor;
 import java.util.concurrent.Executors;
 
@@ -29,6 +32,9 @@ import io.quarkus.runtime.StartupEvent;
 import io.smallrye.mutiny.Uni;
 import io.vertx.core.Context;
 import io.vertx.core.Vertx;
+import io.vertx.core.internal.VertxBootstrap;
+import io.vertx.core.spi.VertxServiceProvider;
+import io.vertx.core.spi.context.storage.ContextLocal;
 import jakarta.annotation.PreDestroy;
 import jakarta.enterprise.context.ApplicationScoped;
 import jakarta.enterprise.event.Observes;
@@ -145,23 +151,91 @@ public class RuntimeAdapterBootstrap {
             ThreadLocal.withInitial(java.util.HashMap::new);
         private final Set<String> knownKeys = ConcurrentHashMap.newKeySet();
 
+        private Optional<Object> readVertxLocal(Context context, String key) {
+            if (context == null) {
+                return Optional.empty();
+            }
+            try {
+                ExecutionContextBag bag = context.getLocal(VertxContextLocalProvider.EXECUTION_CONTEXT);
+                if (bag != null) {
+                    return bag.get(key);
+                }
+            } catch (IllegalArgumentException | UnsupportedOperationException | ClassCastException ignored) {
+                if (context instanceof io.vertx.core.internal.ContextInternal internal) {
+                    var map = internal.getLocal(io.vertx.core.internal.ContextInternal.LOCAL_MAP);
+                    return map == null ? Optional.empty() : Optional.ofNullable(map.get(key));
+                }
+            }
+            return Optional.empty();
+        }
+
+        private boolean writeVertxLocal(Context context, String key, Object value) {
+            if (context == null) {
+                return false;
+            }
+            try {
+                if (value == null) {
+                    ExecutionContextBag bag = context.getLocal(VertxContextLocalProvider.EXECUTION_CONTEXT);
+                    if (bag != null) {
+                        bag.remove(key);
+                    }
+                } else {
+                    ExecutionContextBag bag = context.getLocal(
+                        VertxContextLocalProvider.EXECUTION_CONTEXT,
+                        ExecutionContextBag::new);
+                    bag.put(key, value);
+                    knownKeys.add(key);
+                }
+                return true;
+            } catch (IllegalArgumentException | UnsupportedOperationException | ClassCastException ignored) {
+                if (context instanceof io.vertx.core.internal.ContextInternal internal) {
+                    if (value == null) {
+                        var map = internal.getLocal(io.vertx.core.internal.ContextInternal.LOCAL_MAP);
+                        if (map != null) {
+                            map.remove(key);
+                        }
+                    } else {
+                        var map = internal.getLocal(
+                            io.vertx.core.internal.ContextInternal.LOCAL_MAP,
+                            ConcurrentHashMap::new);
+                        map.put(key, value);
+                        knownKeys.add(key);
+                    }
+                    return true;
+                }
+                return false;
+            }
+        }
+
+        private void clearAllVertxLocals(Context context) {
+            if (context == null) {
+                return;
+            }
+            try {
+                ExecutionContextBag bag = context.getLocal(VertxContextLocalProvider.EXECUTION_CONTEXT);
+                if (bag != null) {
+                    bag.clear();
+                }
+                context.removeLocal(VertxContextLocalProvider.EXECUTION_CONTEXT);
+            } catch (IllegalArgumentException | UnsupportedOperationException | ClassCastException ignored) {
+                if (context instanceof io.vertx.core.internal.ContextInternal internal) {
+                    var map = internal.getLocal(io.vertx.core.internal.ContextInternal.LOCAL_MAP);
+                    if (map != null) {
+                        for (String key : knownKeys) {
+                            map.remove(key);
+                        }
+                    }
+                }
+            }
+        }
+
         @Override
         public <T> Callable<T> contextualize(Callable<T> task) {
             java.util.Objects.requireNonNull(task, "contextualized task must not be null");
             java.util.Map<String, Object> captured = new java.util.HashMap<>();
             Context context = Vertx.currentContext();
             for (String key : knownKeys) {
-                Object value = null;
-                if (context != null) {
-                    try {
-                        value = context.getLocal(key);
-                    } catch (UnsupportedOperationException ignored) {
-                        // Use the fallback value below.
-                    }
-                }
-                if (value == null) {
-                    value = FALLBACK.get().get(key);
-                }
+                Object value = readVertxLocal(context, key).orElseGet(() -> FALLBACK.get().get(key));
                 if (value != null) {
                     captured.put(key, value);
                 }
@@ -183,19 +257,16 @@ public class RuntimeAdapterBootstrap {
 
         @Override
         public <T> T get(String key, Class<T> type) {
+            if (key == null || type == null) {
+                return null;
+            }
             Context context = Vertx.currentContext();
-            if (context != null) {
-                try {
-                    Object stored = context.getLocal(key);
-                    if (stored != null && type != null && type.isInstance(stored)) {
-                        return type.cast(stored);
-                    }
-                } catch (UnsupportedOperationException ignored) {
-                    // Fall back to local cache below.
-                }
+            Optional<Object> stored = readVertxLocal(context, key);
+            if (stored.isPresent() && type.isInstance(stored.get())) {
+                return type.cast(stored.get());
             }
             Object value = FALLBACK.get().get(key);
-            if (value == null || type == null || !type.isInstance(value)) {
+            if (value == null || !type.isInstance(value)) {
                 return null;
             }
             return type.cast(value);
@@ -207,18 +278,8 @@ public class RuntimeAdapterBootstrap {
                 return;
             }
             Context context = Vertx.currentContext();
-            if (context != null) {
-                try {
-                    if (value == null) {
-                        context.removeLocal(key);
-                    } else {
-                        context.putLocal(key, value);
-                        knownKeys.add(key);
-                    }
-                    return;
-                } catch (UnsupportedOperationException ignored) {
-                    // Fall back to thread-local cache below.
-                }
+            if (writeVertxLocal(context, key, value)) {
+                return;
             }
             if (value == null) {
                 FALLBACK.get().remove(key);
@@ -234,13 +295,8 @@ public class RuntimeAdapterBootstrap {
                 return;
             }
             Context context = Vertx.currentContext();
-            if (context != null) {
-                try {
-                    context.removeLocal(key);
-                    return;
-                } catch (UnsupportedOperationException ignored) {
-                    // Fall back to thread-local cache.
-                }
+            if (writeVertxLocal(context, key, null)) {
+                return;
             }
             FALLBACK.get().remove(key);
         }
@@ -248,15 +304,7 @@ public class RuntimeAdapterBootstrap {
         @Override
         public void clear() {
             Context context = Vertx.currentContext();
-            if (context != null) {
-                try {
-                    for (String key : knownKeys) {
-                        context.removeLocal(key);
-                    }
-                } catch (UnsupportedOperationException ignored) {
-                    // Fall back to thread-local cache cleanup below.
-                }
-            }
+            clearAllVertxLocals(context);
             FALLBACK.remove();
             knownKeys.clear();
         }
@@ -348,6 +396,71 @@ public class RuntimeAdapterBootstrap {
         @Override
         public CompletionStage<Void> enqueue(Object item) {
             return workDispatcher.enqueue(item);
+        }
+    }
+
+    /**
+     * Vert.x 5 {@link VertxServiceProvider} registering TPF's typed {@link ContextLocal} slot
+     * before Vert.x allocates context local arrays. Kept inside {@link RuntimeAdapterBootstrap}
+     * so all Vert.x dependencies remain confined to the runtime adapter seam.
+     */
+    public static final class VertxContextLocalProvider implements VertxServiceProvider {
+
+        public static final ContextLocal<ExecutionContextBag> EXECUTION_CONTEXT =
+            ContextLocal.registerLocal(ExecutionContextBag.class, ExecutionContextBag::copy);
+
+        public VertxContextLocalProvider() {
+        }
+
+        @Override
+        public void init(VertxBootstrap bootstrap) {
+            // Registration happens during class initialization when Vert.x loads service providers.
+        }
+    }
+
+    /**
+     * Thread-safe, duplicable bag of TPF execution context entries stored in a Vert.x 5 context.
+     */
+    public static final class ExecutionContextBag {
+        private final ConcurrentMap<String, Object> entries;
+
+        public ExecutionContextBag() {
+            this(new ConcurrentHashMap<>());
+        }
+
+        private ExecutionContextBag(ConcurrentMap<String, Object> entries) {
+            this.entries = entries;
+        }
+
+        public Optional<Object> get(String key) {
+            Objects.requireNonNull(key, "key");
+            return Optional.ofNullable(entries.get(key));
+        }
+
+        public void put(String key, Object value) {
+            Objects.requireNonNull(key, "key");
+            if (value == null) {
+                entries.remove(key);
+            } else {
+                entries.put(key, value);
+            }
+        }
+
+        public void remove(String key) {
+            Objects.requireNonNull(key, "key");
+            entries.remove(key);
+        }
+
+        public void clear() {
+            entries.clear();
+        }
+
+        public Map<String, Object> snapshot() {
+            return Map.copyOf(entries);
+        }
+
+        public ExecutionContextBag copy() {
+            return new ExecutionContextBag(new ConcurrentHashMap<>(entries));
         }
     }
 }

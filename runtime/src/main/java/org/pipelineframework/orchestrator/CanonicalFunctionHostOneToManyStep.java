@@ -23,7 +23,7 @@ import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicLong;
 import java.util.concurrent.atomic.AtomicReference;
 
-import com.fasterxml.jackson.databind.JsonNode;
+import tools.jackson.databind.JsonNode;
 import io.smallrye.mutiny.Multi;
 import io.smallrye.mutiny.infrastructure.Infrastructure;
 import org.pipelineframework.step.ConfigurableStep;
@@ -442,7 +442,7 @@ public final class CanonicalFunctionHostOneToManyStep extends ConfigurableStep
             envelope.put("catalogFingerprint", spec.catalogFingerprint());
             envelope.put("payload", CanonicalFunctionHostSupport.json().readTree(normalizedInputJson));
             return CanonicalFunctionHostSupport.json().writeValueAsBytes(envelope);
-        } catch (IOException failure) {
+        } catch (tools.jackson.core.JacksonException failure) {
             throw new IllegalStateException("Failed serializing stream request envelope for " + spec.stepId(), failure);
         }
     }

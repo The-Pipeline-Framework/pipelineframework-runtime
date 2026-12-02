@@ -17,6 +17,7 @@ import jakarta.inject.Inject;
 
 import io.quarkus.runtime.StartupEvent;
 import org.jboss.logging.Logger;
+import org.pipelineframework.runtime.PipelineShutdownCoordinator;
 import software.amazon.awssdk.http.urlconnection.UrlConnectionHttpClient;
 import software.amazon.awssdk.regions.Region;
 import software.amazon.awssdk.services.sqs.SqsClient;
@@ -51,10 +52,14 @@ public class SqsWorkPoller {
     @Inject
     SqsWorkItemAction workItemAction;
 
+    @Inject
+    PipelineShutdownCoordinator shutdownCoordinator;
+
     private volatile SqsClient client;
     private volatile ExecutorService pollExecutor;
     private volatile ScheduledExecutorService visibilityExecutor;
     private volatile Future<?> pollFuture;
+    private volatile AutoCloseable drainHookRegistration;
     private volatile boolean running;
     private final AtomicInteger consecutivePollFailures = new AtomicInteger();
 
@@ -78,8 +83,14 @@ public class SqsWorkPoller {
         if (!enabled() || running) {
             return;
         }
+        if (shutdownCoordinator != null && shutdownCoordinator.isDraining()) {
+            return;
+        }
         ensureExecutors();
         running = true;
+        if (shutdownCoordinator != null) {
+            drainHookRegistration = shutdownCoordinator.registerDrainHook(this::stopPollingForDrain);
+        }
         pollFuture = pollExecutor.submit(() -> {
             sleep(orchestratorConfig.sqs().pollStartDelay());
             pollLoop();
@@ -87,9 +98,22 @@ public class SqsWorkPoller {
         LOG.infof("SQS work poller enabled for queueUrl=%s", orchestratorConfig.queueUrl().orElse("<missing>"));
     }
 
+    void stopPollingForDrain() {
+        running = false;
+    }
+
     @PreDestroy
     void shutdown() {
         running = false;
+        AutoCloseable activeDrainHook = drainHookRegistration;
+        drainHookRegistration = null;
+        if (activeDrainHook != null) {
+            try {
+                activeDrainHook.close();
+            } catch (Exception ignored) {
+                // Best-effort unregister during container teardown.
+            }
+        }
         Future<?> activePollFuture = pollFuture;
         if (activePollFuture != null) {
             activePollFuture.cancel(true);
@@ -115,29 +139,43 @@ public class SqsWorkPoller {
         if (!enabled()) {
             return true;
         }
-        String queueUrl = orchestratorConfig.queueUrl()
-            .filter(url -> !url.isBlank())
-            .orElseThrow(() -> new IllegalStateException(
-                "pipeline.orchestrator.queue-url must be configured when dispatcher-provider=sqs."));
-
-        ReceiveMessageRequest request = ReceiveMessageRequest.builder()
-            .queueUrl(queueUrl)
-            .messageSystemAttributeNames(MessageSystemAttributeName.APPROXIMATE_RECEIVE_COUNT)
-            .maxNumberOfMessages(MAX_MESSAGES_PER_POLL)
-            .waitTimeSeconds(WAIT_TIME_SECONDS)
-            .visibilityTimeout(VISIBILITY_EXTENSION_SECONDS)
-            .build();
-        List<Message> messages;
+        PipelineShutdownCoordinator.DrainPermit receivePermit = null;
+        if (shutdownCoordinator != null) {
+            var permitOpt = shutdownCoordinator.tryAcquire();
+            if (permitOpt.isEmpty()) {
+                return true;
+            }
+            receivePermit = permitOpt.orElseThrow();
+        }
         try {
-            messages = sqsClient().receiveMessage(request).messages();
-        } catch (RuntimeException e) {
-            LOG.errorf(e, "Failed receiving SQS work items from queueUrl=%s", queueUrl);
-            return false;
+            String queueUrl = orchestratorConfig.queueUrl()
+                .filter(url -> !url.isBlank())
+                .orElseThrow(() -> new IllegalStateException(
+                    "pipeline.orchestrator.queue-url must be configured when dispatcher-provider=sqs."));
+
+            ReceiveMessageRequest request = ReceiveMessageRequest.builder()
+                .queueUrl(queueUrl)
+                .messageSystemAttributeNames(MessageSystemAttributeName.APPROXIMATE_RECEIVE_COUNT)
+                .maxNumberOfMessages(MAX_MESSAGES_PER_POLL)
+                .waitTimeSeconds(WAIT_TIME_SECONDS)
+                .visibilityTimeout(VISIBILITY_EXTENSION_SECONDS)
+                .build();
+            List<Message> messages;
+            try {
+                messages = sqsClient().receiveMessage(request).messages();
+            } catch (RuntimeException e) {
+                LOG.errorf(e, "Failed receiving SQS work items from queueUrl=%s", queueUrl);
+                return false;
+            }
+            for (Message message : messages) {
+                handleMessage(queueUrl, message);
+            }
+            return true;
+        } finally {
+            if (receivePermit != null) {
+                receivePermit.close();
+            }
         }
-        for (Message message : messages) {
-            handleMessage(queueUrl, message);
-        }
-        return true;
     }
 
     private void pollLoop() {

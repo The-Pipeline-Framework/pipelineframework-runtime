@@ -11,11 +11,11 @@ import java.util.Objects;
 import java.util.Optional;
 import java.util.UUID;
 
-import com.fasterxml.jackson.core.JsonParser;
-import com.fasterxml.jackson.databind.DeserializationFeature;
-import com.fasterxml.jackson.databind.JsonNode;
-import com.fasterxml.jackson.databind.ObjectMapper;
-import com.fasterxml.jackson.databind.ObjectReader;
+import tools.jackson.core.JsonParser;
+import tools.jackson.databind.DeserializationFeature;
+import tools.jackson.databind.JsonNode;
+import tools.jackson.databind.ObjectMapper;
+import tools.jackson.databind.ObjectReader;
 import org.pipelineframework.awaitable.AwaitExecutionContext;
 import org.pipelineframework.awaitable.AwaitExecutionContextHolder;
 import org.pipelineframework.config.pipeline.PipelineJson;
@@ -46,7 +46,7 @@ final class CanonicalFunctionHostSupport {
     static ObjectReader strictReader() {
         return JSON.reader()
             .with(DeserializationFeature.FAIL_ON_TRAILING_TOKENS)
-            .with(JsonParser.Feature.STRICT_DUPLICATE_DETECTION);
+            .with(tools.jackson.core.StreamReadFeature.STRICT_DUPLICATE_DETECTION);
     }
 
     static HttpClient newHttpClient(Duration connectTimeout) {
@@ -102,7 +102,7 @@ final class CanonicalFunctionHostSupport {
                 throw new IllegalArgumentException("canonical payload JSON must not be empty or null");
             }
             return catalogue.validateAndCanonicalize(expectedTypeId, tree.toString());
-        } catch (RuntimeException | IOException invalid) {
+        } catch (RuntimeException invalid) {
             throw nonRetryable(
                 "Invalid canonical input payload for step " + stepId + ": " + invalid.getMessage(),
                 stepIndex, commandId);
@@ -144,7 +144,7 @@ final class CanonicalFunctionHostSupport {
                 JsonDurablePayloadCodec.ENCODING,
                 JsonDurablePayloadCodec.ENCODING_VERSION,
                 canonicalOutputJson.getBytes(StandardCharsets.UTF_8));
-        } catch (RuntimeException | IOException schemaViolation) {
+        } catch (RuntimeException schemaViolation) {
             throw unknownOutcome(protocol, targetUri, startedNanos, deadlineMillis,
                 "Foreign function output violated canonical schema for " + expectedOutputTypeId
                     + ": " + schemaViolation.getMessage(),
@@ -313,7 +313,7 @@ final class CanonicalFunctionHostSupport {
                     Optional.empty());
             }
             return root;
-        } catch (IOException malformed) {
+        } catch (tools.jackson.core.JacksonException malformed) {
             throw unknownOutcome(protocol, targetUri, startedNanos, deadlineMillis,
                 "Malformed JSON response from foreign function host for step " + stepId,
                 Optional.of(malformed));

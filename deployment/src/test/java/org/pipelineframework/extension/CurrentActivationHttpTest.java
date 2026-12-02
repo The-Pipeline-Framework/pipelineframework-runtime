@@ -2,13 +2,12 @@ package org.pipelineframework.extension;
 
 import static org.junit.jupiter.api.Assertions.*;
 
-import java.net.URI;
 import java.net.http.HttpClient;
 import java.net.http.HttpRequest;
 import java.net.http.HttpResponse;
 import java.util.List;
 import io.quarkus.test.QuarkusExtensionTest;
-import io.quarkus.test.common.http.TestHTTPResource;
+import io.quarkus.vertx.http.HttpServer;
 import jakarta.inject.Inject;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.extension.RegisterExtension;
@@ -22,12 +21,13 @@ class CurrentActivationHttpTest {
     @RegisterExtension static final QuarkusExtensionTest APPLICATION = new QuarkusExtensionTest()
         .withApplicationRoot(archive -> archive.addClass(Handler.class))
         .overrideConfigKey("quarkus.devservices.enabled", "false")
+        .overrideConfigKey("quarkus.lambda.mock-event-server.enabled", "false")
         .overrideConfigKey("quarkus.http.test-port", "0")
         .overrideConfigKey("pipeline.orchestrator.admin.enabled", "true")
         .overrideConfigKey("pipeline.orchestrator.admin.admin-token", "token")
         .overrideConfigKey("pipeline.orchestrator.releases.registry.provider", "memory");
 
-    @TestHTTPResource URI base;
+    @Inject HttpServer httpServer;
     @Inject PipelineReleaseRegistry registry;
 
     @Test void actualHttpCurrentIdentityDistinguishesSameReleaseTimeAndPreservesHistoricalReceipt() throws Exception {
@@ -61,7 +61,7 @@ class CurrentActivationHttpTest {
     }
 
     private HttpResponse<String> get(HttpClient client, String path, String token) throws Exception {
-        return client.send(HttpRequest.newBuilder(base.resolve(path)).header("Authorization", "Bearer " + token).GET().build(),
+        return client.send(HttpRequest.newBuilder(httpServer.getLocalBaseUri().resolve(path)).header("Authorization", "Bearer " + token).GET().build(),
             HttpResponse.BodyHandlers.ofString());
     }
 

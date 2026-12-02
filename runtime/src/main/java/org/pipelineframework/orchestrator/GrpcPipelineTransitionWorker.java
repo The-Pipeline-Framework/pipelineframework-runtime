@@ -11,7 +11,7 @@ import jakarta.annotation.PreDestroy;
 import jakarta.enterprise.context.ApplicationScoped;
 import jakarta.inject.Inject;
 
-import com.fasterxml.jackson.databind.ObjectMapper;
+import tools.jackson.databind.ObjectMapper;
 import com.google.protobuf.ByteString;
 import io.grpc.ManagedChannel;
 import io.grpc.ManagedChannelBuilder;
@@ -147,7 +147,7 @@ public class GrpcPipelineTransitionWorker implements PipelineTransitionWorker, T
                 .setNonce(nonce)
                 .setSignature(signature)
                 .build();
-        } catch (IOException e) {
+        } catch (tools.jackson.core.JacksonException e) {
             throw new IllegalStateException("Failed encoding gRPC transition worker command", e);
         }
     }
@@ -186,7 +186,7 @@ public class GrpcPipelineTransitionWorker implements PipelineTransitionWorker, T
                 response.getResultEnvelope().toByteArray(),
                 TransitionWireResult.class);
             return TransitionResultEnvelope.fromWireResult(result);
-        } catch (IOException e) {
+        } catch (tools.jackson.core.JacksonException e) {
             throw new TransitionWorkerFailureException(
                 "gRPC transition worker returned malformed JSON for execution " + command.executionId(),
                 e);
@@ -206,7 +206,7 @@ public class GrpcPipelineTransitionWorker implements PipelineTransitionWorker, T
         }
         try {
             return JSON.readValue(response.getCapabilityEnvelope().toByteArray(), PipelineWorkerCapability.class);
-        } catch (IOException e) {
+        } catch (tools.jackson.core.JacksonException e) {
             throw new TransitionWorkerFailureException(
                 "gRPC transition worker capabilities returned malformed JSON",
                 e);

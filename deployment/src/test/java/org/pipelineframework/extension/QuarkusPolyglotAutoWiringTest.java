@@ -20,9 +20,9 @@ import java.util.concurrent.atomic.AtomicInteger;
 
 import jakarta.inject.Inject;
 
-import com.fasterxml.jackson.databind.DeserializationFeature;
-import com.fasterxml.jackson.databind.JsonNode;
-import com.fasterxml.jackson.databind.ObjectMapper;
+import tools.jackson.databind.DeserializationFeature;
+import tools.jackson.databind.JsonNode;
+import tools.jackson.databind.ObjectMapper;
 import com.sun.net.httpserver.HttpExchange;
 import com.sun.net.httpserver.HttpServer;
 import io.quarkus.test.QuarkusExtensionTest;
@@ -57,8 +57,9 @@ import org.pipelineframework.orchestrator.release.PipelineContractDescriptor;
 @Isolated
 class QuarkusPolyglotAutoWiringTest {
 
-    private static final ObjectMapper EXACT_JSON = PipelineJson.mapper().copy()
-        .enable(DeserializationFeature.USE_BIG_DECIMAL_FOR_FLOATS);
+    private static final ObjectMapper EXACT_JSON = PipelineJson.rebuild()
+        .enable(DeserializationFeature.USE_BIG_DECIMAL_FOR_FLOATS)
+        .build();
     private static final String SHARED_SECRET = "quarkus-polyglot-hmac-secret";
     private static final String FX_SECRET = "host-fx-secret-42";
     private static final String LEDGER_SECRET = "host-ledger-secret-99";
@@ -320,7 +321,7 @@ class QuarkusPolyglotAutoWiringTest {
             Map.of("schemaVersion", 1, "inputCanonicalTypeId", "OrderInput", "outputCanonicalTypeId", "SettlementSummary"));
         try {
             return EXACT_JSON.writeValueAsString(contract);
-        } catch (IOException e) {
+        } catch (tools.jackson.core.JacksonException e) {
             throw new IllegalStateException(e);
         }
     }

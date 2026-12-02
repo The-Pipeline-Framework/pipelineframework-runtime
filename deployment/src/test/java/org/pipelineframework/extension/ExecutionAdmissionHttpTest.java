@@ -11,7 +11,7 @@ import jakarta.enterprise.context.ApplicationScoped;
 import jakarta.enterprise.inject.Alternative;
 import jakarta.inject.Inject;
 import io.quarkus.test.QuarkusExtensionTest;
-import io.quarkus.test.common.http.TestHTTPResource;
+import io.quarkus.vertx.http.HttpServer;
 import io.smallrye.mutiny.Uni;
 import org.jboss.shrinkwrap.api.asset.StringAsset;
 import org.junit.jupiter.api.Test;
@@ -35,6 +35,7 @@ class ExecutionAdmissionHttpTest {
         .withApplicationRoot(archive -> archive.addClasses(Handler.class, Dispatcher.class, Availability.class)
             .addAsResource(new StringAsset(json(CONTRACT)), PipelineContractDescriptor.RESOURCE_PATH))
         .overrideConfigKey("quarkus.devservices.enabled", "false")
+        .overrideConfigKey("quarkus.lambda.mock-event-server.enabled", "false")
         .overrideConfigKey("quarkus.http.test-port", "0")
         .overrideConfigKey("pipeline.orchestrator.mode", "QUEUE_ASYNC")
         .overrideConfigKey("pipeline.orchestrator.idempotency-policy", "CLIENT_KEY_REQUIRED")
@@ -50,7 +51,7 @@ class ExecutionAdmissionHttpTest {
         .overrideConfigKey("pipeline.orchestrator.releases.storage.root", DIRECTORY.resolve("store").toString())
         .setAfterAllCustomizer(() -> deleteDirectory(DIRECTORY));
 
-    @TestHTTPResource URI base;
+    @Inject HttpServer httpServer;
     @Inject Dispatcher dispatcher;
     @Inject Availability availability;
     @Inject PipelineReleaseRegistry registry;
@@ -128,13 +129,13 @@ class ExecutionAdmissionHttpTest {
         catch (Exception error) { throw new IllegalStateException(error); }
     }
     private HttpResponse<String> post(HttpClient client, String path, String body, String token) throws Exception {
-        var request = HttpRequest.newBuilder(base.resolve(path)).header("Content-Type", "application/json")
+        var request = HttpRequest.newBuilder(httpServer.getLocalBaseUri().resolve(path)).header("Content-Type", "application/json")
             .POST(HttpRequest.BodyPublishers.ofString(body));
         if (token != null) request.header("Authorization", "Bearer " + token);
         return client.send(request.build(), HttpResponse.BodyHandlers.ofString());
     }
     private HttpResponse<String> get(HttpClient client, String path, String token) throws Exception {
-        return client.send(HttpRequest.newBuilder(base.resolve(path)).header("Authorization", "Bearer " + token).GET().build(),
+        return client.send(HttpRequest.newBuilder(httpServer.getLocalBaseUri().resolve(path)).header("Authorization", "Bearer " + token).GET().build(),
             HttpResponse.BodyHandlers.ofString());
     }
     private static Path prepare(Path configuredDirectory) throws Exception {

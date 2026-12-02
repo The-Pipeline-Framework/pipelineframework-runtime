@@ -1,7 +1,9 @@
 package org.pipelineframework.deployment.release;
 
-import com.fasterxml.jackson.databind.JsonNode;
-import com.fasterxml.jackson.databind.ObjectMapper;
+import tools.jackson.core.JacksonException;
+import tools.jackson.databind.JsonNode;
+import tools.jackson.databind.ObjectMapper;
+import tools.jackson.databind.json.JsonMapper;
 import java.io.IOException;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
@@ -11,7 +13,7 @@ import java.util.Optional;
 
 /** Reads Docker's external credential configuration without placing secrets in a Release. */
 final class DockerConfigCredentialResolver implements CredentialResolver {
-    private static final ObjectMapper JSON = new ObjectMapper();
+    private static final ObjectMapper JSON = JsonMapper.builder().build();
     private final Path configFile;
 
     DockerConfigCredentialResolver() {
@@ -34,14 +36,17 @@ final class DockerConfigCredentialResolver implements CredentialResolver {
             };
             JsonNode registry = root.path("auths").path(registryKey);
             if (!registry.isMissingNode() && registry.hasNonNull("auth")) {
-                String decoded = new String(Base64.getDecoder().decode(registry.path("auth").asText()), StandardCharsets.UTF_8);
-                int separator = decoded.indexOf(':');
-                if (separator >= 0) return Optional.of(new Credential.Basic(
-                    decoded.substring(0, separator), decoded.substring(separator + 1)));
+                String auth = registry.path("auth").asString("");
+                if (!auth.isBlank()) {
+                    String decoded = new String(Base64.getDecoder().decode(auth), StandardCharsets.UTF_8);
+                    int separator = decoded.indexOf(':');
+                    if (separator >= 0) return Optional.of(new Credential.Basic(
+                        decoded.substring(0, separator), decoded.substring(separator + 1)));
+                }
             }
-            String helper = root.path("credHelpers").path(registryKey).asText(root.path("credsStore").asText(""));
+            String helper = root.path("credHelpers").path(registryKey).asString(root.path("credsStore").asString(""));
             return helper.isBlank() ? Optional.empty() : helperCredential(helper, registryKey);
-        } catch (IOException | IllegalArgumentException e) {
+        } catch (IOException | JacksonException | IllegalArgumentException e) {
             throw new IllegalArgumentException("Failed to resolve Docker credential for " + reference.name(), e);
         }
     }
@@ -63,8 +68,8 @@ final class DockerConfigCredentialResolver implements CredentialResolver {
             throw new IOException("Interrupted while reading Docker credential helper", e);
         }
         JsonNode response = JSON.readTree(output);
-        String username = response.path("Username").asText();
-        String secret = response.path("Secret").asText();
+        String username = response.path("Username").asString("");
+        String secret = response.path("Secret").asString("");
         if (secret.isBlank()) return Optional.empty();
         if (username.equals("<token>")) return Optional.of(new Credential.Bearer(secret));
         return Optional.of(new Credential.Basic(username, secret));

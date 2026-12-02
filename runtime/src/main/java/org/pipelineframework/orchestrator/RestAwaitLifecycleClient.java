@@ -115,7 +115,7 @@ public class RestAwaitLifecycleClient {
             String secret = WorkerSecretSupport.resolve(null, credentialRef, secrets, "unused", "worker credential reference");
             byte[] body;
             try { body = PipelineJson.mapper().writeValueAsBytes(request); }
-            catch (java.io.IOException failure) { return Uni.createFrom().failure(failure); }
+            catch (tools.jackson.core.JacksonException failure) { return Uni.createFrom().failure(failure); }
             String timestamp = Instant.now().toString();
             String nonce = UUID.randomUUID().toString();
             String signature = TransitionWorkerSignature.sign(secret, RestAwaitLifecycleProtocol.METHOD, path, timestamp, nonce, body);
@@ -139,12 +139,12 @@ public class RestAwaitLifecycleClient {
                     }
                     try {
                         T value = PipelineJson.mapper().readerFor(resultType)
-                            .with(com.fasterxml.jackson.databind.DeserializationFeature.FAIL_ON_TRAILING_TOKENS)
-                            .with(com.fasterxml.jackson.core.JsonParser.Feature.STRICT_DUPLICATE_DETECTION)
+                            .with(tools.jackson.databind.DeserializationFeature.FAIL_ON_TRAILING_TOKENS)
+                            .with(tools.jackson.core.StreamReadFeature.STRICT_DUPLICATE_DETECTION)
                             .readValue(response.body());
                         if (value == null) throw new IllegalArgumentException("Missing Await lifecycle result");
                         return value;
-                    } catch (java.io.IOException | IllegalArgumentException malformed) {
+                    } catch (tools.jackson.core.JacksonException | IllegalArgumentException malformed) {
                         throw unknown(origin, start, malformed);
                     }
                 }).emitOn(signal);

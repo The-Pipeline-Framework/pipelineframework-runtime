@@ -17,9 +17,9 @@ import jakarta.enterprise.event.Observes;
 import jakarta.enterprise.inject.Instance;
 import jakarta.inject.Inject;
 
-import com.fasterxml.jackson.databind.DeserializationFeature;
-import com.fasterxml.jackson.databind.JsonNode;
-import com.fasterxml.jackson.databind.ObjectMapper;
+import tools.jackson.databind.DeserializationFeature;
+import tools.jackson.databind.JsonNode;
+import tools.jackson.databind.ObjectMapper;
 import io.quarkus.arc.ClientProxy;
 import io.quarkus.runtime.StartupEvent;
 import io.smallrye.mutiny.Uni;
@@ -467,11 +467,11 @@ public class PolyglotStepAutoWirer {
                             outputType, outputFp, catalogFp,
                             JsonDurablePayloadCodec.ENCODING, JsonDurablePayloadCodec.ENCODING_VERSION,
                             canonicalOutput.getBytes(java.nio.charset.StandardCharsets.UTF_8));
-                    } catch (IOException failure) {
+                    } catch (tools.jackson.core.JacksonException failure) {
                         throw new IllegalStateException("Failed encoding polyglot query output", failure);
                     }
                 });
-            } catch (IOException failure) {
+            } catch (tools.jackson.core.JacksonException failure) {
                 return Uni.createFrom().failure(failure);
             }
         }
@@ -532,7 +532,7 @@ public class PolyglotStepAutoWirer {
                             outputType, outputFp, catalogFp,
                             JsonDurablePayloadCodec.ENCODING, JsonDurablePayloadCodec.ENCODING_VERSION,
                             canonicalOutput.getBytes(java.nio.charset.StandardCharsets.UTF_8));
-                    } catch (IOException failure) {
+                    } catch (tools.jackson.core.JacksonException failure) {
                         throw new IllegalStateException("Failed encoding polyglot command output", failure);
                     }
                 });

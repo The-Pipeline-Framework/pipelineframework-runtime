@@ -1,8 +1,8 @@
 package org.pipelineframework.orchestrator;
 
-import com.fasterxml.jackson.databind.ObjectMapper;
-import com.fasterxml.jackson.databind.ObjectReader;
-import com.fasterxml.jackson.databind.ObjectWriter;
+import tools.jackson.databind.ObjectMapper;
+import tools.jackson.databind.ObjectReader;
+import tools.jackson.databind.ObjectWriter;
 import java.lang.invoke.MethodHandle;
 import java.lang.invoke.MethodHandles;
 import java.lang.reflect.Method;
@@ -35,7 +35,7 @@ public record CompiledDurablePayloadPlan(
             binding,
             mapper.writerFor(binding.runtimeType()),
             mapper.readerFor(binding.runtimeType())
-                .with(com.fasterxml.jackson.databind.DeserializationFeature.FAIL_ON_TRAILING_TOKENS),
+                .with(tools.jackson.databind.DeserializationFeature.FAIL_ON_TRAILING_TOKENS),
             unionCases,
             discriminator(binding.runtimeClass(), unionCases));
     }

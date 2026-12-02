@@ -4,7 +4,7 @@ import java.io.IOException;
 import java.io.InputStream;
 import java.util.Optional;
 
-import com.fasterxml.jackson.core.JsonProcessingException;
+import tools.jackson.core.JacksonException;
 import jakarta.enterprise.context.ApplicationScoped;
 
 import org.pipelineframework.config.pipeline.PipelineJson;
@@ -43,12 +43,9 @@ public class PipelineContractDescriptorLoader {
         }
         try {
             return PipelineJson.mapper().readValue(stream, PipelineContractDescriptor.class);
-        } catch (JsonProcessingException e) {
+        } catch (JacksonException e) {
             throw new IllegalStateException(
                 "Invalid " + PipelineContractDescriptor.RESOURCE_PATH + " JSON: " + e.getMessage(), e);
-        } catch (IOException e) {
-            throw new IllegalStateException(
-                "Invalid " + PipelineContractDescriptor.RESOURCE_PATH + ": " + e.getMessage(), e);
         }
     }
 }

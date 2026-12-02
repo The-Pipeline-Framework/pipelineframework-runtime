@@ -54,6 +54,7 @@ import org.pipelineframework.awaitable.AwaitUnitRecord;
 import org.pipelineframework.awaitable.TerminalOutputOwnership;
 import org.pipelineframework.execution.PipelineExecutionContext;
 import org.pipelineframework.execution.PipelineExecutionContextHolder;
+import org.pipelineframework.runtime.PipelineShutdownCoordinator;
 import org.pipelineframework.runtime.core.RuntimeAdapters;
 import org.pipelineframework.command.CommandReexecutionBoundary;
 import org.pipelineframework.orchestrator.AsyncExecutionSubmission;
@@ -167,6 +168,9 @@ public class PipelineExecutionService implements PipelineTransitionWorker {
 
   @Inject
   PageExecutionTelemetry pageExecutionTelemetry;
+
+  @Inject
+  PipelineShutdownCoordinator shutdownCoordinator;
 
   private volatile TransitionPayloadCodec fallbackPayloadCodec;
   private volatile PipelineReleaseIdentityResolver fallbackReleaseIdentityResolver;
@@ -282,10 +286,12 @@ public class PipelineExecutionService implements PipelineTransitionWorker {
       String tenantId,
       String idempotencyKey,
       boolean outputStreaming) {
-    if (hostedSubmissions != null && !hostedSubmissions.isUnsatisfied()) {
-      return hostedSubmissions.get().submit(input, tenantId, idempotencyKey, outputStreaming);
-    }
-    return controlPlane.executePipelineAsync(input, tenantId, idempotencyKey, outputStreaming);
+    return admitIfNotDraining(() -> {
+      if (hostedSubmissions != null && !hostedSubmissions.isUnsatisfied()) {
+        return hostedSubmissions.get().submit(input, tenantId, idempotencyKey, outputStreaming);
+      }
+      return controlPlane.executePipelineAsync(input, tenantId, idempotencyKey, outputStreaming);
+    });
   }
 
   /**
@@ -323,15 +329,19 @@ public class PipelineExecutionService implements PipelineTransitionWorker {
    * Completes a durable await interaction and schedules owning execution continuation.
    */
   public Uni<AwaitCompletionResult> completeAwaitInteraction(AwaitCompletionCommand command) {
-    PipelineTransitionWorker selectedWorker = transitionWorkerSelector.select(this);
-    return controlPlane.completeAwait(command, awaitItemContinuationHandler(selectedWorker));
+    return trackAdmittedWork(() -> {
+      PipelineTransitionWorker selectedWorker = transitionWorkerSelector.select(this);
+      return controlPlane.completeAwait(command, awaitItemContinuationHandler(selectedWorker));
+    });
   }
 
   /** Completes only an exact, retained non-Command interaction-api interaction. */
   public Uni<AwaitCompletionResult> completeHumanAwaitInteraction(
       org.pipelineframework.orchestrator.ExecutionSemanticCheckpoint pin, AwaitCompletionCommand command) {
-    PipelineTransitionWorker selectedWorker = transitionWorkerSelector.select(this);
-    return controlPlane.completeHumanAwait(pin, command, awaitItemContinuationHandler(selectedWorker));
+    return trackAdmittedWork(() -> {
+      PipelineTransitionWorker selectedWorker = transitionWorkerSelector.select(this);
+      return controlPlane.completeHumanAwait(pin, command, awaitItemContinuationHandler(selectedWorker));
+    });
   }
 
   AwaitItemContinuationHandler awaitItemContinuationHandlerForControlPlane() {
@@ -451,8 +461,10 @@ public class PipelineExecutionService implements PipelineTransitionWorker {
    * Processes one execution work item and advances lifecycle state.
    */
   public Uni<Void> processExecutionWorkItem(ExecutionWorkItem workItem) {
-    PipelineTransitionWorker selectedWorker = transitionWorkerSelector.select(this);
-    return controlPlane.processExecutionWorkItem(workItem, selectedWorker, awaitItemContinuationHandler(selectedWorker));
+    return trackAdmittedWork(() -> {
+      PipelineTransitionWorker selectedWorker = transitionWorkerSelector.select(this);
+      return controlPlane.processExecutionWorkItem(workItem, selectedWorker, awaitItemContinuationHandler(selectedWorker));
+    });
   }
 
   /**
@@ -468,12 +480,48 @@ public class PipelineExecutionService implements PipelineTransitionWorker {
 
   /**
    * Executes one transition and returns a wire-portable encoded result envelope.
+   * External worker boundaries (gRPC/REST/SQS pollers) own drain admission gating before invoking
+   * this method; this method tracks the already-admitted transition until termination.
    *
    * @param command transition command
    * @return encoded worker result
    */
   public Uni<TransitionResultEnvelope> executePortableTransition(TransitionCommandEnvelope command) {
-    return executeTransition(command, portableExecutionPolicy(command));
+    return trackAdmittedWork(() -> executeTransition(command, portableExecutionPolicy(command)));
+  }
+
+  private <T> Uni<T> admitIfNotDraining(java.util.function.Supplier<Uni<T>> action) {
+    if (shutdownCoordinator == null) {
+      return action.get();
+    }
+    return Uni.createFrom().deferred(() -> {
+      var permitOpt = shutdownCoordinator.tryAcquire();
+      if (permitOpt.isEmpty()) {
+        return Uni.createFrom().failure(new IllegalStateException("Pipeline runtime is draining for shutdown"));
+      }
+      var permit = permitOpt.orElseThrow();
+      try {
+        return action.get().onTermination().invoke(permit::close);
+      } catch (RuntimeException | Error failure) {
+        permit.close();
+        throw failure;
+      }
+    });
+  }
+
+  private <T> Uni<T> trackAdmittedWork(java.util.function.Supplier<Uni<T>> action) {
+    if (shutdownCoordinator == null) {
+      return action.get();
+    }
+    return Uni.createFrom().deferred(() -> {
+      var permit = shutdownCoordinator.trackAdmitted();
+      try {
+        return action.get().onTermination().invoke(permit::close);
+      } catch (RuntimeException | Error failure) {
+        permit.close();
+        throw failure;
+      }
+    });
   }
 
   /**
@@ -1049,13 +1097,13 @@ public class PipelineExecutionService implements PipelineTransitionWorker {
     Object result = executionResult.result();
     if (result instanceof Multi<?> multi) {
       return new PipelineRunner.ExecutionResult(
-          executionHooks.attachMultiHooks(multi, watch, executionResult.telemetryContext()),
+          executionHooks.attachMultiHooks(multi, watch, executionResult.telemetryContext(), true),
           executionResult.telemetryContext(),
           executionResult.terminalOutputPublished());
     }
     if (result instanceof Uni<?> uni) {
       return new PipelineRunner.ExecutionResult(
-          executionHooks.attachMultiHooks(uni.toMulti(), watch, executionResult.telemetryContext()),
+          executionHooks.attachMultiHooks(uni.toMulti(), watch, executionResult.telemetryContext(), true),
           executionResult.telemetryContext(),
           executionResult.terminalOutputPublished());
     }
@@ -1066,7 +1114,7 @@ public class PipelineExecutionService implements PipelineTransitionWorker {
             startStepIndex,
             resultType)));
     return new PipelineRunner.ExecutionResult(
-        executionHooks.attachMultiHooks(failed, watch, executionResult.telemetryContext()),
+        executionHooks.attachMultiHooks(failed, watch, executionResult.telemetryContext(), true),
         executionResult.telemetryContext(),
         executionResult.terminalOutputPublished());
   }

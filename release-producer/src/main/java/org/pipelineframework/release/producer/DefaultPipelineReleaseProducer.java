@@ -22,7 +22,7 @@ import java.util.Map;
 import java.util.Set;
 import java.util.TreeMap;
 import java.util.jar.JarFile;
-import com.fasterxml.jackson.databind.ObjectMapper;
+import tools.jackson.databind.ObjectMapper;
 import org.pipelineframework.orchestrator.PipelineBundleStepDescriptor;
 import org.pipelineframework.orchestrator.release.PipelineContractDescriptor;
 import org.pipelineframework.orchestrator.release.PipelineReleaseArtifactDescriptor;
@@ -55,7 +55,7 @@ public final class DefaultPipelineReleaseProducer implements PipelineReleaseProd
         requireReadableFile(contractFile, "Pipeline Contract");
         try (InputStream input = Files.newInputStream(contractFile)) {
             return mapper.readValue(input, PipelineContractDescriptor.class);
-        } catch (IOException e) {
+        } catch (IOException | tools.jackson.core.JacksonException e) {
             throw new IllegalArgumentException("Failed to read Pipeline Contract " + contractFile + ": " + e.getMessage(), e);
         }
     }
@@ -210,7 +210,7 @@ public final class DefaultPipelineReleaseProducer implements PipelineReleaseProd
             System.arraycopy(json, 0, output, 0, json.length);
             output[json.length] = '\n';
             return output;
-        } catch (IOException e) {
+        } catch (tools.jackson.core.JacksonException e) {
             throw new IllegalStateException("Failed to serialize Pipeline Release Descriptor", e);
         }
     }
@@ -298,7 +298,7 @@ public final class DefaultPipelineReleaseProducer implements PipelineReleaseProd
             }
         } catch (IllegalArgumentException e) {
             throw e;
-        } catch (IOException e) {
+        } catch (IOException | tools.jackson.core.JacksonException e) {
             throw new IllegalArgumentException("Failed to inspect release JAR artifact " + artifact + ": " + e.getMessage(), e);
         }
     }

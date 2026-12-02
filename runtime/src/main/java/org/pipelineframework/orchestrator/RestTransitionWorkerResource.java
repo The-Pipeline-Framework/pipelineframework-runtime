@@ -4,7 +4,7 @@ import org.pipelineframework.orchestrator.worker.PipelineWorkerCapability;
 import java.io.IOException;
 import java.util.List;
 
-import com.fasterxml.jackson.databind.ObjectMapper;
+import tools.jackson.databind.ObjectMapper;
 import jakarta.annotation.PostConstruct;
 import jakarta.enterprise.context.ApplicationScoped;
 import jakarta.inject.Inject;
@@ -56,6 +56,9 @@ public class RestTransitionWorkerResource {
 
     @Inject
     AwaitValueOperationExecutor awaitValueOperations;
+
+    @Inject
+    org.pipelineframework.runtime.PipelineShutdownCoordinator shutdownCoordinator;
 
     private final TransitionWorkerNonceReplayGuard nonceReplayGuard = new TransitionWorkerNonceReplayGuard();
 
@@ -110,7 +113,7 @@ public class RestTransitionWorkerResource {
         TransitionCommandEnvelope envelope;
         try {
             envelope = JSON.readValue(body == null ? new byte[0] : body, TransitionCommandEnvelope.class);
-        } catch (IOException e) {
+        } catch (tools.jackson.core.JacksonException e) {
             return Uni.createFrom().item(Response.status(Response.Status.BAD_REQUEST).build());
         }
         if (envelope == null) {
@@ -124,27 +127,43 @@ public class RestTransitionWorkerResource {
         // of inheriting the provider callback's (possibly terminated) context.
         java.util.concurrent.Executor responseContext =
             org.pipelineframework.runtime.RuntimeAdapterBootstrap.captureRequestExecutor(threadContext);
+        org.pipelineframework.runtime.PipelineShutdownCoordinator.DrainPermit permit = null;
+        if (shutdownCoordinator != null) {
+            var permitOpt = shutdownCoordinator.tryAcquire();
+            if (permitOpt.isEmpty()) {
+                return Uni.createFrom().item(Response.status(Response.Status.SERVICE_UNAVAILABLE).build());
+            }
+            permit = permitOpt.orElseThrow();
+        }
+        final org.pipelineframework.runtime.PipelineShutdownCoordinator.DrainPermit activePermit = permit;
         TransitionLoggingContext.Snapshot previousMdc = TransitionLoggingContext.enter(envelope);
         Uni<TransitionResultEnvelope> transition;
         try {
             transition = executionService.executePortableTransition(envelope);
         } catch (Throwable failure) {
+            if (activePermit != null) {
+                activePermit.close();
+            }
             TransitionLoggingContext.logTransitionFailure(LOG, envelope, envelope.currentStepIndex(), failure);
             return Uni.createFrom().failure(failure);
         } finally {
             TransitionLoggingContext.restore(previousMdc);
         }
         if (transition == null) {
+            if (activePermit != null) {
+                activePermit.close();
+            }
             IllegalStateException failure = new IllegalStateException(
                 "PipelineExecutionService returned null transition result");
             TransitionLoggingContext.logTransitionFailure(LOG, envelope, envelope.currentStepIndex(), failure);
             return Uni.createFrom().failure(failure);
         }
-        return transition
+        Uni<Response> result = transition
             .onFailure().invoke(failure ->
                 TransitionLoggingContext.logTransitionFailure(LOG, envelope, envelope.currentStepIndex(), failure))
             .emitOn(responseContext)
-            .onItem().transform(result -> Response.ok(result.toWireResult()).build());
+            .onItem().transform(wire -> Response.ok(wire.toWireResult()).build());
+        return activePermit == null ? result : result.onTermination().invoke(activePermit::close);
     }
 
     /** Executes typed value conversion only; this endpoint cannot admit or commit completion. */
@@ -169,9 +188,9 @@ public class RestTransitionWorkerResource {
         AwaitValueOperationRequest request;
         try {
             request = JSON.readerFor(AwaitValueOperationRequest.class)
-                .with(com.fasterxml.jackson.databind.DeserializationFeature.FAIL_ON_TRAILING_TOKENS)
+                .with(tools.jackson.databind.DeserializationFeature.FAIL_ON_TRAILING_TOKENS)
                 .readValue(body == null ? new byte[0] : body);
-        } catch (IOException failure) {
+        } catch (tools.jackson.core.JacksonException failure) {
             return Uni.createFrom().item(Response.status(Response.Status.BAD_REQUEST).build());
         }
         if (request == null) return Uni.createFrom().item(Response.status(Response.Status.BAD_REQUEST).build());

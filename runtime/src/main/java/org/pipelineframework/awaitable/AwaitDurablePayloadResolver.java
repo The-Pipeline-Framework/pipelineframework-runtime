@@ -189,16 +189,18 @@ public class AwaitDurablePayloadResolver {
             || !expected.encoding().equals(payload.encoding()) || expected.encodingVersion() != payload.encodingVersion()) {
             throw new IllegalArgumentException("Await canonical envelope differs from pinned slot");
         }
-        try (var parser = PipelineJson.mapper().createParser(payload.payload())) {
-            parser.enable(com.fasterxml.jackson.core.JsonParser.Feature.STRICT_DUPLICATE_DETECTION);
-            com.fasterxml.jackson.databind.JsonNode body = PipelineJson.mapper().readTree(parser);
+        var strictMapper = PipelineJson.rebuild()
+            .enable(tools.jackson.core.StreamReadFeature.STRICT_DUPLICATE_DETECTION)
+            .build();
+        try (var parser = strictMapper.createParser(payload.payload())) {
+            tools.jackson.databind.JsonNode body = strictMapper.readTree(parser);
             if (body == null || parser.nextToken() != null) {
                 throw new IllegalArgumentException("Invalid Await canonical JSON framing");
             }
             var release = pinnedRelease(interaction.tenantId(), owningExecution(interaction));
             org.pipelineframework.type.CanonicalTypeCatalogue.fromCanonicalTypes(release.contract().canonicalTypes())
                 .validateAndCanonicalize(payload.canonicalTypeId(), body.toString());
-        } catch (java.io.IOException error) {
+        } catch (tools.jackson.core.JacksonException error) {
             throw new IllegalArgumentException("Invalid Await canonical JSON framing", error);
         }
     }
@@ -211,7 +213,7 @@ public class AwaitDurablePayloadResolver {
         if (serializedMode()) {
             try {
                 Object decoded = PipelineJson.mapper().readerFor(Object.class)
-                    .with(com.fasterxml.jackson.databind.DeserializationFeature.FAIL_ON_TRAILING_TOKENS).readValue(stored);
+                    .with(tools.jackson.databind.DeserializationFeature.FAIL_ON_TRAILING_TOKENS).readValue(stored);
                 Object body = decoded instanceof Map<?, ?> map && map.containsKey("_tpf_payload")
                     ? map.get("_tpf_payload") : decoded;
                 TypedDurablePayload payload = serializedEnvelope(interaction, slot, PipelineJson.mapper().writeValueAsBytes(body));

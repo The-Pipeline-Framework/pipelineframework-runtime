@@ -5,7 +5,7 @@ import java.io.InputStream;
 import java.nio.file.Files;
 import java.nio.file.Path;
 
-import com.fasterxml.jackson.core.JsonProcessingException;
+import tools.jackson.core.JacksonException;
 import jakarta.enterprise.context.ApplicationScoped;
 
 import org.pipelineframework.config.pipeline.PipelineJson;
@@ -38,10 +38,8 @@ public class PipelineReleaseDescriptorLoader {
         }
         try {
             return PipelineJson.mapper().readValue(stream, PipelineReleaseDescriptor.class);
-        } catch (JsonProcessingException e) {
+        } catch (JacksonException e) {
             throw new IllegalStateException("Invalid pipeline release descriptor JSON: " + e.getMessage(), e);
-        } catch (IOException e) {
-            throw new IllegalStateException("Invalid pipeline release descriptor: " + e.getMessage(), e);
         }
     }
 }

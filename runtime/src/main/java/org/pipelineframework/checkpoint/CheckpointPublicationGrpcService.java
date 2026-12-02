@@ -38,7 +38,7 @@ public class CheckpointPublicationGrpcService
         CheckpointPublicationRequest decoded;
         try {
             decoded = CheckpointPublicationProtoSupport.fromProtoRequest(request);
-        } catch (IllegalArgumentException | IOException e) {
+        } catch (IllegalArgumentException | IOException | tools.jackson.core.JacksonException e) {
             StatusRuntimeException failure = statusFailure(Status.INVALID_ARGUMENT, e.getMessage(), e);
             RpcMetrics.recordGrpcServer(SERVICE, METHOD, failure.getStatus(), System.nanoTime() - startTime);
             return Uni.createFrom().failure(failure);

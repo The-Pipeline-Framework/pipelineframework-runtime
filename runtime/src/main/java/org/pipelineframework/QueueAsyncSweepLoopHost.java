@@ -18,6 +18,7 @@ import org.pipelineframework.orchestrator.OrchestratorMode;
 import org.pipelineframework.orchestrator.CoordinationHost;
 import org.pipelineframework.orchestrator.PipelineControlPlane;
 import org.pipelineframework.orchestrator.PipelineOrchestratorConfig;
+import org.pipelineframework.runtime.PipelineShutdownCoordinator;
 
 /**
  * Compute-first lifecycle host for periodic queue-async sweeps.
@@ -33,9 +34,13 @@ class QueueAsyncSweepLoopHost {
   @Inject
   PipelineControlPlane controlPlane;
 
+  @Inject
+  PipelineShutdownCoordinator shutdownCoordinator;
+
   private final ScheduledExecutorService sweepExecutor;
   private final LongSupplier currentTimeMillis;
   private volatile ScheduledFuture<?> sweepFuture;
+  private volatile AutoCloseable drainHookRegistration;
   private volatile boolean started;
 
   QueueAsyncSweepLoopHost() {
@@ -76,30 +81,63 @@ class QueueAsyncSweepLoopHost {
         intervalMs,
         TimeUnit.MILLISECONDS);
     started = true;
+    if (shutdownCoordinator != null) {
+      drainHookRegistration = shutdownCoordinator.registerDrainHook(this::stopSchedulingForDrain);
+    }
     LOG.infof("Queue async periodic sweep host started with interval=%s", Duration.ofMillis(intervalMs));
   }
 
-  void sweepOnce() {
-    try {
-      controlPlane.sweepOnce(currentTimeMillis.getAsLong())
-          .subscribe()
-          .with(
-              ignored -> {
-              },
-              failure -> LOG.errorf(failure, "Failed sweeping due async executions"));
-    } catch (RuntimeException failure) {
-      LOG.errorf(failure, "Failed sweeping due async executions");
-    }
-  }
-
-  @PreDestroy
-  synchronized void shutdown() {
+  synchronized void stopSchedulingForDrain() {
     started = false;
     ScheduledFuture<?> activeSweepFuture = sweepFuture;
     if (activeSweepFuture != null) {
       activeSweepFuture.cancel(false);
     }
     sweepFuture = null;
+  }
+
+  void sweepOnce() {
+    PipelineShutdownCoordinator.DrainPermit permit = null;
+    if (shutdownCoordinator != null) {
+      var acquired = shutdownCoordinator.tryAcquire();
+      if (acquired.isEmpty()) {
+        return;
+      }
+      permit = acquired.orElseThrow();
+    }
+    PipelineShutdownCoordinator.DrainPermit activePermit = permit;
+    try {
+      controlPlane.sweepOnce(currentTimeMillis.getAsLong())
+          .onTermination().invoke(() -> {
+            if (activePermit != null) {
+              activePermit.close();
+            }
+          })
+          .subscribe()
+          .with(
+              ignored -> {
+              },
+              failure -> LOG.errorf(failure, "Failed sweeping due async executions"));
+    } catch (RuntimeException failure) {
+      if (activePermit != null) {
+        activePermit.close();
+      }
+      LOG.errorf(failure, "Failed sweeping due async executions");
+    }
+  }
+
+  @PreDestroy
+  synchronized void shutdown() {
+    stopSchedulingForDrain();
+    AutoCloseable registration = drainHookRegistration;
+    drainHookRegistration = null;
+    if (registration != null) {
+      try {
+        registration.close();
+      } catch (Exception ignored) {
+        // Ignore cleanup failure during container shutdown.
+      }
+    }
     sweepExecutor.shutdownNow();
   }
 

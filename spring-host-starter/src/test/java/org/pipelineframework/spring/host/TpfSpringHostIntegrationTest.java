@@ -45,7 +45,7 @@ import java.util.stream.Stream;
 import javax.crypto.Mac;
 import javax.crypto.spec.SecretKeySpec;
 
-import com.fasterxml.jackson.databind.JsonNode;
+import tools.jackson.databind.JsonNode;
 import org.junit.jupiter.api.Test;
 import org.pipelineframework.orchestrator.TransitionWorkerSignature;
 import org.springframework.boot.autoconfigure.SpringBootApplication;

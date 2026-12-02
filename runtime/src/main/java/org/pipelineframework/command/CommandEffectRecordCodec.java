@@ -10,19 +10,19 @@ import java.nio.charset.StandardCharsets;
 import java.security.MessageDigest;
 import org.pipelineframework.connector.CommandRecoveryBinding;
 
-import com.fasterxml.jackson.core.JsonParser;
-import com.fasterxml.jackson.core.JsonToken;
-import com.fasterxml.jackson.core.StreamReadFeature;
-import com.fasterxml.jackson.core.filter.FilteringParserDelegate;
-import com.fasterxml.jackson.core.filter.JsonPointerBasedFilter;
-import com.fasterxml.jackson.core.filter.TokenFilter;
-import com.fasterxml.jackson.databind.DeserializationFeature;
-import com.fasterxml.jackson.databind.JsonNode;
-import com.fasterxml.jackson.databind.ObjectMapper;
-import com.fasterxml.jackson.databind.node.ArrayNode;
-import com.fasterxml.jackson.databind.node.DecimalNode;
-import com.fasterxml.jackson.databind.node.JsonNodeFactory;
-import com.fasterxml.jackson.databind.node.ObjectNode;
+import tools.jackson.core.JsonParser;
+import tools.jackson.core.JsonToken;
+import tools.jackson.core.StreamReadFeature;
+import tools.jackson.core.filter.FilteringParserDelegate;
+import tools.jackson.core.filter.JsonPointerBasedFilter;
+import tools.jackson.core.filter.TokenFilter;
+import tools.jackson.databind.DeserializationFeature;
+import tools.jackson.databind.JsonNode;
+import tools.jackson.databind.ObjectMapper;
+import tools.jackson.databind.node.ArrayNode;
+import tools.jackson.databind.node.DecimalNode;
+import tools.jackson.databind.node.JsonNodeFactory;
+import tools.jackson.databind.node.ObjectNode;
 import com.google.protobuf.Message;
 import com.google.protobuf.MessageOrBuilder;
 import com.google.protobuf.util.JsonFormat;
@@ -93,7 +93,7 @@ final class CommandEffectRecordCodec {
             outputDeclaredType);
         try {
             return json.writeValueAsString(snapshot);
-        } catch (IOException failure) {
+        } catch (tools.jackson.core.JacksonException failure) {
             throw new CommandEffectStoreException(
                 "Failed encoding Command effect " + record.commandId(), failure);
         }
@@ -104,7 +104,7 @@ final class CommandEffectRecordCodec {
         JsonNode root;
         try {
             root = json.reader().with(StreamReadFeature.STRICT_DUPLICATE_DETECTION).readTree(encoded);
-        } catch (IOException | RuntimeException failure) {
+        } catch (RuntimeException failure) {
             throw new CommandEffectStoreException("Failed decoding durable Command effect record", failure);
         }
         int schemaVersion = root.path("schemaVersion").asInt(-1);
@@ -124,7 +124,7 @@ final class CommandEffectRecordCodec {
                 : decodeCurrent(json.treeToValue(root, PersistedSnapshotV3.class), encoded);
         } catch (CommandEffectStoreException failure) {
             throw failure;
-        } catch (IOException | RuntimeException failure) {
+        } catch (RuntimeException failure) {
             throw new CommandEffectStoreException("Invalid durable Command effect record", failure);
         }
     }
@@ -270,8 +270,7 @@ final class CommandEffectRecordCodec {
     private JsonNode canonical(JsonNode value) {
         if (value.isObject()) {
             var result = json.createObjectNode();
-            java.util.TreeSet<String> names = new java.util.TreeSet<>();
-            value.fieldNames().forEachRemaining(names::add);
+            java.util.TreeSet<String> names = new java.util.TreeSet<>(value.propertyNames());
             names.forEach(name -> result.set(name, canonical(value.get(name))));
             return result;
         }
@@ -293,12 +292,12 @@ final class CommandEffectRecordCodec {
             String providerCommand = "native:" + binding.operationIdentity().providerId().value() + "/" + binding.operationIdentity().operationId();
             if (!binding.inputType().equals(inputType) || !binding.outputType().equals(outputType)
                 || (!record.command().equals(namedCommand) && !record.command().equals(providerCommand))
-                || !binding.inputDigest().equals(digest(record.input(), inputType))) {
+                || !matchesDigest(binding.inputDigest(), record.input(), inputType)) {
                 throw new CommandEffectStoreException("Durable Command recovery binding does not match original typed input");
             }
             if (attempt.reconciliationReceipt().isPresent()
-                && !attempt.reconciliationReceipt().orElseThrow().outputDigest()
-                    .equals(digest(attempt.output().orElseThrow(), outputType))) {
+                && !matchesDigest(attempt.reconciliationReceipt().orElseThrow().outputDigest(),
+                    attempt.output().orElseThrow(), outputType)) {
                 throw new CommandEffectStoreException("Durable Command receipt does not match typed output");
             }
             if (attempt.outcome().isPresent()) {
@@ -379,8 +378,8 @@ final class CommandEffectRecordCodec {
         return json.readerFor(runtimeType).at(pointer).readValue(encoded);
     }
 
-    private JsonNode decodeExactJsonNode(String encoded, String pointer, Class<?> runtimeType) throws IOException {
-        try (JsonParser raw = json.getFactory().createParser(encoded);
+    private JsonNode decodeExactJsonNode(String encoded, String pointer, Class<?> runtimeType) {
+        try (JsonParser raw = json.createParser(encoded);
              JsonParser filtered = new FilteringParserDelegate(
                  raw, new JsonPointerBasedFilter(pointer), TokenFilter.Inclusion.ONLY_INCLUDE_ALL, false)) {
             JsonToken token = filtered.nextToken();
@@ -396,7 +395,7 @@ final class CommandEffectRecordCodec {
         }
     }
 
-    private JsonNode readExactNode(JsonParser parser, JsonToken token) throws IOException {
+    private JsonNode readExactNode(JsonParser parser, JsonToken token) {
         JsonNodeFactory factory = json.getNodeFactory();
         return switch (token) {
             case START_OBJECT -> {
@@ -415,13 +414,13 @@ final class CommandEffectRecordCodec {
                 }
                 yield arr;
             }
-            case VALUE_STRING -> factory.textNode(parser.getText());
+            case VALUE_STRING -> factory.stringNode(parser.getString());
             case VALUE_NUMBER_INT -> switch (parser.getNumberType()) {
                 case INT -> factory.numberNode(parser.getIntValue());
                 case LONG -> factory.numberNode(parser.getLongValue());
                 default -> factory.numberNode(parser.getBigIntegerValue());
             };
-            case VALUE_NUMBER_FLOAT -> decodeExactFloatingNode(factory, parser.getText());
+            case VALUE_NUMBER_FLOAT -> decodeExactFloatingNode(factory, parser.getString());
             case VALUE_TRUE -> factory.booleanNode(true);
             case VALUE_FALSE -> factory.booleanNode(false);
             case VALUE_NULL -> factory.nullNode();
@@ -488,11 +487,63 @@ final class CommandEffectRecordCodec {
         }
     }
 
-    private Class<?> resolveClass(String className) throws ClassNotFoundException {
+    private boolean matchesDigest(String expectedDigest, Object value, String declaredType) {
+        if (expectedDigest.equals(digest(value, declaredType))) {
+            return true;
+        }
+        String legacyDeclared = toLegacyJacksonTypeName(declaredType);
+        String legacyRuntime = value == null ? null : toLegacyJacksonTypeName(value.getClass().getName());
+        if (legacyDeclared.equals(declaredType) && (legacyRuntime == null || legacyRuntime.equals(value.getClass().getName()))) {
+            return false;
+        }
+        return expectedDigest.equals(digestWithTypeNames(value, legacyDeclared, legacyRuntime));
+    }
+
+    private String digestWithTypeNames(Object value, String declaredType, String runtimeTypeOverride) {
         try {
-            return classLoader.loadClass(className);
+            var envelope = json.createObjectNode();
+            envelope.put("declaredType", declaredType);
+            Optional<TypedValueSnapshot> encodedValue = encodeValue(value, declaredType);
+            if (encodedValue.isPresent() && runtimeTypeOverride != null) {
+                TypedValueSnapshot raw = encodedValue.orElseThrow();
+                encodedValue = Optional.of(new TypedValueSnapshot(runtimeTypeOverride, raw.encoding(), raw.value()));
+            }
+            envelope.set("typedValue", json.valueToTree(encodedValue));
+            byte[] encoded = json.writeValueAsString(canonical(envelope)).getBytes(StandardCharsets.UTF_8);
+            return java.util.HexFormat.of().formatHex(MessageDigest.getInstance("SHA-256").digest(encoded));
+        } catch (CommandEffectStoreException failure) {
+            throw failure;
+        } catch (Exception failure) {
+            throw new CommandEffectStoreException("Failed computing legacy-compatible typed Command value digest", failure);
+        }
+    }
+
+    private static String normalizeJacksonTypeName(String className) {
+        if ("com.fasterxml.jackson.databind.JsonNode".equals(className)) {
+            return JsonNode.class.getName();
+        }
+        if (className != null && className.startsWith("com.fasterxml.jackson.databind.node.")) {
+            return "tools.jackson.databind.node." + className.substring("com.fasterxml.jackson.databind.node.".length());
+        }
+        return className;
+    }
+
+    private static String toLegacyJacksonTypeName(String className) {
+        if (JsonNode.class.getName().equals(className)) {
+            return "com.fasterxml.jackson.databind.JsonNode";
+        }
+        if (className != null && className.startsWith("tools.jackson.databind.node.")) {
+            return "com.fasterxml.jackson.databind.node." + className.substring("tools.jackson.databind.node.".length());
+        }
+        return className;
+    }
+
+    private Class<?> resolveClass(String className) throws ClassNotFoundException {
+        String normalized = normalizeJacksonTypeName(className);
+        try {
+            return classLoader.loadClass(normalized);
         } catch (ClassNotFoundException original) {
-            String[] segments = className.split("\\.");
+            String[] segments = normalized.split("\\.");
             for (int packageSegments = segments.length - 2; packageSegments >= 1; packageSegments--) {
                 String packageName = String.join(".", Arrays.copyOfRange(segments, 0, packageSegments));
                 String nestedTypeName = String.join("$", Arrays.copyOfRange(segments, packageSegments, segments.length));

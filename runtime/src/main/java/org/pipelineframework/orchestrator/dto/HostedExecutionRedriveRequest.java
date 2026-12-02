@@ -1,5 +1,7 @@
 package org.pipelineframework.orchestrator.dto;
 
+import com.fasterxml.jackson.annotation.JsonCreator;
+import com.fasterxml.jackson.annotation.JsonProperty;
 import org.pipelineframework.orchestrator.ExecutionRedriveIntent;
 
 /**
@@ -51,5 +53,21 @@ public record HostedExecutionRedriveRequest(
         ExecutionRedriveIntent intent
     ) {
         this(expectedVersion, reason, allowFailed, intent, null);
+    }
+
+    @JsonCreator(mode = JsonCreator.Mode.PROPERTIES)
+    public static HostedExecutionRedriveRequest fromJson(
+        @JsonProperty("expectedVersion") Long expectedVersion,
+        @JsonProperty("reason") String reason,
+        @JsonProperty("allowFailed") Boolean allowFailed,
+        @JsonProperty("intent") ExecutionRedriveIntent intent,
+        @JsonProperty("targetCommandId") String targetCommandId
+    ) {
+        return new HostedExecutionRedriveRequest(
+            expectedVersion,
+            reason,
+            Boolean.TRUE.equals(allowFailed),
+            intent,
+            targetCommandId);
     }
 }
