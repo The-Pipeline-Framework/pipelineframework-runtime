@@ -595,9 +595,10 @@ public final class AwsDurableDeploymentConfigSourceFactory implements ConfigSour
 
             PinnedParameter param = parameterRequest(ssmArn, ssmVersion, "dependency-binding", true);
             String expectedSuffix = "/" + slotName + "/" + principalRole + "/v" + credentialVersion;
-            if (!param.name().startsWith("tpf/deps/") || !param.name().endsWith(expectedSuffix)) {
+            if (!param.name().matches("^tpf/deps/[A-Za-z0-9_-]+/[A-Za-z0-9_-]+/[a-z][a-z0-9-]+/[a-z][a-z0-9_]+/v[1-9][0-9]*$")
+                || !param.name().endsWith(expectedSuffix)) {
                 throw new IllegalArgumentException(
-                    "Dependency SSM parameter ARN must stay scoped under /tpf/deps/... matching slot, role, and version");
+                    "Dependency SSM parameter ARN must stay scoped under /tpf/deps/<stack>/<env>/<slot>/<role>/v<N>");
             }
             if ((workerParameter != null && workerParameter.arn().equals(param.arn()))
                 || (appConfigParameter != null && appConfigParameter.arn().equals(param.arn()))
@@ -645,6 +646,10 @@ public final class AwsDurableDeploymentConfigSourceFactory implements ConfigSour
         for (ParsedDependencyBinding binding : bindings) {
             String key = binding.parameter().arn() + ":" + binding.parameter().version();
             DependencyCredentialPayload payload = resolvedPayloadsByParamKey.get(key);
+            if (payload.endpointMode() != null && !payload.endpointMode().equals(binding.endpointMode())) {
+                throw new IllegalStateException(
+                    "Pinned dependency binding endpointMode does not match credential payload");
+            }
             int effectiveMaxPool = payload.maxPoolSize() != null
                 ? Math.min(binding.maxPoolSizePerWorker(), payload.maxPoolSize())
                 : binding.maxPoolSizePerWorker();
@@ -709,8 +714,13 @@ public final class AwsDurableDeploymentConfigSourceFactory implements ConfigSour
             if (pgParts.database() != null && !pgParts.database().isBlank()) {
                 target.put(prefix + "database", pgParts.database());
             }
-        } else if (payload.database() != null && !payload.database().isBlank()) {
-            target.put(prefix + "database", payload.database());
+        } else {
+            if (payload.username() != null && !payload.username().isBlank()) {
+                target.put(prefix + "username", payload.username());
+            }
+            if (payload.database() != null && !payload.database().isBlank()) {
+                target.put(prefix + "database", payload.database());
+            }
         }
     }
 
@@ -752,10 +762,14 @@ public final class AwsDurableDeploymentConfigSourceFactory implements ConfigSour
             String database = optionalJsonText(node, "database");
             String schema = optionalJsonText(node, "schema");
             String endpointMode = optionalJsonText(node, "endpointMode");
+            if (endpointMode != null && !endpointMode.matches("^(POOLED|DIRECT)$")) {
+                throw new IllegalStateException("Pinned dependency credential payload has invalid endpointMode");
+            }
             Integer maxPoolSize = null;
             JsonNode poolNode = node.get("maxPoolSize");
             if (poolNode != null && !poolNode.isNull()) {
-                if (!poolNode.isIntegralNumber() || poolNode.intValue() < 1 || poolNode.intValue() > MAX_POOL_SIZE_PER_WORKER) {
+                if (!poolNode.isIntegralNumber() || !poolNode.canConvertToInt()
+                    || poolNode.intValue() < 1 || poolNode.intValue() > MAX_POOL_SIZE_PER_WORKER) {
                     throw new IllegalStateException("Pinned dependency credential payload has invalid maxPoolSize");
                 }
                 maxPoolSize = poolNode.intValue();
@@ -787,8 +801,9 @@ public final class AwsDurableDeploymentConfigSourceFactory implements ConfigSour
             throw new IllegalStateException("Pinned PostgreSQL dependency URI is missing host");
         }
         String lowerHost = host.toLowerCase(java.util.Locale.ROOT);
+        String normalizedHost = lowerHost.endsWith(".") ? lowerHost.substring(0, lowerHost.length() - 1) : lowerHost;
         if ("MANAGED".equals(tier) && "POOLED".equals(endpointMode)
-            && lowerHost.endsWith(".neon.tech") && !lowerHost.contains("-pooler.")) {
+            && normalizedHost.endsWith(".neon.tech") && !normalizedHost.contains("-pooler.")) {
             throw new IllegalStateException("Managed Neon POOLED binding requires a -pooler endpoint");
         }
         String username = payload.username();
@@ -797,7 +812,9 @@ public final class AwsDurableDeploymentConfigSourceFactory implements ConfigSour
         if (rawUserInfo != null && !rawUserInfo.isEmpty()) {
             int sep = rawUserInfo.indexOf(':');
             if (sep >= 0) {
-                username = percentDecodeUriComponent(rawUserInfo.substring(0, sep));
+                if (sep > 0) {
+                    username = percentDecodeUriComponent(rawUserInfo.substring(0, sep));
+                }
                 password = percentDecodeUriComponent(rawUserInfo.substring(sep + 1));
             } else {
                 username = percentDecodeUriComponent(rawUserInfo);
@@ -812,6 +829,11 @@ public final class AwsDurableDeploymentConfigSourceFactory implements ConfigSour
             database = percentDecodeUriComponent(rawPath.substring(1));
         }
         int port = parsed.getPort();
+        String rawAuthority = parsed.getRawAuthority();
+        boolean explicitPort = rawAuthority != null && hasExplicitPort(rawAuthority);
+        if (explicitPort && (port < 1 || port > 65535)) {
+            throw new IllegalStateException("Pinned PostgreSQL dependency URI has invalid port");
+        }
         String hostPart = host.contains(":") && !host.startsWith("[") ? "[" + host + "]" : host;
         String authorityAndPath = hostPart + (port > 0 ? ":" + port : "") + rawPath
             + (parsed.getRawQuery() != null && !parsed.getRawQuery().isEmpty() ? "?" + parsed.getRawQuery() : "");
@@ -821,6 +843,16 @@ public final class AwsDurableDeploymentConfigSourceFactory implements ConfigSour
             username,
             password,
             database);
+    }
+
+    private static boolean hasExplicitPort(String rawAuthority) {
+        int at = rawAuthority.lastIndexOf('@');
+        String hostPort = at >= 0 ? rawAuthority.substring(at + 1) : rawAuthority;
+        if (hostPort.startsWith("[")) {
+            int close = hostPort.indexOf(']');
+            return close >= 0 && close + 1 < hostPort.length() && hostPort.charAt(close + 1) == ':';
+        }
+        return hostPort.indexOf(':') >= 0;
     }
 
     static String percentDecodeUriComponent(String raw) {
@@ -870,7 +902,7 @@ public final class AwsDurableDeploymentConfigSourceFactory implements ConfigSour
 
     private static int requiredJsonInt(JsonNode node, String field, int min, int max) {
         JsonNode child = node.get(field);
-        if (child == null || !child.isIntegralNumber()) {
+        if (child == null || !child.isIntegralNumber() || !child.canConvertToInt()) {
             throw new IllegalArgumentException("Invalid or missing integer dependency binding field: " + field);
         }
         int val = child.intValue();
