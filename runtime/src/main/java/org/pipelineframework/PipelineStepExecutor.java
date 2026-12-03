@@ -65,6 +65,7 @@ import org.pipelineframework.step.StepManyToMany;
 import org.pipelineframework.step.StepOneToMany;
 import org.pipelineframework.step.StepOneToOne;
 import org.pipelineframework.step.StepSideEffect;
+import org.pipelineframework.step.StreamStepConfigHolder;
 import org.pipelineframework.step.functional.ManyToOne;
 import org.pipelineframework.step.future.StepOneToOneCompletableFuture;
 import org.pipelineframework.telemetry.PipelineRunContext;
@@ -187,7 +188,9 @@ class PipelineStepExecutor {
         }
         if (resolvedStep instanceof StepSideEffect<?> sideEffectStep
             && current instanceof Multi<?>
-            && sideEffectStep.supportsStreamExecution()) {
+            && sideEffectStep.supportsStreamExecution()
+            && !sideEffectStep.recoverOnFailure()
+            && !requiresUnaryCacheHandling(sideEffectStep, cacheReadSupport, contextSnapshot)) {
             if (resolvedStep instanceof CommandStep) {
                 CachePolicy cachePolicy = cacheReadSupport == null
                     ? contextCachePolicy(contextSnapshot)
@@ -1464,9 +1467,13 @@ class PipelineStepExecutor {
             Multi<I> typedInput = telemetry.consume(step.getClass(), (Multi<I>) current);
             var replayScope = telemetry.beginPendingReplayStep(step.getClass(), stepKey, false);
             Multi<I> finalInput = telemetry.recordInput(replayScope, typedInput);
-            Multi<I> scopedInput = scopedMultiInput(finalInput, contextSnapshot, awaitContextSnapshot);
+            Multi<I> scopedInput = scopedMultiInput(
+                finalInput, contextSnapshot, awaitContextSnapshot, effectiveInvocationContext);
             Multi<I> result = withStepExecutionMulti(
-                contextSnapshot, awaitContextSnapshot, effectiveInvocationContext, () -> step.applyStream(scopedInput))
+                contextSnapshot,
+                awaitContextSnapshot,
+                effectiveInvocationContext,
+                () -> StreamStepConfigHolder.call(step, () -> step.applyStream(scopedInput)))
                 .onItem().invoke(output -> {
                     if (step instanceof CacheReadBypass) {
                         PipelineCacheStatusHolder.clear();
@@ -1489,9 +1496,13 @@ class PipelineStepExecutor {
             rawInput,
             applicable -> {
                 Multi<I> recorded = telemetry.recordInput(replayScope, applicable);
-                Multi<I> scoped = scopedMultiInput(recorded, contextSnapshot, awaitContextSnapshot);
+                Multi<I> scoped = scopedMultiInput(
+                    recorded, contextSnapshot, awaitContextSnapshot, effectiveInvocationContext);
                 return withStepExecutionMulti(
-                    contextSnapshot, awaitContextSnapshot, effectiveInvocationContext, () -> step.applyStream(scoped));
+                    contextSnapshot,
+                    awaitContextSnapshot,
+                    effectiveInvocationContext,
+                    () -> StreamStepConfigHolder.call(step, () -> step.applyStream(scoped)));
             },
             step.getClass(),
             stepKey,
@@ -1502,6 +1513,21 @@ class PipelineStepExecutor {
             outputCleanup);
         return telemetry.instrument(
             step.getClass(), stepKey, telemetry.produce(step.getClass(), result), false, replayScope);
+    }
+
+    private static boolean requiresUnaryCacheHandling(
+        StepSideEffect<?> step,
+        PipelineCacheReadSupport cacheReadSupport,
+        PipelineContext contextSnapshot
+    ) {
+        if (cacheReadSupport == null || step instanceof CacheReadBypass) {
+            return false;
+        }
+        if (step instanceof ProviderQueryStep) {
+            return true;
+        }
+        CachePolicy policy = cacheReadSupport.resolvePolicy(contextSnapshot);
+        return cacheReadSupport.shouldRead(policy);
     }
 
     @SuppressWarnings("unchecked")
@@ -1552,9 +1578,22 @@ class PipelineStepExecutor {
         Multi<T> input,
         PipelineContext contextSnapshot,
         AwaitExecutionContext awaitContextSnapshot) {
-        if (contextSnapshot == null && awaitContextSnapshot == null) {
+        return scopedMultiInput(input, contextSnapshot, awaitContextSnapshot, java.util.Optional.empty());
+    }
+
+    private static <T> Multi<T> scopedMultiInput(
+        Multi<T> input,
+        PipelineContext contextSnapshot,
+        AwaitExecutionContext awaitContextSnapshot,
+        java.util.Optional<PipelineInvocationContext> invocationContext) {
+        boolean hasInvocationContext = invocationContext != null && invocationContext.isPresent();
+        if (contextSnapshot == null && awaitContextSnapshot == null && !hasInvocationContext) {
             return input;
         }
-        return withStepExecutionMulti(contextSnapshot, awaitContextSnapshot, () -> input);
+        return withStepExecutionMulti(
+            contextSnapshot,
+            awaitContextSnapshot,
+            hasInvocationContext ? invocationContext : java.util.Optional.empty(),
+            () -> input);
     }
 }

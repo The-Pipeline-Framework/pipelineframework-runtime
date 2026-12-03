@@ -270,4 +270,43 @@ class DemandDrivenBatchOperatorTest {
         downstream.assertFailedWith(IllegalStateException.class, "upstream failed mid-dispatch");
         assertTrue(batchCancelled.get(), "Returned batch handle must be cancelled when failure preceded registration");
     }
+
+    @Test
+    void upstreamFailureRacingWithCancelAfterPartialOutcomeStillEmitsCommittedPrefix() {
+        RuntimeException itemError = new RuntimeException("second item failed");
+        IllegalStateException racingUpstreamError = new IllegalStateException("upstream failed during cancel");
+
+        Multi<String> upstream = Multi.createFrom().publisher(subscriber ->
+            subscriber.onSubscribe(new Flow.Subscription() {
+                private boolean emitted;
+
+                @Override
+                public void request(long n) {
+                    if (!emitted) {
+                        emitted = true;
+                        subscriber.onNext("a");
+                        subscriber.onNext("b");
+                    }
+                }
+
+                @Override
+                public void cancel() {
+                    // Simulate an upstream onError racing into the narrow window right when
+                    // onBatchOutcome releases its lock and cancels the upstream subscription.
+                    subscriber.onError(racingUpstreamError);
+                }
+            }));
+
+        Multi<String> batched = DemandDrivenBatchOperator.applyWithOutcome(
+            upstream,
+            4,
+            batch -> Uni.createFrom().item(
+                DemandDrivenBatchOperator.BatchOutcome.partialFailure(List.of("a"), itemError)));
+
+        AssertSubscriber<String> downstream = batched.subscribe().withSubscriber(AssertSubscriber.create(0));
+        downstream.request(1);
+        assertEquals(List.of("a"), downstream.getItems(),
+            "Committed prefix item must still be emitted even if upstream signals failure during cancel");
+        downstream.assertFailedWith(RuntimeException.class, "second item failed");
+    }
 }

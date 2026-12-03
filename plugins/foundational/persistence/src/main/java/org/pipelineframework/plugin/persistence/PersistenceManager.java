@@ -168,12 +168,31 @@ public class PersistenceManager {
             PersistenceProvider<?> provider = resolveConfiguredProvider(configuredProviderClass().get().trim());
             return provider.supportsBatch() && entities.stream().allMatch(provider::supports);
         }
-        for (PersistenceProvider<?> provider : defaultEligibleProviders()) {
-            if (provider.supportsBatch() && entities.stream().allMatch(provider::supports)) {
-                return true;
+        List<PersistenceProvider<?>> candidates = defaultEligibleProviders();
+        Optional<PersistenceProvider<?>> first = firstSupportingProvider(candidates, entities.getFirst());
+        if (first.isEmpty() || !first.get().supportsBatch()) {
+            return false;
+        }
+        PersistenceProvider<?> expected = first.get();
+        for (int i = 1; i < entities.size(); i++) {
+            Optional<PersistenceProvider<?>> resolved = firstSupportingProvider(candidates, entities.get(i));
+            if (resolved.isEmpty() || resolved.get() != expected) {
+                return false;
             }
         }
-        return false;
+        return true;
+    }
+
+    private static Optional<PersistenceProvider<?>> firstSupportingProvider(
+        List<PersistenceProvider<?>> candidates,
+        Object entity
+    ) {
+        for (PersistenceProvider<?> candidate : candidates) {
+            if (candidate.supports(entity)) {
+                return Optional.of(candidate);
+            }
+        }
+        return Optional.empty();
     }
 
     /**
@@ -245,8 +264,10 @@ public class PersistenceManager {
     }
 
     private <T> Uni<List<T>> persistSequentiallyTrackingProgress(List<T> batch, boolean upsert) {
-        List<T> committed = new java.util.ArrayList<>(batch.size());
-        return persistSequentiallyAt(batch, 0, upsert, committed);
+        return Uni.createFrom().deferred(() -> {
+            List<T> committed = new java.util.ArrayList<>(batch.size());
+            return persistSequentiallyAt(batch, 0, upsert, committed);
+        });
     }
 
     private <T> Uni<List<T>> persistSequentiallyAt(List<T> batch, int index, boolean upsert, List<T> committed) {
@@ -254,7 +275,7 @@ public class PersistenceManager {
             return Uni.createFrom().item(List.copyOf(committed));
         }
         T current = batch.get(index);
-        Uni<T> write = upsert ? persistOrUpdate(current) : persist(current);
+        Uni<T> write = Uni.createFrom().deferred(() -> upsert ? persistOrUpdate(current) : persist(current));
         return write.onItemOrFailure().transformToUni((persisted, failure) -> {
             if (failure != null) {
                 if (committed.isEmpty()) {
@@ -272,8 +293,17 @@ public class PersistenceManager {
         if (first == null || !first.supportsBatch()) {
             return Optional.empty();
         }
+        if (hasConfiguredProvider()) {
+            for (int i = 1; i < batch.size(); i++) {
+                if (!first.supports(batch.get(i))) {
+                    return Optional.empty();
+                }
+            }
+            return Optional.of(first);
+        }
         for (int i = 1; i < batch.size(); i++) {
-            if (!first.supports(batch.get(i))) {
+            PersistenceProvider<?> resolved = resolveProvider(batch.get(i));
+            if (resolved != first) {
                 return Optional.empty();
             }
         }

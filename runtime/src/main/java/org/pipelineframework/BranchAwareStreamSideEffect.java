@@ -3,6 +3,7 @@ package org.pipelineframework;
 import java.util.ArrayDeque;
 import java.util.Deque;
 import java.util.Objects;
+import java.util.Optional;
 import java.util.concurrent.Flow;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
@@ -191,20 +192,26 @@ final class BranchAwareStreamSideEffect<I> extends AbstractMulti<Object> {
 
     /** Preserves original arrival order between skipped items and asynchronous applicable outputs. */
     private static final class OutputSlot {
+        private final Object inputItem;
         private boolean ready;
         private Object value;
 
-        private OutputSlot(boolean ready, Object value) {
+        private OutputSlot(boolean ready, Object value, Object inputItem) {
             this.ready = ready;
             this.value = value;
+            this.inputItem = inputItem;
         }
 
         static OutputSlot readySkipped(Object value) {
-            return new OutputSlot(true, value);
+            return new OutputSlot(true, value, null);
         }
 
-        static OutputSlot pendingApplicable() {
-            return new OutputSlot(false, null);
+        static OutputSlot pendingApplicable(Object inputItem) {
+            return new OutputSlot(false, null, inputItem);
+        }
+
+        boolean matchesInput(Object candidate) {
+            return inputItem == candidate || (inputItem != null && inputItem.equals(candidate));
         }
 
         void complete(Object output) {
@@ -214,6 +221,8 @@ final class BranchAwareStreamSideEffect<I> extends AbstractMulti<Object> {
     }
 
     private static final class Coordinator<I> {
+        private static final long MAX_BLOCKED_SKIP_LOOKAHEAD = 1024L;
+
         private final MultiSubscriber<? super Object> downstream;
         private final Class<?> stepClass;
         private final String stepKey;
@@ -245,6 +254,7 @@ final class BranchAwareStreamSideEffect<I> extends AbstractMulti<Object> {
         private boolean upstreamCompleted;
         private boolean persistedCompleted;
         private Throwable terminalFailure;
+        private Throwable immediateFailure;
 
         private Coordinator(
             MultiSubscriber<? super Object> downstream,
@@ -271,26 +281,28 @@ final class BranchAwareStreamSideEffect<I> extends AbstractMulti<Object> {
                 @Override
                 public void request(long n) {
                     if (n <= 0L) {
-                        fail(new IllegalArgumentException("Reactive Streams rule 3.9: demand must be positive"));
+                        failImmediate(new IllegalArgumentException("Reactive Streams rule 3.9: demand must be positive"));
                         return;
                     }
                     long persistedDelta = 0L;
                     long upstreamDelta = 0L;
                     synchronized (stateLock) {
-                        if (downstreamCancelled.get() || terminated.get() || terminalFailure != null) {
+                        if (downstreamCancelled.get() || terminated.get() || immediateFailure != null) {
                             return;
                         }
                         downstreamDemand = addCap(downstreamDemand, n);
-                        if (persistedSubscribed) {
-                            persistedDelta = computePersistedDeltaLocked();
-                            if (persistedDelta > 0L) {
-                                persistedOutstanding = addCap(persistedOutstanding, persistedDelta);
+                        if (terminalFailure == null) {
+                            if (persistedSubscribed) {
+                                persistedDelta = computePersistedDeltaLocked();
+                                if (persistedDelta > 0L) {
+                                    persistedOutstanding = addCap(persistedOutstanding, persistedDelta);
+                                }
                             }
-                        }
-                        if (upstreamSubscribed && !applicableCancelled.get()) {
-                            upstreamDelta = computeUpstreamDeltaLocked();
-                            if (upstreamDelta > 0L) {
-                                upstreamInFlight = addCap(upstreamInFlight, upstreamDelta);
+                            if (upstreamSubscribed && !applicableCancelled.get()) {
+                                upstreamDelta = computeUpstreamDeltaLocked();
+                                if (upstreamDelta > 0L) {
+                                    upstreamInFlight = addCap(upstreamInFlight, upstreamDelta);
+                                }
                             }
                         }
                     }
@@ -407,9 +419,9 @@ final class BranchAwareStreamSideEffect<I> extends AbstractMulti<Object> {
                         if (persistedOutstanding > 0L && persistedOutstanding != Long.MAX_VALUE) {
                             persistedOutstanding--;
                         }
-                        OutputSlot slot = pendingApplicableSlots.pollFirst();
-                        if (slot != null) {
-                            slot.complete(output);
+                        Optional<OutputSlot> slot = resolvePendingSlotLocked(output);
+                        if (slot.isPresent()) {
+                            slot.get().complete(output);
                         } else {
                             outputSlots.addLast(OutputSlot.readySkipped(output));
                         }
@@ -426,6 +438,12 @@ final class BranchAwareStreamSideEffect<I> extends AbstractMulti<Object> {
                 public void onCompletion() {
                     synchronized (stateLock) {
                         persistedCompleted = true;
+                        if (!pendingApplicableSlots.isEmpty()) {
+                            for (OutputSlot abandoned : pendingApplicableSlots) {
+                                outputSlots.remove(abandoned);
+                            }
+                            pendingApplicableSlots.clear();
+                        }
                     }
                     drain();
                 }
@@ -515,7 +533,7 @@ final class BranchAwareStreamSideEffect<I> extends AbstractMulti<Object> {
                         if (applicableRequested > 0L && applicableRequested != Long.MAX_VALUE) {
                             applicableRequested--;
                         }
-                        OutputSlot slot = OutputSlot.pendingApplicable();
+                        OutputSlot slot = OutputSlot.pendingApplicable(applicable);
                         outputSlots.addLast(slot);
                         pendingApplicableSlots.addLast(slot);
                         target = applicableSubscriber;
@@ -558,6 +576,45 @@ final class BranchAwareStreamSideEffect<I> extends AbstractMulti<Object> {
             };
         }
 
+        private Optional<OutputSlot> resolvePendingSlotLocked(I output) {
+            OutputSlot head = pendingApplicableSlots.peekFirst();
+            if (head == null) {
+                return Optional.empty();
+            }
+            if (head.matchesInput(output)) {
+                return Optional.of(pendingApplicableSlots.pollFirst());
+            }
+            OutputSlot matched = null;
+            for (OutputSlot candidate : pendingApplicableSlots) {
+                if (candidate.matchesInput(output)) {
+                    matched = candidate;
+                    break;
+                }
+            }
+            if (matched == null) {
+                return Optional.of(pendingApplicableSlots.pollFirst());
+            }
+            while (!pendingApplicableSlots.isEmpty()) {
+                OutputSlot current = pendingApplicableSlots.pollFirst();
+                if (current == matched) {
+                    return Optional.of(current);
+                }
+                outputSlots.remove(current);
+            }
+            return Optional.of(matched);
+        }
+
+        private long readyPrefixCountLocked() {
+            long count = 0L;
+            for (OutputSlot slot : outputSlots) {
+                if (!slot.ready) {
+                    break;
+                }
+                count++;
+            }
+            return count;
+        }
+
         private long resolvedWaitingLocked() {
             return Math.max(0L, (long) outputSlots.size() - pendingApplicableSlots.size());
         }
@@ -566,7 +623,7 @@ final class BranchAwareStreamSideEffect<I> extends AbstractMulti<Object> {
             if (downstreamDemand == Long.MAX_VALUE) {
                 return persistedOutstanding == Long.MAX_VALUE ? 0L : Long.MAX_VALUE;
             }
-            long target = Math.max(0L, downstreamDemand - resolvedWaitingLocked());
+            long target = Math.max(0L, downstreamDemand - readyPrefixCountLocked());
             return persistedOutstanding >= target ? 0L : target - persistedOutstanding;
         }
 
@@ -574,19 +631,31 @@ final class BranchAwareStreamSideEffect<I> extends AbstractMulti<Object> {
             if (downstreamDemand <= 0L) {
                 return 0L;
             }
-            long resolvedWaiting = resolvedWaitingLocked();
-            if (downstreamDemand != Long.MAX_VALUE && resolvedWaiting >= downstreamDemand) {
+            long readyPrefix = readyPrefixCountLocked();
+            if (downstreamDemand != Long.MAX_VALUE && readyPrefix >= downstreamDemand) {
                 return 0L;
             }
             long neededByApplicable;
             if (applicableRequested == Long.MAX_VALUE) {
-                neededByApplicable = downstreamDemand == Long.MAX_VALUE
-                    ? Long.MAX_VALUE
-                    : Math.max(0L, downstreamDemand - resolvedWaiting - upstreamInFlight);
+                if (downstreamDemand == Long.MAX_VALUE) {
+                    return Long.MAX_VALUE;
+                }
+                long satisfiedOrInFlight = addCap(
+                    addCap(readyPrefix, pendingApplicableSlots.size()),
+                    upstreamInFlight);
+                neededByApplicable = Math.max(0L, downstreamDemand - satisfiedOrInFlight);
             } else {
                 neededByApplicable = Math.max(0L, applicableRequested - upstreamInFlight);
             }
-            return neededByApplicable;
+            if (neededByApplicable <= 0L) {
+                return 0L;
+            }
+            if (downstreamDemand == Long.MAX_VALUE) {
+                return neededByApplicable;
+            }
+            long blockedSkips = Math.max(0L, resolvedWaitingLocked() - readyPrefix);
+            long skipLookaheadBudget = Math.max(0L, MAX_BLOCKED_SKIP_LOOKAHEAD - blockedSkips);
+            return Math.min(neededByApplicable, skipLookaheadBudget);
         }
 
         private void drain() {
@@ -603,9 +672,9 @@ final class BranchAwareStreamSideEffect<I> extends AbstractMulti<Object> {
                     long persistedDelta = 0L;
 
                     synchronized (stateLock) {
-                        if (terminalFailure != null) {
+                        if (immediateFailure != null) {
                             if (terminated.compareAndSet(false, true)) {
-                                failureToEmit = terminalFailure;
+                                failureToEmit = immediateFailure;
                                 outputSlots.clear();
                                 pendingApplicableSlots.clear();
                             }
@@ -616,17 +685,26 @@ final class BranchAwareStreamSideEffect<I> extends AbstractMulti<Object> {
                             if (downstreamDemand != Long.MAX_VALUE) {
                                 downstreamDemand--;
                             }
-                            if (persistedSubscribed) {
-                                persistedDelta = computePersistedDeltaLocked();
-                                if (persistedDelta > 0L) {
-                                    persistedOutstanding = addCap(persistedOutstanding, persistedDelta);
+                            if (terminalFailure == null) {
+                                if (persistedSubscribed) {
+                                    persistedDelta = computePersistedDeltaLocked();
+                                    if (persistedDelta > 0L) {
+                                        persistedOutstanding = addCap(persistedOutstanding, persistedDelta);
+                                    }
+                                }
+                                if (upstreamSubscribed && !applicableCancelled.get()) {
+                                    upstreamDelta = computeUpstreamDeltaLocked();
+                                    if (upstreamDelta > 0L) {
+                                        upstreamInFlight = addCap(upstreamInFlight, upstreamDelta);
+                                    }
                                 }
                             }
-                            if (upstreamSubscribed && !applicableCancelled.get()) {
-                                upstreamDelta = computeUpstreamDeltaLocked();
-                                if (upstreamDelta > 0L) {
-                                    upstreamInFlight = addCap(upstreamInFlight, upstreamDelta);
-                                }
+                        } else if (terminalFailure != null
+                            && (outputSlots.isEmpty() || !outputSlots.peekFirst().ready)) {
+                            if (terminated.compareAndSet(false, true)) {
+                                failureToEmit = terminalFailure;
+                                outputSlots.clear();
+                                pendingApplicableSlots.clear();
                             }
                         } else if (persistedCompleted && outputSlots.isEmpty()) {
                             if (terminated.compareAndSet(false, true)) {
@@ -667,6 +745,24 @@ final class BranchAwareStreamSideEffect<I> extends AbstractMulti<Object> {
                 ? new IllegalStateException("Branch-aware stream side effect failed")
                 : failure;
             synchronized (stateLock) {
+                if (terminalFailure == null) {
+                    terminalFailure = resolved;
+                }
+            }
+            applicableCancelled.set(true);
+            upstreamActor.cancel();
+            persistedActor.cancel();
+            drain();
+        }
+
+        private void failImmediate(Throwable failure) {
+            Throwable resolved = failure == null
+                ? new IllegalStateException("Branch-aware stream side effect failed")
+                : failure;
+            synchronized (stateLock) {
+                if (immediateFailure == null) {
+                    immediateFailure = resolved;
+                }
                 if (terminalFailure == null) {
                     terminalFailure = resolved;
                 }

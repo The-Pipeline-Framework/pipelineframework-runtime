@@ -22,9 +22,12 @@ import java.util.ArrayList;
 import java.util.Collections;
 import java.util.IdentityHashMap;
 import java.util.List;
+import java.util.Optional;
 import java.util.Set;
 import java.util.concurrent.atomic.AtomicReference;
+import java.util.function.Predicate;
 import java.util.function.Supplier;
+import jakarta.enterprise.inject.Instance;
 import jakarta.inject.Inject;
 
 import io.quarkus.vertx.core.runtime.context.VertxContextSafetyToggle;
@@ -37,17 +40,44 @@ import io.vertx.core.Context;
 import io.vertx.core.Vertx;
 import org.jboss.logging.Logger;
 import org.pipelineframework.blocking.BlockingExecutions;
+import org.pipelineframework.config.PipelineConfig;
+import org.pipelineframework.config.StepConfig;
 import org.pipelineframework.parallelism.OrderingRequirement;
 import org.pipelineframework.parallelism.ParallelismHints;
 import org.pipelineframework.parallelism.ThreadSafety;
 import org.pipelineframework.service.ReactiveSideEffectService;
+import org.pipelineframework.step.Configurable;
 import org.pipelineframework.step.NonRetryableException;
+import org.pipelineframework.step.StreamStepConfigHolder;
+import org.pipelineframework.telemetry.PipelineRetryTelemetry;
 
 /**
  * A general-purpose persistence plugin that can persist any entity that has a corresponding
  * PersistenceProvider configured in the system.
  */
 public class PersistenceService<T> implements ReactiveSideEffectService<T>, ParallelismHints {
+    private static final Configurable DEFAULT_RETRY_CLASSIFIER = new Configurable() {
+        @Override
+        public StepConfig effectiveConfig() {
+            return new StepConfig();
+        }
+
+        @Override
+        public void initialiseWithConfig(StepConfig config) {
+            // Static default classifier only.
+        }
+    };
+
+    private record StreamRetryPolicy(
+        Class<?> telemetryStepClass,
+        StepConfig stepConfig,
+        Predicate<Throwable> retryPredicate
+    ) {
+        boolean isEnabled() {
+            return stepConfig != null && stepConfig.retryLimit() > 0;
+        }
+    }
+
     private final Logger logger = Logger.getLogger(PersistenceService.class);
 
     @Inject
@@ -58,6 +88,9 @@ public class PersistenceService<T> implements ReactiveSideEffectService<T>, Para
 
     @Inject
     Vertx vertx;
+
+    @Inject
+    Instance<PipelineConfig> pipelineConfig;
 
     /**
      * Persists the given item using the configured PersistenceProvider and emits the original item.
@@ -129,17 +162,44 @@ public class PersistenceService<T> implements ReactiveSideEffectService<T>, Para
         if (!supportsStreamExecution()) {
             return ReactiveSideEffectService.super.process(input);
         }
-        return DemandDrivenBatchOperator.applyWithOutcome(input, config.batchMaxSize(), this::persistItemBatch);
+        Optional<StreamRetryPolicy> retryPolicy = resolveStreamRetryPolicy();
+        return DemandDrivenBatchOperator.applyWithOutcome(
+            input,
+            config.batchMaxSize(),
+            items -> persistItemBatch(items, retryPolicy));
     }
 
-    private Uni<DemandDrivenBatchOperator.BatchOutcome<T>> persistItemBatch(List<T> items) {
+    private Optional<StreamRetryPolicy> resolveStreamRetryPolicy() {
+        Optional<Configurable> activeStep = StreamStepConfigHolder.current();
+        if (activeStep.isPresent()) {
+            Configurable step = activeStep.get();
+            StepConfig effective = step.effectiveConfig();
+            if (effective != null) {
+                return Optional.of(new StreamRetryPolicy(step.getClass(), effective, step::shouldRetry));
+            }
+        }
+        if (pipelineConfig != null && pipelineConfig.isResolvable()) {
+            StepConfig defaults = pipelineConfig.get().defaults();
+            if (defaults != null) {
+                return Optional.of(
+                    new StreamRetryPolicy(this.getClass(), defaults, DEFAULT_RETRY_CLASSIFIER::shouldRetry));
+            }
+        }
+        return Optional.empty();
+    }
+
+    private Uni<DemandDrivenBatchOperator.BatchOutcome<T>> persistItemBatch(
+        List<T> items,
+        Optional<StreamRetryPolicy> retryPolicy
+    ) {
         if (items.isEmpty()) {
             return Uni.createFrom().item(DemandDrivenBatchOperator.BatchOutcome.success(List.of()));
         }
         if (items.size() == 1) {
             T single = items.getFirst();
-            return process(single).onItem().transform(
-                persisted -> DemandDrivenBatchOperator.BatchOutcome.success(List.of(persisted)));
+            return withStreamRetry(() -> process(single), retryPolicy, false)
+                .onItem().transform(
+                    persisted -> DemandDrivenBatchOperator.BatchOutcome.success(List.of(persisted)));
         }
         if (persistenceManager == null) {
             return Uni.createFrom().failure(new IllegalStateException("PersistenceManager is not available"));
@@ -149,9 +209,8 @@ public class PersistenceService<T> implements ReactiveSideEffectService<T>, Para
             representations.add(toPersistenceRepresentation(item));
         }
         List<Object> immutableReps = List.copyOf(representations);
-        boolean useVertx;
         try {
-            useVertx = shouldUseVertxContext();
+            shouldUseVertxContext();
         } catch (IllegalStateException failure) {
             return Uni.createFrom().failure(failure);
         }
@@ -159,22 +218,22 @@ public class PersistenceService<T> implements ReactiveSideEffectService<T>, Para
         // entities in the chunk; heterogeneous batches execute sequentially without risking replay
         // of already-committed leading items.
         if (!persistenceManager.supportsBatchForAll(immutableReps)) {
-            return persistItemsIndividually(items, List.of());
+            return persistItemsIndividually(items, List.of(), retryPolicy);
         }
-        Uni<List<Object>> batchWrite = !useVertx
-            ? runOnBlockingContext(() -> persistenceManager.persistBatch(immutableReps))
-            : (hasManagedReactiveContext()
-                ? persistenceManager.persistBatch(immutableReps)
-                : runOnVertxContext(() -> persistenceManager.persistBatch(immutableReps)));
+        Uni<List<Object>> batchWrite = withStreamRetry(
+            () -> executeWithProviderContext(() -> persistenceManager.persistBatch(immutableReps)),
+            retryPolicy,
+            true);
         return batchWrite
             .onItem().transform(ignored -> DemandDrivenBatchOperator.BatchOutcome.success(items))
-            .onFailure().recoverWithUni(failure -> handleBatchFailure(items, immutableReps, failure));
+            .onFailure().recoverWithUni(failure -> handleBatchFailure(items, immutableReps, failure, retryPolicy));
     }
 
     private Uni<DemandDrivenBatchOperator.BatchOutcome<T>> handleBatchFailure(
         List<T> items,
         List<Object> representations,
-        Throwable failure
+        Throwable failure,
+        Optional<StreamRetryPolicy> retryPolicy
     ) {
         if (failure instanceof PartialBatchPersistenceException partial) {
             int committedCount = Math.min(partial.committedEntities().size(), items.size());
@@ -186,7 +245,7 @@ public class PersistenceService<T> implements ReactiveSideEffectService<T>, Para
                     DemandDrivenBatchOperator.BatchOutcome.partialFailure(alreadyCommitted, cause));
             }
             List<T> remaining = items.subList(committedCount, items.size());
-            return persistItemsIndividually(remaining, alreadyCommitted);
+            return persistItemsIndividually(remaining, alreadyCommitted, retryPolicy);
         }
         if (isTransientDbError(failure)) {
             logger.error("Transient database error while persisting batch", failure);
@@ -196,11 +255,10 @@ public class PersistenceService<T> implements ReactiveSideEffectService<T>, Para
         if (isDuplicateKeyError(failure) && policy == DuplicateKeyPolicy.UPSERT) {
             logger.debugf("Duplicate key detected in persistence batch of %d items; retrying batch with UPSERT",
                 items.size());
-            Uni<List<Object>> upsertWrite = !shouldUseVertxContext()
-                ? runOnBlockingContext(() -> persistenceManager.persistOrUpdateBatch(representations))
-                : (hasManagedReactiveContext()
-                    ? persistenceManager.persistOrUpdateBatch(representations)
-                    : runOnVertxContext(() -> persistenceManager.persistOrUpdateBatch(representations)));
+            Uni<List<Object>> upsertWrite = withStreamRetry(
+                () -> executeWithProviderContext(() -> persistenceManager.persistOrUpdateBatch(representations)),
+                retryPolicy,
+                true);
             return upsertWrite
                 .onItem().transform(ignored -> DemandDrivenBatchOperator.BatchOutcome.success(items))
                 .onFailure().recoverWithUni(upsertFailure -> {
@@ -212,43 +270,98 @@ public class PersistenceService<T> implements ReactiveSideEffectService<T>, Para
                             return Uni.createFrom().item(
                                 DemandDrivenBatchOperator.BatchOutcome.partialFailure(alreadyCommitted, cause));
                         }
-                        return persistItemsIndividually(items.subList(committedCount, items.size()), alreadyCommitted);
+                        return persistItemsIndividually(
+                            items.subList(committedCount, items.size()), alreadyCommitted, retryPolicy);
                     }
                     return isTransientDbError(upsertFailure)
                         ? Uni.createFrom().failure(upsertFailure)
-                        : persistItemsIndividually(items, List.of());
+                        : persistItemsIndividually(items, List.of(), retryPolicy);
                 });
         }
         logger.debugf("Persistence batch of %d items failed non-transiently; falling back to per-item persistence",
             items.size());
-        return persistItemsIndividually(items, List.of());
+        return persistItemsIndividually(items, List.of(), retryPolicy);
     }
 
     private Uni<DemandDrivenBatchOperator.BatchOutcome<T>> persistItemsIndividually(
         List<T> items,
-        List<T> alreadyCommitted
+        List<T> alreadyCommitted,
+        Optional<StreamRetryPolicy> retryPolicy
     ) {
-        List<T> committed = new ArrayList<>(alreadyCommitted.size() + items.size());
-        committed.addAll(alreadyCommitted);
-        return persistItemAt(items, 0, committed);
+        return Uni.createFrom().deferred(() -> {
+            List<T> committed = new ArrayList<>(alreadyCommitted.size() + items.size());
+            committed.addAll(alreadyCommitted);
+            return persistItemAt(items, 0, committed, retryPolicy);
+        });
     }
 
     private Uni<DemandDrivenBatchOperator.BatchOutcome<T>> persistItemAt(
         List<T> items,
         int index,
-        List<T> committed
+        List<T> committed,
+        Optional<StreamRetryPolicy> retryPolicy
     ) {
         if (index >= items.size()) {
             return Uni.createFrom().item(DemandDrivenBatchOperator.BatchOutcome.success(committed));
         }
         T current = items.get(index);
-        return process(current).onItemOrFailure().transformToUni((persisted, failure) -> {
-            if (failure != null) {
-                return Uni.createFrom().item(
-                    DemandDrivenBatchOperator.BatchOutcome.partialFailure(committed, failure));
+        return withStreamRetry(() -> process(current), retryPolicy, false)
+            .onItemOrFailure().transformToUni((persisted, failure) -> {
+                if (failure != null) {
+                    return Uni.createFrom().item(
+                        DemandDrivenBatchOperator.BatchOutcome.partialFailure(committed, failure));
+                }
+                committed.add(persisted);
+                return persistItemAt(items, index + 1, committed, retryPolicy);
+            });
+    }
+
+    private <R> Uni<R> withStreamRetry(
+        Supplier<Uni<R>> operationSupplier,
+        Optional<StreamRetryPolicy> retryPolicy,
+        boolean transientBatchOnly
+    ) {
+        Uni<R> deferred = Uni.createFrom().deferred(() -> {
+            Uni<R> result = operationSupplier.get();
+            if (result == null) {
+                return Uni.createFrom().failure(new NullPointerException("Persistence operation returned null Uni"));
             }
-            committed.add(persisted);
-            return persistItemAt(items, index + 1, committed);
+            return result;
+        });
+        if (retryPolicy.isEmpty() || !retryPolicy.get().isEnabled()) {
+            return deferred;
+        }
+        StreamRetryPolicy policy = retryPolicy.get();
+        Predicate<Throwable> predicate = failure -> {
+            if (failure == null || failure instanceof PartialBatchPersistenceException) {
+                return false;
+            }
+            if (transientBatchOnly && !isTransientDbError(failure)) {
+                return false;
+            }
+            return policy.retryPredicate().test(failure);
+        };
+        StepConfig stepConfig = policy.stepConfig();
+        return deferred
+            .onFailure(predicate)
+            .invoke(t -> PipelineRetryTelemetry.recordRetry(policy.telemetryStepClass(), t))
+            .onFailure(predicate)
+            .retry()
+            .withBackOff(stepConfig.retryWait(), stepConfig.maxBackoff())
+            .withJitter(stepConfig.jitter() ? 0.5 : 0.0)
+            .atMost(stepConfig.retryLimit());
+    }
+
+    private <R> Uni<R> executeWithProviderContext(Supplier<Uni<R>> operationSupplier) {
+        return Uni.createFrom().deferred(() -> {
+            boolean useVertx = shouldUseVertxContext();
+            boolean providerSafe = persistenceManager.threadSafety() == ThreadSafety.SAFE;
+            if (!useVertx) {
+                return runOnBlockingContext(operationSupplier);
+            }
+            return providerSafe && hasManagedReactiveContext()
+                ? operationSupplier.get()
+                : runOnVertxContext(operationSupplier);
         });
     }
 

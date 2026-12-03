@@ -193,17 +193,16 @@ final class DemandDrivenBatchOperator<T> extends AbstractMulti<T> {
             Objects.requireNonNull(throwable, "throwable must not be null");
             Cancellable toCancel;
             synchronized (lock) {
-                if (cancelled || terminated) {
+                if (cancelled || terminated || deferredFailure != null || failure != null) {
                     return;
                 }
-                if (failure == null) {
-                    failure = throwable;
-                }
+                // Preserve any already-committed items queued in readyToEmit so downstream
+                // observes every committed item before the stream terminates with the failure.
+                deferredFailure = throwable;
                 toCancel = inFlightBatch;
                 inFlightBatch = null;
                 inFlightBatchSize = 0;
                 buffer.clear();
-                readyToEmit.clear();
             }
             if (toCancel != null) {
                 toCancel.cancel();
@@ -316,17 +315,15 @@ final class DemandDrivenBatchOperator<T> extends AbstractMulti<T> {
         private void onBatchFailure(Throwable batchError) {
             Flow.Subscription upstreamToCancel;
             synchronized (lock) {
-                if (cancelled || terminated) {
+                if (cancelled || terminated || deferredFailure != null || failure != null) {
                     return;
                 }
                 inFlightBatch = null;
                 inFlightBatchSize = 0;
-                if (failure == null) {
-                    failure = batchError;
-                }
+                // Emit any previously committed items already queued in readyToEmit before failing.
+                deferredFailure = batchError;
                 upstreamToCancel = upstreamSubscription;
                 buffer.clear();
-                readyToEmit.clear();
             }
             if (upstreamToCancel != null) {
                 upstreamToCancel.cancel();
