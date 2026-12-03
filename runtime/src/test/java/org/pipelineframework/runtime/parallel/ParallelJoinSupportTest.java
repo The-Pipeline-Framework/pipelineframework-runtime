@@ -242,23 +242,30 @@ class ParallelJoinSupportTest {
         QueryStepDescriptor branchQuery = queryDescriptor("read-branch");
         PipelineExecutionContextHolder.set(new PipelineExecutionContext("tenant-ob7", "exec-ob7", 5));
 
-        CountDownLatch arm1Done = new CountDownLatch(1);
+        CompletableFuture<Void> arm1Captured = new CompletableFuture<>();
         List<ParallelJoinSupport.ParallelArm<Lookup, QuerySnap>> arms = List.of(
             new ParallelJoinSupport.ParallelArm<>("spec", in ->
                 querySupport.queryOneToOne(specQuery, in, QuerySnap.class)
-                    .invoke(ignored -> arm1Done.countDown())),
-            new ParallelJoinSupport.ParallelArm<>("branch", in ->
-                Uni.createFrom().deferred(() -> {
-                    // Wait briefly on attempt 1 so arm1 commits its capture before arm2 fails.
-                    if (failArm2.get()) {
-                        try {
-                            arm1Done.await(2, TimeUnit.SECONDS);
-                        } catch (InterruptedException ignored) {
-                            Thread.currentThread().interrupt();
-                        }
-                    }
-                    return querySupport.queryOneToOne(branchQuery, in, QuerySnap.class);
-                })));
+                    .invoke(ignored -> arm1Captured.complete(null))),
+            new ParallelJoinSupport.ParallelArm<>("branch", in -> {
+                if (failArm2.get()) {
+                    // Wait non-blockingly until arm1 returns its captured result, then restore arm2's scope
+                    // before triggering the arm2 failure so cancellation cannot race arm1's capture commit.
+                    ParallelJoinSupport.RuntimeContextSnapshot arm2Snapshot =
+                        ParallelJoinSupport.RuntimeContextSnapshot.capture();
+                    return Uni.createFrom().completionStage(arm1Captured)
+                        .onItem().transformToUni(ignored -> Uni.createFrom().emitter(emitter -> {
+                            ParallelJoinSupport.RuntimeContextSnapshot previous = arm2Snapshot.install();
+                            try {
+                                querySupport.queryOneToOne(branchQuery, in, QuerySnap.class)
+                                    .subscribe().with(emitter::complete, emitter::fail);
+                            } finally {
+                                previous.restore();
+                            }
+                        }));
+                }
+                return querySupport.queryOneToOne(branchQuery, in, QuerySnap.class);
+            }));
 
         // Attempt 1: arm1 captures, arm2 fails -> barrier fails
         IllegalStateException attempt1Failure = assertThrows(IllegalStateException.class, () ->
@@ -283,6 +290,37 @@ class ParallelJoinSupportTest {
         assertEquals(attempt2, attempt3);
         assertEquals(1, arm1Calls.get());
         assertEquals(2, arm2Calls.get());
+    }
+
+    @Test
+    void rejectsDelimiterContainingStepIdsAndArmNamesToPreventNestedScopeCollisions() {
+        assertThrows(IllegalArgumentException.class,
+            () -> new ParallelJoinSupport.ParallelArm<String, String>("left.inner.par.out", v -> Uni.createFrom().item(v)));
+        assertThrows(IllegalArgumentException.class,
+            () -> new ParallelJoinSupport.ParallelArm<String, String>("arm:colon", v -> Uni.createFrom().item(v)));
+
+        List<ParallelJoinSupport.ParallelArm<String, String>> validArms = List.of(
+            new ParallelJoinSupport.ParallelArm<>("left", v -> Uni.createFrom().item(v + "-L")),
+            new ParallelJoinSupport.ParallelArm<>("right", v -> Uni.createFrom().item(v + "-R")));
+        assertThrows(IllegalArgumentException.class,
+            () -> ParallelJoinSupport.combineAll("outer.par.fake", "in", validArms, r -> r));
+        assertThrows(IllegalArgumentException.class,
+            () -> ParallelJoinSupport.combineAll("outer:colon", "in", validArms, r -> r));
+
+        // Nested valid joins produce uniquely decodable scope paths.
+        Map<String, Object> nestedResult = ParallelJoinSupport.combineAll("join", "in", List.of(
+            new ParallelJoinSupport.ParallelArm<>("left", v ->
+                ParallelJoinSupport.combineAll("inner", v, List.of(
+                    new ParallelJoinSupport.ParallelArm<>("out", x ->
+                        Uni.createFrom().item(ParallelArmScopeHolder.get().orElse("missing"))),
+                    new ParallelJoinSupport.ParallelArm<>("other", x ->
+                        Uni.createFrom().item(ParallelArmScopeHolder.get().orElse("missing")))),
+                    r -> r.get("out"))),
+            new ParallelJoinSupport.ParallelArm<>("right", v ->
+                Uni.createFrom().item(ParallelArmScopeHolder.get().orElse("missing")))),
+            r -> r).await().atMost(Duration.ofSeconds(5));
+        assertEquals("join.par.left.inner.par.out", nestedResult.get("left"));
+        assertEquals("join.par.right", nestedResult.get("right"));
     }
 
     private static ParallelJoinSupport.ParallelArm<String, String> armCheckingContext(

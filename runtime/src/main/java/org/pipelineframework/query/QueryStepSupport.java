@@ -133,12 +133,19 @@ public class QueryStepSupport {
     }
 
     public <I, O> Uni<O> queryOneToOne(Uni<QueryStepDescriptor> descriptor, I input, Class<O> outputType) {
-        return descriptor.onItem().transformToUni(resolved -> queryOneToOne(resolved, input, outputType));
+        Optional<PipelineExecutionContext> context = PipelineExecutionContextHolder.get();
+        Optional<String> armScope = ParallelArmScopeHolder.get();
+        return descriptor.onItem().transformToUni(resolved ->
+            queryOneToOneInternal(resolved, input, outputType, context, armScope));
     }
 
     public <I, O> Multi<O> queryOneToMany(Uni<QueryStepDescriptor> descriptor, I input, Class<O> outputType) {
-        return descriptor.onItem()
-            .transformToMulti(resolved -> queryOneToMany(resolved, input, outputType));
+        return Multi.createFrom().deferred(() -> {
+            Optional<PipelineExecutionContext> context = PipelineExecutionContextHolder.get();
+            Optional<String> armScope = ParallelArmScopeHolder.get();
+            return descriptor.onItem().transformToMulti(resolved ->
+                queryOneToManyInternal(resolved, input, outputType, outputType, outputType::cast, context, armScope));
+        });
     }
 
     public <I, O, E> Multi<O> queryOneToMany(
@@ -148,8 +155,14 @@ public class QueryStepSupport {
         Class<E> externalOutputType,
         Mapper<O, E> mapper
     ) {
-        return descriptor.onItem().transformToMulti(resolved -> queryOneToMany(
-            resolved, input, outputType, externalOutputType, mapper));
+        java.util.Objects.requireNonNull(mapper, "mapper must not be null");
+        return Multi.createFrom().deferred(() -> {
+            Optional<PipelineExecutionContext> context = PipelineExecutionContextHolder.get();
+            Optional<String> armScope = ParallelArmScopeHolder.get();
+            return descriptor.onItem().transformToMulti(resolved ->
+                queryOneToManyInternal(resolved, input, outputType, externalOutputType,
+                    mappedRowFunction(outputType, externalOutputType, mapper), context, armScope));
+        });
     }
 
     public <I, O> Multi<O> queryOneToMany(
@@ -157,7 +170,9 @@ public class QueryStepSupport {
         I input,
         Class<O> outputType
     ) {
-        return queryOneToManyInternal(descriptor, input, outputType, outputType, outputType::cast);
+        return Multi.createFrom().deferred(() -> queryOneToManyInternal(
+            descriptor, input, outputType, outputType, outputType::cast,
+            PipelineExecutionContextHolder.get(), ParallelArmScopeHolder.get()));
     }
 
     public <I, O, E> Multi<O> queryOneToMany(
@@ -168,7 +183,18 @@ public class QueryStepSupport {
         Mapper<O, E> mapper
     ) {
         java.util.Objects.requireNonNull(mapper, "mapper must not be null");
-        return queryOneToManyInternal(descriptor, input, outputType, externalOutputType, item -> {
+        return Multi.createFrom().deferred(() -> queryOneToManyInternal(
+            descriptor, input, outputType, externalOutputType,
+            mappedRowFunction(outputType, externalOutputType, mapper),
+            PipelineExecutionContextHolder.get(), ParallelArmScopeHolder.get()));
+    }
+
+    private static <O, E> Function<Object, O> mappedRowFunction(
+        Class<O> outputType,
+        Class<E> externalOutputType,
+        Mapper<O, E> mapper
+    ) {
+        return item -> {
             E external = externalOutputType.cast(item);
             O canonical = mapper.fromExternal(external);
             if (canonical == null) {
@@ -176,7 +202,7 @@ public class QueryStepSupport {
                     "persistence representation mapper returned null for canonical output " + outputType.getName());
             }
             return outputType.cast(canonical);
-        });
+        };
     }
 
     private <I, O, E> Multi<O> queryOneToManyInternal(
@@ -184,53 +210,52 @@ public class QueryStepSupport {
         I input,
         Class<O> outputType,
         Class<E> providerOutputType,
-        Function<Object, O> rowMapper
+        Function<Object, O> rowMapper,
+        Optional<PipelineExecutionContext> context,
+        Optional<String> armScope
     ) {
-        return Multi.createFrom().deferred(() -> {
-            if (descriptor == null || descriptor.nativeSelector().isEmpty()) {
-                return Multi.createFrom().failure(new IllegalArgumentException(
-                    "streaming Query requires a native Query descriptor"));
-            }
-            if (!"ONE_TO_MANY".equalsIgnoreCase(descriptor.cardinality())) {
-                return Multi.createFrom().failure(new IllegalArgumentException(
-                    "streaming Query descriptor must declare ONE_TO_MANY cardinality"));
-            }
-            java.util.Objects.requireNonNull(outputType, "outputType must not be null");
-            java.util.Objects.requireNonNull(providerOutputType, "providerOutputType must not be null");
-            Optional<PipelineExecutionContext> context = PipelineExecutionContextHolder.get();
-            if (context.isEmpty()) {
-                return executeStreamingNative(descriptor, input, providerOutputType, rowMapper);
-            }
-            try {
-                PipelineExecutionContext execution = context.orElseThrow();
-                QueryCaptureStore store = resolveStore();
-                String inputJson = json.writeValueAsString(normalizedKeyInput(input, descriptor.keyFields()));
-                String captureKey = captureKey(execution, descriptor, inputJson);
-                StreamingQueryCaptureRequest request = new StreamingQueryCaptureRequest(
-                    execution.tenantId(),
-                    execution.executionId(),
-                    execution.currentStepIndex(),
-                    descriptor.queryId(),
-                    descriptor.version(),
-                    captureKey,
-                    inputJson,
-                    outputType.getName());
-                return openStreaming(store, request).onItem().transformToMulti(opened -> {
-                    if (opened instanceof StreamingQueryCaptureOpen.Replay replay) {
-                        return Multi.createFrom().publisher(replay.items())
-                            .onItem().transform(item -> decodeStreamingCapture(item, outputType));
-                    }
-                    StreamingQueryCaptureWriter writer =
-                        ((StreamingQueryCaptureOpen.Write) opened).writer();
-                    return captureStreaming(
-                        executeStreamingNative(descriptor, input, providerOutputType, rowMapper),
-                        writer,
-                        outputType);
-                });
-            } catch (Exception failure) {
-                return Multi.createFrom().failure(failure);
-            }
-        });
+        if (descriptor == null || descriptor.nativeSelector().isEmpty()) {
+            return Multi.createFrom().failure(new IllegalArgumentException(
+                "streaming Query requires a native Query descriptor"));
+        }
+        if (!"ONE_TO_MANY".equalsIgnoreCase(descriptor.cardinality())) {
+            return Multi.createFrom().failure(new IllegalArgumentException(
+                "streaming Query descriptor must declare ONE_TO_MANY cardinality"));
+        }
+        java.util.Objects.requireNonNull(outputType, "outputType must not be null");
+        java.util.Objects.requireNonNull(providerOutputType, "providerOutputType must not be null");
+        if (context.isEmpty()) {
+            return executeStreamingNative(descriptor, input, providerOutputType, rowMapper, context, armScope);
+        }
+        try {
+            PipelineExecutionContext execution = context.orElseThrow();
+            QueryCaptureStore store = resolveStore();
+            String inputJson = json.writeValueAsString(normalizedKeyInput(input, descriptor.keyFields()));
+            String captureKey = captureKey(execution, descriptor, inputJson, armScope);
+            StreamingQueryCaptureRequest request = new StreamingQueryCaptureRequest(
+                execution.tenantId(),
+                execution.executionId(),
+                execution.currentStepIndex(),
+                descriptor.queryId(),
+                descriptor.version(),
+                captureKey,
+                inputJson,
+                outputType.getName());
+            return openStreaming(store, request).onItem().transformToMulti(opened -> {
+                if (opened instanceof StreamingQueryCaptureOpen.Replay replay) {
+                    return Multi.createFrom().publisher(replay.items())
+                        .onItem().transform(item -> decodeStreamingCapture(item, outputType));
+                }
+                StreamingQueryCaptureWriter writer =
+                    ((StreamingQueryCaptureOpen.Write) opened).writer();
+                return captureStreaming(
+                    executeStreamingNative(descriptor, input, providerOutputType, rowMapper, context, armScope),
+                    writer,
+                    outputType);
+            });
+        } catch (Exception failure) {
+            return Multi.createFrom().failure(failure);
+        }
     }
 
     /**
@@ -245,8 +270,10 @@ public class QueryStepSupport {
         Class<E> externalOutputType,
         Mapper<O, E> mapper
     ) {
+        Optional<PipelineExecutionContext> context = PipelineExecutionContextHolder.get();
+        Optional<String> armScope = ParallelArmScopeHolder.get();
         return descriptor.onItem().transformToUni(resolved ->
-            queryOneToOne(resolved, input, outputType, externalOutputType, mapper));
+            queryOneToOneInternal(resolved, input, outputType, externalOutputType, mapper, context, armScope));
     }
 
     public <I, O, E> Uni<O> queryOneToOne(
@@ -256,6 +283,20 @@ public class QueryStepSupport {
         Class<E> externalOutputType,
         Mapper<O, E> mapper
     ) {
+        return queryOneToOneInternal(
+            descriptor, input, outputType, externalOutputType, mapper,
+            PipelineExecutionContextHolder.get(), ParallelArmScopeHolder.get());
+    }
+
+    private <I, O, E> Uni<O> queryOneToOneInternal(
+        QueryStepDescriptor descriptor,
+        I input,
+        Class<O> outputType,
+        Class<E> externalOutputType,
+        Mapper<O, E> mapper,
+        Optional<PipelineExecutionContext> context,
+        Optional<String> armScope
+    ) {
         if (descriptor == null || descriptor.nativeSelector().isEmpty()) {
             return Uni.createFrom().failure(new IllegalArgumentException(
                 "mapped Query representations require a native Query descriptor"));
@@ -263,22 +304,22 @@ public class QueryStepSupport {
         java.util.Objects.requireNonNull(outputType, "outputType must not be null");
         java.util.Objects.requireNonNull(externalOutputType, "externalOutputType must not be null");
         java.util.Objects.requireNonNull(mapper, "mapper must not be null");
-        Optional<PipelineExecutionContext> context = PipelineExecutionContextHolder.get();
         if (context.isEmpty()) {
-            return executeMappedNative(descriptor, input, outputType, externalOutputType, mapper, Optional.empty());
+            return executeMappedNative(
+                descriptor, input, outputType, externalOutputType, mapper, Optional.empty(), context, armScope);
         }
         PipelineExecutionContext executionContext = context.orElseThrow();
         try {
             QueryCaptureStore store = resolveStore();
             String inputJson = json.writeValueAsString(normalizedKeyInput(input, descriptor.keyFields()));
-            String captureKey = captureKey(executionContext, descriptor, inputJson);
+            String captureKey = captureKey(executionContext, descriptor, inputJson, armScope);
             return getCaptured(store, captureKey).onItem().transformToUni(existing -> {
                 if (existing.isPresent()) {
                     return replayCaptured(descriptor, existing.orElseThrow(), outputType);
                 }
                 NativeCapture capture = new NativeCapture(store, executionContext, captureKey, inputJson);
                 return executeMappedNative(
-                    descriptor, input, outputType, externalOutputType, mapper, Optional.of(capture));
+                    descriptor, input, outputType, externalOutputType, mapper, Optional.of(capture), context, armScope);
             });
         } catch (Exception failure) {
             return Uni.createFrom().failure(failure);
@@ -286,12 +327,23 @@ public class QueryStepSupport {
     }
 
     public <I, O> Uni<O> queryOneToOne(QueryStepDescriptor descriptor, I input, Class<O> outputType) {
+        return queryOneToOneInternal(
+            descriptor, input, outputType,
+            PipelineExecutionContextHolder.get(), ParallelArmScopeHolder.get());
+    }
+
+    private <I, O> Uni<O> queryOneToOneInternal(
+        QueryStepDescriptor descriptor,
+        I input,
+        Class<O> outputType,
+        Optional<PipelineExecutionContext> context,
+        Optional<String> armScope
+    ) {
         if (descriptor == null) {
             return Uni.createFrom().failure(new IllegalArgumentException("descriptor must not be null"));
         }
-        Optional<PipelineExecutionContext> context = PipelineExecutionContextHolder.get();
         if (context.isEmpty()) {
-            return executeLive(descriptor, input, outputType);
+            return executeLive(descriptor, input, outputType, context, armScope);
         }
         PipelineExecutionContext executionContext = context.orElseThrow();
         QueryCaptureStore store;
@@ -300,7 +352,7 @@ public class QueryStepSupport {
         try {
             store = resolveStore();
             inputJson = json.writeValueAsString(normalizedKeyInput(input, descriptor.keyFields()));
-            captureKey = captureKey(executionContext, descriptor, inputJson);
+            captureKey = captureKey(executionContext, descriptor, inputJson, armScope);
         } catch (Exception ex) {
             return Uni.createFrom().failure(ex);
         }
@@ -310,7 +362,7 @@ public class QueryStepSupport {
                     return replayCaptured(descriptor, existing.get(), outputType);
                 }
                 return executeAndCapture(
-                    descriptor, input, outputType, store, executionContext, captureKey, inputJson);
+                    descriptor, input, outputType, store, executionContext, captureKey, inputJson, armScope);
             });
     }
 
@@ -328,8 +380,9 @@ public class QueryStepSupport {
                 "semantic Query outcomes require a native Query descriptor"));
         }
         Optional<PipelineExecutionContext> context = PipelineExecutionContextHolder.get();
+        Optional<String> armScope = ParallelArmScopeHolder.get();
         if (context.isEmpty()) {
-            return executeNative(descriptor, input, outputType)
+            return executeNative(descriptor, input, outputType, Optional.empty(), context, armScope)
                 .onItem().transformToUni(outcome -> preserveNativeOutcome(
                     descriptor, outputType, outcome, Optional.empty()));
         }
@@ -337,13 +390,13 @@ public class QueryStepSupport {
         try {
             QueryCaptureStore store = resolveStore();
             String inputJson = json.writeValueAsString(normalizedKeyInput(input, descriptor.keyFields()));
-            String captureKey = captureKey(executionContext, descriptor, inputJson);
+            String captureKey = captureKey(executionContext, descriptor, inputJson, armScope);
             return getCaptured(store, captureKey).onItem().transformToUni(existing -> {
                 if (existing.isPresent()) {
                     return replayCapturedOutcome(descriptor, existing.orElseThrow(), outputType);
                 }
                 NativeCapture capture = new NativeCapture(store, executionContext, captureKey, inputJson);
-                return executeNative(descriptor, input, outputType)
+                return executeNative(descriptor, input, outputType, Optional.empty(), context, armScope)
                     .onItem().transformToUni(outcome -> preserveNativeOutcome(
                         descriptor, outputType, outcome, Optional.of(capture)));
             });
@@ -352,9 +405,15 @@ public class QueryStepSupport {
         }
     }
 
-    private <I, O> Uni<O> executeLive(QueryStepDescriptor descriptor, I input, Class<O> outputType) {
+    private <I, O> Uni<O> executeLive(
+        QueryStepDescriptor descriptor,
+        I input,
+        Class<O> outputType,
+        Optional<PipelineExecutionContext> executionContext,
+        Optional<String> armScope
+    ) {
         if (descriptor.nativeSelector().isPresent()) {
-            return executeNative(descriptor, input, outputType)
+            return executeNative(descriptor, input, outputType, Optional.empty(), executionContext, armScope)
                 .onItem().transformToUni(outcome -> applyNativeOutcome(
                     descriptor, outputType, outcome, Optional.empty()));
         }
@@ -372,7 +431,9 @@ public class QueryStepSupport {
         Class<O> outputType,
         Class<E> externalOutputType,
         Mapper<O, E> mapper,
-        Optional<NativeCapture> capture
+        Optional<NativeCapture> capture,
+        Optional<PipelineExecutionContext> executionContext,
+        Optional<String> armScope
     ) {
         AtomicBoolean mappedWithinProvider = new AtomicBoolean();
         Function<E, O> localResultMapper = external -> {
@@ -385,7 +446,8 @@ public class QueryStepSupport {
             mappedWithinProvider.set(true);
             return result;
         };
-        return executeNative(descriptor, input, externalOutputType, Optional.of(localResultMapper))
+        return executeNative(
+            descriptor, input, externalOutputType, Optional.of(localResultMapper), executionContext, armScope)
             .onItem().transformToUni(outcome -> {
                 QueryOutcome<Object> canonicalOutcome = mappedWithinProvider.get()
                     ? outcome
@@ -432,11 +494,13 @@ public class QueryStepSupport {
         QueryCaptureStore store,
         PipelineExecutionContext executionContext,
         String captureKey,
-        String inputJson
+        String inputJson,
+        Optional<String> armScope
     ) {
         if (descriptor.nativeSelector().isPresent()) {
             NativeCapture capture = new NativeCapture(store, executionContext, captureKey, inputJson);
-            return executeNative(descriptor, input, outputType)
+            return executeNative(
+                descriptor, input, outputType, Optional.empty(), Optional.of(executionContext), armScope)
                 .onItem().transformToUni(outcome -> applyNativeOutcome(
                     descriptor, outputType, outcome, Optional.of(capture)));
         }
@@ -454,17 +518,10 @@ public class QueryStepSupport {
     private <I, O> Uni<QueryOutcome<Object>> executeNative(
         QueryStepDescriptor descriptor,
         I input,
-        Class<O> outputType
-    ) {
-        return executeNative(descriptor, input, outputType, Optional.empty());
-    }
-
-    @SuppressWarnings({"rawtypes", "unchecked"})
-    private <I, O> Uni<QueryOutcome<Object>> executeNative(
-        QueryStepDescriptor descriptor,
-        I input,
         Class<O> outputType,
-        Optional<Function<O, ?>> localResultMapper
+        Optional<Function<O, ?>> localResultMapper,
+        Optional<PipelineExecutionContext> executionContext,
+        Optional<String> armScope
     ) {
         NativeQuerySelector selector = descriptor.nativeSelector().orElseThrow();
         ConnectorBindingRegistry bindings;
@@ -486,7 +543,7 @@ public class QueryStepSupport {
                         : zeroConfiguration(selector, configuration);
                     return invokeNative(
                         descriptor, selector, operation, input, boundConfiguration, outputType,
-                        localResultMapper, bindings);
+                        localResultMapper, bindings, executionContext, armScope);
                 } catch (RuntimeException failure) {
                     return Uni.createFrom().failure(failure);
                 }
@@ -510,7 +567,9 @@ public class QueryStepSupport {
         QueryStepDescriptor descriptor,
         I input,
         Class<?> providerOutputType,
-        Function<Object, O> rowMapper
+        Function<Object, O> rowMapper,
+        Optional<PipelineExecutionContext> executionContext,
+        Optional<String> armScope
     ) {
         NativeQuerySelector selector = descriptor.nativeSelector().orElseThrow();
         ConnectorBindingRegistry bindings;
@@ -537,7 +596,7 @@ public class QueryStepSupport {
                             input,
                             boundConfiguration,
                             providerOutputType,
-                            connectorExecutionContext(descriptor, selector),
+                            connectorExecutionContext(descriptor, selector, executionContext, armScope),
                             Optional.of(bindings::materialize),
                             Optional.empty())));
                     return Multi.createFrom().publisher(publisher)
@@ -558,14 +617,16 @@ public class QueryStepSupport {
         Object boundConfiguration,
         Class<O> outputType,
         Optional<Function<O, ?>> localResultMapper,
-        ConnectorBindingRegistry bindings
+        ConnectorBindingRegistry bindings,
+        Optional<PipelineExecutionContext> executionContext,
+        Optional<String> armScope
     ) {
         CompletionStage<QueryOutcome<Object>> stage = invocationCoordinator.invoke(selector.binding(), operation, () ->
             operation.query(new QueryInvocation<>(
                 input,
                 boundConfiguration,
                 outputType,
-                connectorExecutionContext(descriptor, selector),
+                connectorExecutionContext(descriptor, selector, executionContext, armScope),
                 Optional.of(bindings::materialize),
                 localResultMapper)));
         return Uni.createFrom().completionStage(stage)
@@ -1028,8 +1089,13 @@ public class QueryStepSupport {
         return node;
     }
 
-    private String captureKey(PipelineExecutionContext context, QueryStepDescriptor descriptor, String inputJson) {
-        String armScopeSuffix = ParallelArmScopeHolder.get()
+    private String captureKey(
+        PipelineExecutionContext context,
+        QueryStepDescriptor descriptor,
+        String inputJson,
+        Optional<String> armScope
+    ) {
+        String armScopeSuffix = armScope
             .map(scope -> ":" + scope)
             .orElse("");
         String basis = context.tenantId()
@@ -1054,10 +1120,11 @@ public class QueryStepSupport {
 
     private static ConnectorExecutionContext connectorExecutionContext(
         QueryStepDescriptor descriptor,
-        NativeQuerySelector selector
+        NativeQuerySelector selector,
+        Optional<PipelineExecutionContext> context,
+        Optional<String> armScope
     ) {
-        Optional<PipelineExecutionContext> context = PipelineExecutionContextHolder.get();
-        String scopedStepId = ParallelArmScopeHolder.get()
+        String scopedStepId = armScope
             .map(scope -> descriptor.stepId() + ":" + scope)
             .orElseGet(descriptor::stepId);
         org.pipelineframework.connector.ConnectorInvocationTarget target =

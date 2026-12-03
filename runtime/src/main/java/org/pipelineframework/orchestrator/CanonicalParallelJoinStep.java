@@ -21,11 +21,14 @@ import java.util.ArrayList;
 import java.util.List;
 import java.util.Objects;
 import java.util.Optional;
+import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.concurrent.atomic.AtomicReference;
 
 import tools.jackson.databind.JsonNode;
 import tools.jackson.databind.ObjectMapper;
 import tools.jackson.databind.node.ObjectNode;
 import io.smallrye.mutiny.Uni;
+import io.smallrye.mutiny.subscription.Cancellable;
 import org.pipelineframework.config.parallel.ParallelForkJoinContract;
 import org.pipelineframework.runtime.parallel.ParallelJoinSupport;
 import org.pipelineframework.step.ConfigurableStep;
@@ -181,19 +184,55 @@ public final class CanonicalParallelJoinStep extends ConfigurableStep
 
     private static Uni<TypedDurablePayload> executeArmChain(BoundArm arm, TypedDurablePayload input) {
         // Capture the arm-scoped context installed by ParallelJoinSupport so subsequent steps
-        // in a multi-step arm keep the exact arm scope even after asynchronous thread hops.
+        // in a multi-step arm keep the exact arm scope through both invocation and initial
+        // subscription even after asynchronous thread hops.
         ParallelJoinSupport.RuntimeContextSnapshot armSnapshot = ParallelJoinSupport.RuntimeContextSnapshot.capture();
         Uni<TypedDurablePayload> flow = Uni.createFrom().item(input);
         for (StepOneToOne<TypedDurablePayload, TypedDurablePayload> step : arm.steps()) {
-            flow = flow.onItem().transformToUni(value -> {
-                ParallelJoinSupport.RuntimeContextSnapshot previous = armSnapshot.install();
-                try {
-                    return step.applyOneToOne(value);
-                } finally {
-                    previous.restore();
-                }
-            });
+            flow = flow.onItem().transformToUni(value -> runStepWithArmSnapshot(step, value, armSnapshot));
         }
         return flow;
+    }
+
+    private static Uni<TypedDurablePayload> runStepWithArmSnapshot(
+        StepOneToOne<TypedDurablePayload, TypedDurablePayload> step,
+        TypedDurablePayload value,
+        ParallelJoinSupport.RuntimeContextSnapshot armSnapshot
+    ) {
+        return Uni.createFrom().emitter(emitter -> {
+            AtomicBoolean terminated = new AtomicBoolean(false);
+            AtomicReference<Cancellable> subscription = new AtomicReference<>();
+            emitter.onTermination(() -> {
+                terminated.set(true);
+                Cancellable active = subscription.getAndSet(null);
+                if (active != null) {
+                    active.cancel();
+                }
+            });
+            ParallelJoinSupport.RuntimeContextSnapshot previous = armSnapshot.install();
+            try {
+                Uni<TypedDurablePayload> produced = Objects.requireNonNull(
+                    step.applyOneToOne(value),
+                    () -> "Parallel arm step returned null Uni");
+                Cancellable cancellable = produced.subscribe().with(
+                    emitter::complete,
+                    emitter::fail);
+                if (terminated.get()) {
+                    cancellable.cancel();
+                } else {
+                    subscription.set(cancellable);
+                    if (terminated.get()) {
+                        Cancellable late = subscription.getAndSet(null);
+                        if (late != null) {
+                            late.cancel();
+                        }
+                    }
+                }
+            } catch (Throwable failure) {
+                emitter.fail(failure);
+            } finally {
+                previous.restore();
+            }
+        });
     }
 }

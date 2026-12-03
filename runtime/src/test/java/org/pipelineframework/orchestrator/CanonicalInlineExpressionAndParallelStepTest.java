@@ -239,6 +239,84 @@ class CanonicalInlineExpressionAndParallelStepTest {
         assertEquals("ORD-7", root.get("right").get("reason").textValue());
     }
 
+    @Test
+    void preservesArmScopeThroughAsyncThreadHopAndDeferredSecondStepSubscription() throws Exception {
+        Map<String, Map<String, Object>> canonicalTypes = sampleCanonicalTypes();
+        CanonicalTypeCatalogue catalogue = CanonicalTypeCatalogue.fromCanonicalTypes(canonicalTypes);
+
+        ParallelForkJoinContract parContract = ParallelForkJoinContract.of(
+            "GatherAsync",
+            "OrderIn",
+            "ParallelOrderViews",
+            false,
+            List.of(
+                new ParallelArmContract("left", "gather-async.par.left", "OrderIn", "Approved",
+                    List.of(Map.of("name", "AsyncLeft"))),
+                new ParallelArmContract("right", "gather-async.par.right", "OrderIn", "Rejected",
+                    List.of(Map.of("name", "SyncRight")))));
+
+        java.util.concurrent.atomic.AtomicReference<Optional<String>> observedArmScopeOnDeferredStep2 =
+            new java.util.concurrent.atomic.AtomicReference<>(Optional.empty());
+        java.util.concurrent.atomic.AtomicReference<Optional<org.pipelineframework.execution.PipelineExecutionContext>> observedExecOnDeferredStep2 =
+            new java.util.concurrent.atomic.AtomicReference<>(Optional.empty());
+
+        org.pipelineframework.step.StepOneToOne<TypedDurablePayload, TypedDurablePayload> asyncStep1 = stepOf(value ->
+            io.smallrye.mutiny.Uni.createFrom().completionStage(
+                java.util.concurrent.CompletableFuture.supplyAsync(() -> {
+                    // Simulate completing on a thread that has NO TPF thread-local context installed.
+                    org.pipelineframework.runtime.parallel.ParallelArmScopeHolder.clear();
+                    org.pipelineframework.execution.PipelineExecutionContextHolder.clear();
+                    return value;
+                })));
+        org.pipelineframework.step.StepOneToOne<TypedDurablePayload, TypedDurablePayload> deferredStep2 = stepOf(value ->
+            io.smallrye.mutiny.Uni.createFrom().deferred(() -> {
+                observedArmScopeOnDeferredStep2.set(org.pipelineframework.runtime.parallel.ParallelArmScopeHolder.get());
+                observedExecOnDeferredStep2.set(org.pipelineframework.execution.PipelineExecutionContextHolder.get());
+                return io.smallrye.mutiny.Uni.createFrom().item(
+                    payload("Approved", "fp-Approved", "cat-fp-1", "{\"orderId\":\"ord-async\"}"));
+            }));
+        org.pipelineframework.step.StepOneToOne<TypedDurablePayload, TypedDurablePayload> rightStep = stepOf(value ->
+            io.smallrye.mutiny.Uni.createFrom().item(
+                payload("Rejected", "fp-Rejected", "cat-fp-1", "{\"orderId\":\"ord-async\",\"reason\":\"ok\"}")));
+
+        CanonicalParallelJoinStep parStep = new CanonicalParallelJoinStep(
+            new CanonicalParallelJoinStep.Spec(
+                "gather-async", 0, parContract, "fp-OrderIn", "fp-ParallelOrderViews", "cat-fp-1", catalogue,
+                List.of(
+                    new CanonicalParallelJoinStep.BoundArm("left", List.of(asyncStep1, deferredStep2)),
+                    new CanonicalParallelJoinStep.BoundArm("right", List.of(rightStep)))));
+
+        org.pipelineframework.execution.PipelineExecutionContext execCtx =
+            new org.pipelineframework.execution.PipelineExecutionContext("tenant-async", "exec-async", 3);
+        org.pipelineframework.execution.PipelineExecutionContextHolder.set(execCtx);
+        try {
+            TypedDurablePayload input = payload("OrderIn", "fp-OrderIn", "cat-fp-1",
+                "{\"orderId\":\"ord-async\",\"total\":12.50,\"qty\":5,\"bigId\":42,\"nullableRef\":null}");
+            TypedDurablePayload joined = parStep.applyOneToOne(input).await().atMost(Duration.ofSeconds(5));
+            assertEquals("ParallelOrderViews", joined.canonicalTypeId());
+            assertEquals(Optional.of("gather-async.par.left"), observedArmScopeOnDeferredStep2.get(),
+                "Deferred step 2 must observe arm scope even after step 1 completes on an unrelated thread");
+            assertEquals(Optional.of(execCtx), observedExecOnDeferredStep2.get(),
+                "Deferred step 2 must observe execution context even after step 1 completes on an unrelated thread");
+        } finally {
+            org.pipelineframework.execution.PipelineExecutionContextHolder.clear();
+            org.pipelineframework.runtime.parallel.ParallelArmScopeHolder.clear();
+        }
+    }
+
+    private static org.pipelineframework.step.StepOneToOne<TypedDurablePayload, TypedDurablePayload> stepOf(
+        java.util.function.Function<TypedDurablePayload, io.smallrye.mutiny.Uni<TypedDurablePayload>> fn
+    ) {
+        class LambdaStep extends org.pipelineframework.step.ConfigurableStep
+            implements org.pipelineframework.step.StepOneToOne<TypedDurablePayload, TypedDurablePayload> {
+            @Override
+            public io.smallrye.mutiny.Uni<TypedDurablePayload> applyOneToOne(TypedDurablePayload in) {
+                return fn.apply(in);
+            }
+        }
+        return new LambdaStep();
+    }
+
     private static TypedDurablePayload payload(String typeId, String fp, String catalogFp, String json) {
         return new TypedDurablePayload(
             typeId, fp, catalogFp,

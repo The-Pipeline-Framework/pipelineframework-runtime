@@ -28,6 +28,7 @@ import java.util.Set;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicReference;
 import java.util.function.Function;
+import java.util.regex.Pattern;
 
 import io.smallrye.mutiny.Uni;
 import io.smallrye.mutiny.infrastructure.Infrastructure;
@@ -60,13 +61,34 @@ import org.pipelineframework.telemetry.PipelineRunContextHolder;
  */
 public final class ParallelJoinSupport {
 
+    /**
+     * Delimiter-safe identifier segment for {@code parentStepId} and {@code armName}.
+     * Disallowing {@code '.'} and {@code ':'} guarantees that flat and nested arm scopes
+     * ({@code <parentStepId>.par.<armName>} and {@code <outer>.<inner>.par.<armName>})
+     * are uniquely decodable and cannot collide.
+     */
+    private static final Pattern SAFE_SCOPE_SEGMENT = Pattern.compile("[A-Za-z0-9_-]+");
+
     private ParallelJoinSupport() {
+    }
+
+    private static String requireScopeSegment(String value, String fieldName) {
+        if (value == null || value.isBlank()) {
+            throw new IllegalArgumentException(fieldName + " must not be blank");
+        }
+        String trimmed = value.trim();
+        if (!SAFE_SCOPE_SEGMENT.matcher(trimmed).matches()) {
+            throw new IllegalArgumentException(
+                fieldName + " '" + trimmed + "' must contain only ASCII letters, digits, '_' or '-' "
+                    + "(delimiters '.' and ':' are reserved for parallel scope encoding)");
+        }
+        return trimmed;
     }
 
     /**
      * Declarative specification of one named unary arm in a {@code .par} fork-join step.
      *
-     * @param armName unique non-blank arm identifier
+     * @param armName unique non-blank delimiter-safe arm identifier
      * @param executor reactive arm function receiving the shared fork input
      * @param <I> shared input type
      * @param <O> arm output type
@@ -76,10 +98,7 @@ public final class ParallelJoinSupport {
         Function<I, Uni<O>> executor
     ) {
         public ParallelArm {
-            if (armName == null || armName.isBlank()) {
-                throw new IllegalArgumentException("armName must not be blank");
-            }
-            armName = armName.trim();
+            armName = requireScopeSegment(armName, "armName");
             Objects.requireNonNull(executor, "executor must not be null");
         }
     }
@@ -194,25 +213,22 @@ public final class ParallelJoinSupport {
         List<? extends ParallelArm<I, ?>> arms,
         Function<Map<String, Object>, O> combiner
     ) {
-        if (parentStepId == null || parentStepId.isBlank()) {
-            throw new IllegalArgumentException("parentStepId must not be blank");
-        }
+        String trimmedStepId = requireScopeSegment(parentStepId, "parentStepId");
         Objects.requireNonNull(arms, "arms must not be null");
         Objects.requireNonNull(combiner, "combiner must not be null");
         if (arms.size() < 2) {
             throw new IllegalArgumentException(
-                "Parallel fork-join '" + parentStepId + "' requires at least 2 arms");
+                "Parallel fork-join '" + trimmedStepId + "' requires at least 2 arms");
         }
         Set<String> seen = new LinkedHashSet<>();
         for (ParallelArm<I, ?> arm : arms) {
             Objects.requireNonNull(arm, "arm must not be null");
             if (!seen.add(arm.armName())) {
                 throw new IllegalArgumentException(
-                    "Duplicate parallel arm name '" + arm.armName() + "' in step '" + parentStepId + "'");
+                    "Duplicate parallel arm name '" + arm.armName() + "' in step '" + trimmedStepId + "'");
             }
         }
         List<ParallelArm<I, ?>> orderedArms = List.copyOf(arms);
-        String trimmedStepId = parentStepId.trim();
 
         return Uni.createFrom().deferred(() -> {
             RuntimeContextSnapshot parentSnapshot = RuntimeContextSnapshot.capture();
