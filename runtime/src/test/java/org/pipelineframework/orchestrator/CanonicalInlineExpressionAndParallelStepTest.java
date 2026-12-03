@@ -260,14 +260,17 @@ class CanonicalInlineExpressionAndParallelStepTest {
         java.util.concurrent.atomic.AtomicReference<Optional<org.pipelineframework.execution.PipelineExecutionContext>> observedExecOnDeferredStep2 =
             new java.util.concurrent.atomic.AtomicReference<>(Optional.empty());
 
+        java.util.concurrent.ExecutorService asyncExecutor = java.util.concurrent.Executors.newSingleThreadExecutor(
+            runnable -> new Thread(runnable, "tpf-test-async-arm"));
         org.pipelineframework.step.StepOneToOne<TypedDurablePayload, TypedDurablePayload> asyncStep1 = stepOf(value ->
             io.smallrye.mutiny.Uni.createFrom().completionStage(
                 java.util.concurrent.CompletableFuture.supplyAsync(() -> {
-                    // Simulate completing on a thread that has NO TPF thread-local context installed.
+                    // Simulate completing on a separate thread with no TPF thread-local context installed,
+                    // avoiding ForkJoinPool.commonPool() whose workers can retain Quarkus test TCCLs.
                     org.pipelineframework.runtime.parallel.ParallelArmScopeHolder.clear();
                     org.pipelineframework.execution.PipelineExecutionContextHolder.clear();
                     return value;
-                })));
+                }, asyncExecutor)));
         org.pipelineframework.step.StepOneToOne<TypedDurablePayload, TypedDurablePayload> deferredStep2 = stepOf(value ->
             io.smallrye.mutiny.Uni.createFrom().deferred(() -> {
                 observedArmScopeOnDeferredStep2.set(org.pipelineframework.runtime.parallel.ParallelArmScopeHolder.get());
@@ -299,6 +302,7 @@ class CanonicalInlineExpressionAndParallelStepTest {
             assertEquals(Optional.of(execCtx), observedExecOnDeferredStep2.get(),
                 "Deferred step 2 must observe execution context even after step 1 completes on an unrelated thread");
         } finally {
+            asyncExecutor.shutdownNow();
             org.pipelineframework.execution.PipelineExecutionContextHolder.clear();
             org.pipelineframework.runtime.parallel.ParallelArmScopeHolder.clear();
         }

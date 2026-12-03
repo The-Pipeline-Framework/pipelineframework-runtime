@@ -314,6 +314,8 @@ class NativeQueryOperationTest {
 
     @Test
     void preservesManagedExecutionContextAndArmScopeAfterAsyncCaptureMissOnUnrelatedThread() {
+        java.util.concurrent.ExecutorService asyncExecutor = java.util.concurrent.Executors.newSingleThreadExecutor(
+            runnable -> new Thread(runnable, "tpf-test-async-store"));
         QueryCaptureStore asyncStore = new InMemoryQueryCaptureStore() {
             @Override
             public CompletionStage<Optional<QueryCaptureRecord>> get(String captureKey) {
@@ -321,7 +323,7 @@ class NativeQueryOperationTest {
                     PipelineExecutionContextHolder.clear();
                     org.pipelineframework.runtime.parallel.ParallelArmScopeHolder.clear();
                     return super.get(captureKey).toCompletableFuture().join();
-                });
+                }, asyncExecutor);
             }
         };
         FakeQueryOperation asyncOp = new FakeQueryOperation();
@@ -351,6 +353,7 @@ class NativeQueryOperationTest {
             assertEquals(Optional.of("LoadCustomer"), asyncOp.executionContext.stepId(),
                 "Sequential call outside any arm must keep unscoped stepId");
         } finally {
+            asyncExecutor.shutdownNow();
             PipelineExecutionContextHolder.clear();
             org.pipelineframework.runtime.parallel.ParallelArmScopeHolder.clear();
         }
