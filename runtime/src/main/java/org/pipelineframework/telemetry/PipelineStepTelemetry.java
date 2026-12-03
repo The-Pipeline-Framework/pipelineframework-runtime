@@ -96,9 +96,27 @@ public final class PipelineStepTelemetry {
             Optional.ofNullable(current.beginReplayStep(stepClass, context, perItemOperation, inputItem)))));
     }
 
+    public ReplayScope beginReplayStep(
+        Class<?> stepClass, String stepKey, boolean perItemOperation, Object inputItem
+    ) {
+        if (isDefaultStepKey(stepClass, stepKey)) {
+            return beginReplayStep(stepClass, perItemOperation, inputItem);
+        }
+        return new ReplayScope(telemetry.flatMap(current -> runContext.flatMap(context ->
+            Optional.ofNullable(current.beginReplayStep(stepClass, stepKey, context, perItemOperation, inputItem)))));
+    }
+
     public ReplayScope beginPendingReplayStep(Class<?> stepClass, boolean perItemOperation) {
         return new ReplayScope(telemetry.flatMap(current -> runContext.flatMap(context ->
             Optional.ofNullable(current.beginPendingReplayStep(stepClass, context, perItemOperation)))));
+    }
+
+    public ReplayScope beginPendingReplayStep(Class<?> stepClass, String stepKey, boolean perItemOperation) {
+        if (isDefaultStepKey(stepClass, stepKey)) {
+            return beginPendingReplayStep(stepClass, perItemOperation);
+        }
+        return new ReplayScope(telemetry.flatMap(current -> runContext.flatMap(context ->
+            Optional.ofNullable(current.beginPendingReplayStep(stepClass, stepKey, context, perItemOperation)))));
     }
 
     public <T> Uni<T> recordInput(ReplayScope scope, Uni<T> input) {
@@ -137,6 +155,21 @@ public final class PipelineStepTelemetry {
             current.recordReplaySkip(stepClass, context, inputItem, acceptedTypes, variantIdentity)));
     }
 
+    public void recordSkip(
+        Class<?> stepClass,
+        String stepKey,
+        Object inputItem,
+        List<String> acceptedTypes,
+        Optional<BranchVariantIdentity> variantIdentity
+    ) {
+        if (isDefaultStepKey(stepClass, stepKey)) {
+            recordSkip(stepClass, inputItem, acceptedTypes, variantIdentity);
+            return;
+        }
+        telemetry.ifPresent(current -> runContext.ifPresent(context ->
+            current.recordReplaySkip(stepClass, stepKey, context, inputItem, acceptedTypes, variantIdentity)));
+    }
+
     public <T> Uni<T> instrument(Class<?> stepClass, Uni<T> result, boolean perItemOperation, ReplayScope scope) {
         if (telemetry.isEmpty() || runContext.isEmpty()) {
             return result;
@@ -148,6 +181,22 @@ public final class PipelineStepTelemetry {
             .orElseGet(() -> current.instrumentStepUni(stepClass, result, context, perItemOperation));
     }
 
+    public <T> Uni<T> instrument(
+        Class<?> stepClass, String stepKey, Uni<T> result, boolean perItemOperation, ReplayScope scope
+    ) {
+        if (isDefaultStepKey(stepClass, stepKey)) {
+            return instrument(stepClass, result, perItemOperation, scope);
+        }
+        if (telemetry.isEmpty() || runContext.isEmpty()) {
+            return result;
+        }
+        Seam current = telemetry.orElseThrow();
+        Object context = runContext.orElseThrow();
+        return scope.value
+            .map(replayScope -> current.instrumentStepUni(stepClass, stepKey, result, context, perItemOperation, replayScope))
+            .orElseGet(() -> current.instrumentStepUni(stepClass, stepKey, result, context, perItemOperation));
+    }
+
     public <T> Multi<T> instrument(Class<?> stepClass, Multi<T> result, boolean perItemOperation, ReplayScope scope) {
         if (telemetry.isEmpty() || runContext.isEmpty()) {
             return result;
@@ -157,6 +206,29 @@ public final class PipelineStepTelemetry {
         return scope.value
             .map(replayScope -> current.instrumentStepMulti(stepClass, result, context, perItemOperation, replayScope))
             .orElseGet(() -> current.instrumentStepMulti(stepClass, result, context, perItemOperation));
+    }
+
+    public <T> Multi<T> instrument(
+        Class<?> stepClass, String stepKey, Multi<T> result, boolean perItemOperation, ReplayScope scope
+    ) {
+        if (isDefaultStepKey(stepClass, stepKey)) {
+            return instrument(stepClass, result, perItemOperation, scope);
+        }
+        if (telemetry.isEmpty() || runContext.isEmpty()) {
+            return result;
+        }
+        Seam current = telemetry.orElseThrow();
+        Object context = runContext.orElseThrow();
+        return scope.value
+            .map(replayScope -> current.instrumentStepMulti(stepClass, stepKey, result, context, perItemOperation, replayScope))
+            .orElseGet(() -> current.instrumentStepMulti(stepClass, stepKey, result, context, perItemOperation));
+    }
+
+    private static boolean isDefaultStepKey(Class<?> stepClass, String stepKey) {
+        if (stepKey == null || stepKey.isBlank()) {
+            return true;
+        }
+        return stepKey.equals(TelemetryStepIdentity.resolveClassKey(stepClass));
     }
 
     public static final class ReplayScope {
@@ -179,20 +251,48 @@ public final class PipelineStepTelemetry {
         <T> Multi<T> instrumentItemProduced(Class<?> stepClass, Multi<T> output);
         ExecutionReplayTracker.StepExecutionScope beginReplayStep(
             Class<?> stepClass, Object context, boolean perItemOperation, Object inputItem);
+        default ExecutionReplayTracker.StepExecutionScope beginReplayStep(
+            Class<?> stepClass, String stepKey, Object context, boolean perItemOperation, Object inputItem) {
+            return beginReplayStep(stepClass, context, perItemOperation, inputItem);
+        }
         ExecutionReplayTracker.StepExecutionScope beginPendingReplayStep(
             Class<?> stepClass, Object context, boolean perItemOperation);
+        default ExecutionReplayTracker.StepExecutionScope beginPendingReplayStep(
+            Class<?> stepClass, String stepKey, Object context, boolean perItemOperation) {
+            return beginPendingReplayStep(stepClass, context, perItemOperation);
+        }
         void recordReplayInput(ExecutionReplayTracker.StepExecutionScope scope, Object inputItem);
         void recordReplayOutput(ExecutionReplayTracker.StepExecutionScope scope, Object outputItem);
         void recordReplayCacheHit(Object scope);
         void recordReplaySkip(Class<?> stepClass, Object context, Object inputItem,
                               List<String> acceptedTypes, Optional<BranchVariantIdentity> variantIdentity);
+        default void recordReplaySkip(Class<?> stepClass, String stepKey, Object context, Object inputItem,
+                                      List<String> acceptedTypes, Optional<BranchVariantIdentity> variantIdentity) {
+            recordReplaySkip(stepClass, context, inputItem, acceptedTypes, variantIdentity);
+        }
         <T> Uni<T> instrumentStepUni(Class<?> stepClass, Uni<T> result, Object context,
                                      boolean perItemOperation, ExecutionReplayTracker.StepExecutionScope scope);
+        default <T> Uni<T> instrumentStepUni(Class<?> stepClass, String stepKey, Uni<T> result, Object context,
+                                             boolean perItemOperation, ExecutionReplayTracker.StepExecutionScope scope) {
+            return instrumentStepUni(stepClass, result, context, perItemOperation, scope);
+        }
         <T> Uni<T> instrumentStepUni(Class<?> stepClass, Uni<T> result, Object context,
                                      boolean perItemOperation);
+        default <T> Uni<T> instrumentStepUni(Class<?> stepClass, String stepKey, Uni<T> result, Object context,
+                                             boolean perItemOperation) {
+            return instrumentStepUni(stepClass, result, context, perItemOperation);
+        }
         <T> Multi<T> instrumentStepMulti(Class<?> stepClass, Multi<T> result, Object context,
                                          boolean perItemOperation, ExecutionReplayTracker.StepExecutionScope scope);
+        default <T> Multi<T> instrumentStepMulti(Class<?> stepClass, String stepKey, Multi<T> result, Object context,
+                                                 boolean perItemOperation, ExecutionReplayTracker.StepExecutionScope scope) {
+            return instrumentStepMulti(stepClass, result, context, perItemOperation, scope);
+        }
         <T> Multi<T> instrumentStepMulti(Class<?> stepClass, Multi<T> result, Object context,
                                          boolean perItemOperation);
+        default <T> Multi<T> instrumentStepMulti(Class<?> stepClass, String stepKey, Multi<T> result, Object context,
+                                                 boolean perItemOperation) {
+            return instrumentStepMulti(stepClass, result, context, perItemOperation);
+        }
     }
 }

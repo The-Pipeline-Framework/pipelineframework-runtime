@@ -384,6 +384,12 @@ public class PipelineTelemetryRuntime implements PipelineRunTelemetry, PipelineS
         return beginReplayStep(stepClass, runContext(context), perItemOperation, inputItem);
     }
 
+    @Override
+    public ExecutionReplayTracker.StepExecutionScope beginReplayStep(
+        Class<?> stepClass, String stepKey, Object context, boolean perItemOperation, Object inputItem) {
+        return replay.beginStep(stepKey, runContext(context), perItemOperation, inputItem);
+    }
+
     public ExecutionReplayTracker.StepExecutionScope beginPendingReplayStep(
         Class<?> stepClass,
         PipelineRunContext runContext,
@@ -395,6 +401,12 @@ public class PipelineTelemetryRuntime implements PipelineRunTelemetry, PipelineS
     public ExecutionReplayTracker.StepExecutionScope beginPendingReplayStep(
         Class<?> stepClass, Object context, boolean perItemOperation) {
         return beginPendingReplayStep(stepClass, runContext(context), perItemOperation);
+    }
+
+    @Override
+    public ExecutionReplayTracker.StepExecutionScope beginPendingReplayStep(
+        Class<?> stepClass, String stepKey, Object context, boolean perItemOperation) {
+        return replay.beginPendingStep(stepKey, runContext(context), perItemOperation);
     }
 
     public void recordReplayInput(ExecutionReplayTracker.StepExecutionScope scope, Object inputItem) {
@@ -422,6 +434,13 @@ public class PipelineTelemetryRuntime implements PipelineRunTelemetry, PipelineS
     }
 
     @Override
+    public void recordReplaySkip(
+        Class<?> stepClass, String stepKey, Object context, Object inputItem, List<String> acceptedTypes,
+        Optional<BranchVariantIdentity> variantIdentity) {
+        replay.recordSkip(stepKey, runContext(context), inputItem, acceptedTypes, variantIdentity);
+    }
+
+    @Override
     public <T> Uni<T> instrumentStepUni(
         Class<?> stepClass, Uni<T> result, Object context, boolean perItemOperation,
         ExecutionReplayTracker.StepExecutionScope scope) {
@@ -430,8 +449,21 @@ public class PipelineTelemetryRuntime implements PipelineRunTelemetry, PipelineS
 
     @Override
     public <T> Uni<T> instrumentStepUni(
+        Class<?> stepClass, String stepKey, Uni<T> result, Object context, boolean perItemOperation,
+        ExecutionReplayTracker.StepExecutionScope scope) {
+        return steps.instrument(stepKey, result, runContext(context), perItemOperation, scope);
+    }
+
+    @Override
+    public <T> Uni<T> instrumentStepUni(
         Class<?> stepClass, Uni<T> result, Object context, boolean perItemOperation) {
         return instrumentStepUni(stepClass, result, runContext(context), perItemOperation);
+    }
+
+    @Override
+    public <T> Uni<T> instrumentStepUni(
+        Class<?> stepClass, String stepKey, Uni<T> result, Object context, boolean perItemOperation) {
+        return steps.instrument(stepKey, result, runContext(context), perItemOperation, null);
     }
 
     @Override
@@ -443,8 +475,21 @@ public class PipelineTelemetryRuntime implements PipelineRunTelemetry, PipelineS
 
     @Override
     public <T> Multi<T> instrumentStepMulti(
+        Class<?> stepClass, String stepKey, Multi<T> result, Object context, boolean perItemOperation,
+        ExecutionReplayTracker.StepExecutionScope scope) {
+        return steps.instrument(stepKey, result, runContext(context), perItemOperation, scope);
+    }
+
+    @Override
+    public <T> Multi<T> instrumentStepMulti(
         Class<?> stepClass, Multi<T> result, Object context, boolean perItemOperation) {
         return instrumentStepMulti(stepClass, result, runContext(context), perItemOperation);
+    }
+
+    @Override
+    public <T> Multi<T> instrumentStepMulti(
+        Class<?> stepClass, String stepKey, Multi<T> result, Object context, boolean perItemOperation) {
+        return steps.instrument(stepKey, result, runContext(context), perItemOperation, null);
     }
 
     private static PipelineRunContext runContext(Object context) {

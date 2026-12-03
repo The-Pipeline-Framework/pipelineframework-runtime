@@ -82,23 +82,38 @@ public class PipelineTelemetry implements PipelineRunTelemetry, PipelineStepTele
     public Object instrumentRunCompletion(Object current, PipelineRunContext context) { return runtime.instrumentRunCompletion(current, context); }
     public void abortRun(PipelineRunContext context, Throwable failure) { runtime.abortRun(context, failure); }
     public void abortActiveRun(Throwable failure) { runtime.abortActiveRun(failure); }
+    public <T> Uni<T> instrumentStepUni(Class<?> step, Object context, boolean perItem, Uni<T> uni) { return runtime.instrumentStepUni(step, uni, runContext(context), perItem); }
     public <T> Uni<T> instrumentStepUni(Class<?> step, Uni<T> uni, PipelineRunContext context, boolean perItem) { return runtime.instrumentStepUni(step, uni, context, perItem); }
     public <T> Uni<T> instrumentStepUni(Class<?> step, Uni<T> uni, Object context, boolean perItem) { return instrumentStepUni(step, uni, runContext(context), perItem); }
+    @Override
+    public <T> Uni<T> instrumentStepUni(Class<?> step, String stepKey, Uni<T> uni, Object context, boolean perItem) { return runtime.instrumentStepUni(step, stepKey, uni, context, perItem); }
     public <T> Uni<T> instrumentStepUni(Class<?> step, Uni<T> uni, PipelineRunContext context, boolean perItem, ExecutionReplayTracker.StepExecutionScope scope) { return runtime.instrumentStepUni(step, uni, context, perItem, scope); }
     public <T> Uni<T> instrumentStepUni(Class<?> step, Uni<T> uni, Object context, boolean perItem, ExecutionReplayTracker.StepExecutionScope scope) { return instrumentStepUni(step, uni, runContext(context), perItem, scope); }
+    @Override
+    public <T> Uni<T> instrumentStepUni(Class<?> step, String stepKey, Uni<T> uni, Object context, boolean perItem, ExecutionReplayTracker.StepExecutionScope scope) { return runtime.instrumentStepUni(step, stepKey, uni, context, perItem, scope); }
     public <T> Multi<T> instrumentStepMulti(Class<?> step, Multi<T> multi, PipelineRunContext context, boolean perItem) { return runtime.instrumentStepMulti(step, multi, context, perItem); }
     public <T> Multi<T> instrumentStepMulti(Class<?> step, Multi<T> multi, Object context, boolean perItem) { return instrumentStepMulti(step, multi, runContext(context), perItem); }
+    @Override
+    public <T> Multi<T> instrumentStepMulti(Class<?> step, String stepKey, Multi<T> multi, Object context, boolean perItem) { return runtime.instrumentStepMulti(step, stepKey, multi, context, perItem); }
     public <T> Multi<T> instrumentStepMulti(Class<?> step, Multi<T> multi, PipelineRunContext context, boolean perItem, ExecutionReplayTracker.StepExecutionScope scope) { return runtime.instrumentStepMulti(step, multi, context, perItem, scope); }
     public <T> Multi<T> instrumentStepMulti(Class<?> step, Multi<T> multi, Object context, boolean perItem, ExecutionReplayTracker.StepExecutionScope scope) { return instrumentStepMulti(step, multi, runContext(context), perItem, scope); }
+    @Override
+    public <T> Multi<T> instrumentStepMulti(Class<?> step, String stepKey, Multi<T> multi, Object context, boolean perItem, ExecutionReplayTracker.StepExecutionScope scope) { return runtime.instrumentStepMulti(step, stepKey, multi, context, perItem, scope); }
     public ExecutionReplayTracker.StepExecutionScope beginReplayStep(Class<?> step, PipelineRunContext context, boolean perItem, Object item) { return runtime.beginReplayStep(step, context, perItem, item); }
     public ExecutionReplayTracker.StepExecutionScope beginReplayStep(Class<?> step, Object context, boolean perItem, Object item) { return beginReplayStep(step, runContext(context), perItem, item); }
+    @Override
+    public ExecutionReplayTracker.StepExecutionScope beginReplayStep(Class<?> step, String stepKey, Object context, boolean perItem, Object item) { return runtime.beginReplayStep(step, stepKey, context, perItem, item); }
     public ExecutionReplayTracker.StepExecutionScope beginPendingReplayStep(Class<?> step, PipelineRunContext context, boolean perItem) { return runtime.beginPendingReplayStep(step, context, perItem); }
     public ExecutionReplayTracker.StepExecutionScope beginPendingReplayStep(Class<?> step, Object context, boolean perItem) { return beginPendingReplayStep(step, runContext(context), perItem); }
+    @Override
+    public ExecutionReplayTracker.StepExecutionScope beginPendingReplayStep(Class<?> step, String stepKey, Object context, boolean perItem) { return runtime.beginPendingReplayStep(step, stepKey, context, perItem); }
     public void recordReplayInput(ExecutionReplayTracker.StepExecutionScope scope, Object item) { runtime.recordReplayInput(scope, item); }
     public void recordReplayOutput(ExecutionReplayTracker.StepExecutionScope scope, Object item) { runtime.recordReplayOutput(scope, item); }
     public void recordReplaySkip(Class<?> step, PipelineRunContext context, Object item, List<String> accepted) { runtime.recordReplaySkip(step, context, item, accepted); }
     public void recordReplaySkip(Class<?> step, PipelineRunContext context, Object item, List<String> accepted, Optional<BranchVariantIdentity> variant) { runtime.recordReplaySkip(step, context, item, accepted, variant); }
     public void recordReplaySkip(Class<?> step, Object context, Object item, List<String> accepted, Optional<BranchVariantIdentity> variant) { recordReplaySkip(step, runContext(context), item, accepted, variant); }
+    @Override
+    public void recordReplaySkip(Class<?> step, String stepKey, Object context, Object item, List<String> accepted, Optional<BranchVariantIdentity> variant) { runtime.recordReplaySkip(step, stepKey, context, item, accepted, variant); }
     public void recordReplayCacheHit(Object scope) { runtime.recordReplayCacheHit(scope); }
     public void recordAwaitLifecycle(AwaitReplayLifecycleEvent event) { runtime.recordAwaitLifecycle(event); }
     public void recordConnectorReplayEvent(String step, String service, String event, String from, String to, Map<String, String> attributes) { runtime.recordConnectorReplayEvent(step, service, event, from, to, attributes); }

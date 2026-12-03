@@ -736,6 +736,79 @@ class PipelineReplayExecutionTest {
                 && "DigitalPayload".equals(skip.attributes().get("payloadContract"))));
     }
 
+    @Test
+    void recordsDistinctStepsForSharedClassPolyglotTelemetryStepIdentity(@TempDir Path tempDir) throws Exception {
+        String k1 = org.pipelineframework.telemetry.TelemetryStepIdentity.polyglotKey("ingest-product");
+        String k2 = org.pipelineframework.telemetry.TelemetryStepIdentity.polyglotKey("generate-script");
+        String k3 = org.pipelineframework.telemetry.TelemetryStepIdentity.polyglotKey("compose-video");
+        PipelineReplayTopology polyglotTopology = new PipelineReplayTopology(
+            "ProductVideo",
+            List.of(
+                new PipelineReplayTopology.Step(k1, "Ingest Product", "Ingest Product", "one-to-one", 0, false, null, null, "primary", null, false),
+                new PipelineReplayTopology.Step(k2, "Generate Script", "Generate Script", "one-to-one", 1, false, null, null, "primary", null, false),
+                new PipelineReplayTopology.Step(k3, "Compose Video", "Compose Video", "one-to-one", 2, false, null, null, "primary", null, false)
+            ),
+            List.of(
+                new PipelineReplayTopology.Transition("Ingest Product->Generate Script", k1, k2, "Ingest Product", "Generate Script", "Ingest Product", "Generate Script", "one-to-one", "primary"),
+                new PipelineReplayTopology.Transition("Generate Script->Compose Video", k2, k3, "Generate Script", "Compose Video", "Generate Script", "Compose Video", "one-to-one", "primary")
+            ));
+
+        Path replayFile = tempDir.resolve("polyglot-replay.json");
+        FilePipelineReplayExporter exporter = fileExporter(replayFile);
+        PipelineTelemetry telemetry = new PipelineTelemetry(new ReplayEnabledPipelineStepConfig(), exporter, polyglotTopology);
+
+        Uni<Payload> input = Uni.createFrom().item(new Payload("job-1"));
+        PipelineRunContext runContext = telemetry.startRun(input, 3, ParallelismPolicy.SEQUENTIAL, 1);
+
+        Object current = input;
+        current = PipelineStepExecutor.applyOneToOneUnchecked(new SharedClassNamedStep("ingest-product", ":ingested"), current, false, 1, telemetry, runContext, null, null);
+        current = PipelineStepExecutor.applyOneToOneUnchecked(new SharedClassNamedStep("generate-script", ":scripted"), current, false, 1, telemetry, runContext, null, null);
+        current = PipelineStepExecutor.applyOneToOneUnchecked(new SharedClassNamedStep("compose-video", ":rendered"), current, false, 1, telemetry, runContext, null, null);
+        @SuppressWarnings("unchecked")
+        Uni<Payload> completed = (Uni<Payload>) telemetry.instrumentRunCompletion(current, runContext);
+
+        Payload output = completed.await().indefinitely();
+        assertEquals("job-1:ingested:scripted:rendered", output.value());
+
+        PipelineReplayDocument document = PipelineJson.mapper().readValue(Files.readString(replayFile), PipelineReplayDocument.class);
+        assertEquals("ProductVideo", document.pipeline());
+        assertEquals("completed", document.status());
+        assertEquals(3, document.topology().steps().size());
+        List<String> startedSteps = document.events().stream()
+            .filter(event -> "start".equals(event.event()))
+            .map(PipelineExecutionEvent::step)
+            .toList();
+        assertEquals(List.of("Ingest Product", "Generate Script", "Compose Video"), startedSteps);
+        List<String> emitTargets = document.events().stream()
+            .filter(event -> "emit".equals(event.event()))
+            .map(event -> event.from() + "->" + event.to())
+            .toList();
+        assertEquals(
+            List.of("Ingest Product->Generate Script", "Generate Script->Compose Video", "Compose Video->null"),
+            emitTargets);
+    }
+
+    private static final class SharedClassNamedStep extends org.pipelineframework.step.ConfigurableStep
+        implements StepOneToOne<Payload, Payload>, org.pipelineframework.telemetry.TelemetryStepIdentity {
+        private final String stepId;
+        private final String suffix;
+
+        private SharedClassNamedStep(String stepId, String suffix) {
+            this.stepId = stepId;
+            this.suffix = suffix;
+        }
+
+        @Override
+        public String telemetryStepKey() {
+            return org.pipelineframework.telemetry.TelemetryStepIdentity.polyglotKey(stepId);
+        }
+
+        @Override
+        public Uni<Payload> applyOneToOne(Payload input) {
+            return Uni.createFrom().item(new Payload(input.value() + suffix));
+        }
+    }
+
     private PipelineReplayTopology topology() {
         String step1 = PrefixStep.class.getName();
         String step2 = SplitStep.class.getName();

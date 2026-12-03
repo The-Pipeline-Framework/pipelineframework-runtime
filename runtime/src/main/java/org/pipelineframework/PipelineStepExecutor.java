@@ -70,6 +70,7 @@ import org.pipelineframework.telemetry.PipelineRunContext;
 import org.pipelineframework.telemetry.PipelineRunContextHolder;
 import org.pipelineframework.telemetry.PipelineRetryTelemetry;
 import org.pipelineframework.telemetry.PipelineStepTelemetry;
+import org.pipelineframework.telemetry.TelemetryStepIdentity;
 import org.pipelineframework.invocation.PipelineInvocationContext;
 
 @ApplicationScoped
@@ -539,12 +540,13 @@ class PipelineStepExecutor {
         BranchExecutionTracker branchExecutionTracker) {
         BranchAwareOneToOneExecution branchExecution = new BranchAwareOneToOneExecution(
             Optional.ofNullable(branchingDescriptor), branchExecutionTracker, telemetry);
+        String stepKey = TelemetryStepIdentity.resolveKey(step);
         if (current instanceof Uni<?>) {
             Uni<I> input = telemetry.consume(step.getClass(), (Uni<I>) current);
             Uni<O> result = input
                 .onItem()
                 .transformToUni(item -> branchExecution.execute(
-                    step.getClass(), item, false, (applicable, replayScope) ->
+                    step.getClass(), stepKey, item, false, (applicable, replayScope) ->
                     applyOneToOneWithCache(
                         step,
                         applicable,
@@ -564,7 +566,7 @@ class PipelineStepExecutor {
                     .onItem()
                     .transformToUni(item -> {
                         Uni<O> result = branchExecution.execute(
-                            step.getClass(), item, true, (applicable, replayScope) ->
+                            step.getClass(), stepKey, item, true, (applicable, replayScope) ->
                             applyOneToOneWithCache(
                             step,
                             applicable,
@@ -584,7 +586,7 @@ class PipelineStepExecutor {
             return multi
                 .onItem()
                 .transformToUni(item -> branchExecution.execute(
-                    step.getClass(), item, true, (applicable, replayScope) ->
+                    step.getClass(), stepKey, item, true, (applicable, replayScope) ->
                     applyOneToOneWithCache(
                         step,
                         applicable,
@@ -613,21 +615,22 @@ class PipelineStepExecutor {
         AwaitExecutionContext awaitContextSnapshot) {
         Multi<I> input = telemetry.consume(step.getClass(), (Multi<I>) current);
         Multi<I> finalInput = scopedMultiInput(input, contextSnapshot, awaitContextSnapshot);
+        String stepKey = TelemetryStepIdentity.resolveKey(step);
         if (branchingDescriptor != null) {
             Multi<O> result = finalInput
                 .onItem()
                 .transformToMulti(item -> {
                     I applicable = applicableInput(branchingDescriptor, item);
                     if (applicable == null) {
-                        return skippedMulti(step.getClass(), item, branchingDescriptor, telemetry);
+                        return skippedMulti(step.getClass(), stepKey, item, branchingDescriptor, telemetry);
                     }
-                    var replayScope = telemetry.beginReplayStep(step.getClass(), true, applicable);
+                    var replayScope = telemetry.beginReplayStep(step.getClass(), stepKey, true, applicable);
                     Multi<O> scoped = withStepExecutionMulti(
                         contextSnapshot,
                         awaitContextSnapshot,
                         () -> step.applyAwaitPerItem(Multi.createFrom().item(applicable)))
                         .onItem().invoke(output -> telemetry.recordOutput(replayScope, output));
-                    return telemetry.instrument(step.getClass(), scoped, true, replayScope);
+                    return telemetry.instrument(step.getClass(), stepKey, scoped, true, replayScope);
                 })
                 .concatenate();
             return telemetry.produce(step.getClass(), result);
@@ -1054,10 +1057,11 @@ class PipelineStepExecutor {
         BranchExecutionTracker branchExecutionTracker) {
         BranchAwareOneToOneExecution branchExecution = new BranchAwareOneToOneExecution(
             Optional.ofNullable(branchingDescriptor), branchExecutionTracker, telemetry);
+        String stepKey = TelemetryStepIdentity.resolveKey(step);
         if (current instanceof Uni<?>) {
             Uni<I> input = telemetry.consume(step.getClass(), (Uni<I>) current);
             Uni<O> result = input.onItem().transformToUni(item -> branchExecution.execute(
-                step.getClass(), item, false, (applicable, replayScope) ->
+                step.getClass(), stepKey, item, false, (applicable, replayScope) ->
                 executeFutureUnary(step, applicable, contextSnapshot, awaitContextSnapshot)));
             return telemetry.produce(step.getClass(), result);
         } else if (current instanceof Multi<?>) {
@@ -1066,14 +1070,14 @@ class PipelineStepExecutor {
                 return multi
                     .onItem()
                     .transformToUni(item -> branchExecution.execute(
-                        step.getClass(), item, true, (applicable, replayScope) ->
+                        step.getClass(), stepKey, item, true, (applicable, replayScope) ->
                         executeFutureUnary(step, applicable, contextSnapshot, awaitContextSnapshot)))
                     .merge(maxConcurrency);
             }
             return multi
                 .onItem()
                 .transformToUni(item -> branchExecution.execute(
-                    step.getClass(), item, true, (applicable, replayScope) ->
+                    step.getClass(), stepKey, item, true, (applicable, replayScope) ->
                     executeFutureUnary(step, applicable, contextSnapshot, awaitContextSnapshot)))
                 .concatenate();
         }
@@ -1105,6 +1109,16 @@ class PipelineStepExecutor {
         Object item,
         Optional<StepBranchingDescriptor> branchingDescriptor,
         PipelineStepTelemetry telemetry) {
+        return skippedUni(stepClass, TelemetryStepIdentity.resolveClassKey(stepClass), item, branchingDescriptor, telemetry);
+    }
+
+    @SuppressWarnings("unchecked")
+    static <O> Uni<O> skippedUni(
+        Class<?> stepClass,
+        String stepKey,
+        Object item,
+        Optional<StepBranchingDescriptor> branchingDescriptor,
+        PipelineStepTelemetry telemetry) {
         if (branchingDescriptor.isEmpty()) {
             return (Uni<O>) (Uni<?>) Uni.createFrom().item(item);
         }
@@ -1118,7 +1132,7 @@ class PipelineStepExecutor {
                 descriptor.stepName(),
                 item);
         }
-        telemetry.recordSkip(stepClass, item, descriptor.acceptedContracts(),
+        telemetry.recordSkip(stepClass, stepKey, item, descriptor.acceptedContracts(),
             descriptor.variantIdentity(item));
         return (Uni<O>) (Uni<?>) Uni.createFrom().item(item);
     }
@@ -1126,6 +1140,7 @@ class PipelineStepExecutor {
     @SuppressWarnings("unchecked")
     private static <O> Multi<O> skippedMulti(
         Class<?> stepClass,
+        String stepKey,
         Object item,
         StepBranchingDescriptor branchingDescriptor,
         PipelineStepTelemetry telemetry) {
@@ -1141,7 +1156,7 @@ class PipelineStepExecutor {
                 branchingDescriptor.stepName(),
                 item);
         }
-        telemetry.recordSkip(stepClass, item, branchingDescriptor.acceptedContracts(),
+        telemetry.recordSkip(stepClass, stepKey, item, branchingDescriptor.acceptedContracts(),
             branchingDescriptor.variantIdentity(item));
         return (Multi<O>) (Multi<?>) Multi.createFrom().item(item);
     }
@@ -1207,9 +1222,12 @@ class PipelineStepExecutor {
         AwaitExecutionContext awaitContextSnapshot) {
         Class<?> telemetryStepClass = step instanceof PagedSourceStepAdapter paged
             ? paged.sourceStepClass() : step.getClass();
+        String stepKey = step instanceof PagedSourceStepAdapter
+            ? TelemetryStepIdentity.resolveClassKey(telemetryStepClass)
+            : TelemetryStepIdentity.resolveKey(step);
         if (current instanceof Uni<?>) {
             Uni<I> input = telemetry.consume(telemetryStepClass, (Uni<I>) current);
-            var replayScope = telemetry.beginPendingReplayStep(telemetryStepClass, false);
+            var replayScope = telemetry.beginPendingReplayStep(telemetryStepClass, stepKey, false);
             Uni<I> finalInput = telemetry.recordInput(replayScope, input);
             Uni<I> replayInput = scopedUniInput(finalInput, contextSnapshot, awaitContextSnapshot);
             Multi<O> result = withStepExecutionMulti(
@@ -1220,7 +1238,7 @@ class PipelineStepExecutor {
                     : applyOneToManyForAwaitParent(step, replayInput))
                 .onItem().invoke(output -> telemetry.recordOutput(replayScope, output));
             return telemetry.instrument(
-                telemetryStepClass, telemetry.produce(telemetryStepClass, result), false, replayScope);
+                telemetryStepClass, stepKey, telemetry.produce(telemetryStepClass, result), false, replayScope);
         } else if (current instanceof Multi<?>) {
             Multi<I> multi = telemetry.consume(telemetryStepClass, (Multi<I>) current);
             if (parallel) {
@@ -1228,12 +1246,12 @@ class PipelineStepExecutor {
                 return multi
                     .onItem()
                     .transformToMulti(item -> {
-                        var replayScope = telemetry.beginReplayStep(telemetryStepClass, true, item);
+                        var replayScope = telemetry.beginReplayStep(telemetryStepClass, stepKey, true, item);
                         Multi<O> result = withStepExecutionMulti(contextSnapshot, awaitContextSnapshot,
                             () -> step.apply(Uni.createFrom().item(item)))
                             .onItem().invoke(output -> telemetry.recordOutput(replayScope, output));
                         return telemetry.instrument(
-                            telemetryStepClass, telemetry.produce(telemetryStepClass, result), true, replayScope);
+                            telemetryStepClass, stepKey, telemetry.produce(telemetryStepClass, result), true, replayScope);
                     })
                     .merge(maxConcurrency);
             }
@@ -1241,12 +1259,12 @@ class PipelineStepExecutor {
             return multi
                 .onItem()
                 .transformToMulti(item -> {
-                    var replayScope = telemetry.beginReplayStep(telemetryStepClass, true, item);
+                    var replayScope = telemetry.beginReplayStep(telemetryStepClass, stepKey, true, item);
                     Multi<O> result = withStepExecutionMulti(contextSnapshot, awaitContextSnapshot,
                         () -> step.apply(Uni.createFrom().item(item)))
                         .onItem().invoke(output -> telemetry.recordOutput(replayScope, output));
                     return telemetry.instrument(
-                        telemetryStepClass, telemetry.produce(telemetryStepClass, result), true, replayScope);
+                        telemetryStepClass, stepKey, telemetry.produce(telemetryStepClass, result), true, replayScope);
                 })
                 .concatenate();
         }
@@ -1330,24 +1348,25 @@ class PipelineStepExecutor {
         PipelineStepTelemetry telemetry,
         PipelineContext contextSnapshot,
         AwaitExecutionContext awaitContextSnapshot) {
+        String stepKey = TelemetryStepIdentity.resolveKey(step);
         if (current instanceof Multi<?>) {
             Multi<I> input = telemetry.consume(step.getClass(), (Multi<I>) current);
-            var replayScope = telemetry.beginPendingReplayStep(step.getClass(), false);
+            var replayScope = telemetry.beginPendingReplayStep(step.getClass(), stepKey, false);
             Multi<I> finalInput = telemetry.recordInput(replayScope, input);
             Multi<I> scopedInput = scopedMultiInput(finalInput, contextSnapshot, awaitContextSnapshot);
             Uni<O> result = withStepExecutionUni(contextSnapshot, awaitContextSnapshot, () -> step.apply(scopedInput))
                 .onItem().invoke(output -> telemetry.recordOutput(replayScope, output));
             return telemetry.instrument(
-                step.getClass(), telemetry.produce(step.getClass(), result), false, replayScope);
+                step.getClass(), stepKey, telemetry.produce(step.getClass(), result), false, replayScope);
         } else if (current instanceof Uni<?>) {
             Uni<I> input = telemetry.consume(step.getClass(), (Uni<I>) current);
-            var replayScope = telemetry.beginPendingReplayStep(step.getClass(), false);
+            var replayScope = telemetry.beginPendingReplayStep(step.getClass(), stepKey, false);
             Multi<I> finalInput = telemetry.recordInput(replayScope, input).toMulti();
             Multi<I> scopedInput = scopedMultiInput(finalInput, contextSnapshot, awaitContextSnapshot);
             Uni<O> result = withStepExecutionUni(contextSnapshot, awaitContextSnapshot, () -> step.apply(scopedInput))
                 .onItem().invoke(output -> telemetry.recordOutput(replayScope, output));
             return telemetry.instrument(
-                step.getClass(), telemetry.produce(step.getClass(), result), false, replayScope);
+                step.getClass(), stepKey, telemetry.produce(step.getClass(), result), false, replayScope);
         }
         throw new IllegalArgumentException(MessageFormat.format(
             "Unsupported current type for StepManyToOne: type={0} value={1}",
@@ -1388,25 +1407,26 @@ class PipelineStepExecutor {
         PipelineStepTelemetry telemetry,
         PipelineContext contextSnapshot,
         AwaitExecutionContext awaitContextSnapshot) {
+        String stepKey = TelemetryStepIdentity.resolveKey(step);
         if (current instanceof Uni<?>) {
             Uni<I> input = telemetry.consume(step.getClass(), (Uni<I>) current);
-            var replayScope = telemetry.beginPendingReplayStep(step.getClass(), false);
+            var replayScope = telemetry.beginPendingReplayStep(step.getClass(), stepKey, false);
             Multi<I> finalInput = telemetry.recordInput(replayScope, input).toMulti();
             Multi<I> scopedInput = scopedMultiInput(finalInput, contextSnapshot, awaitContextSnapshot);
             Multi<O> result = withStepExecutionMulti(contextSnapshot, awaitContextSnapshot, () -> step.apply(scopedInput))
                 .onItem().invoke(output -> telemetry.recordOutput(replayScope, output));
             return telemetry.instrument(
-                step.getClass(), telemetry.produce(step.getClass(), result), false, replayScope);
+                step.getClass(), stepKey, telemetry.produce(step.getClass(), result), false, replayScope);
         } else if (current instanceof Multi<?> input) {
             logger.debugf("Applying many-to-many step %s on full stream", step.getClass());
             Multi<I> typedInput = telemetry.consume(step.getClass(), (Multi<I>) input);
-            var replayScope = telemetry.beginPendingReplayStep(step.getClass(), false);
+            var replayScope = telemetry.beginPendingReplayStep(step.getClass(), stepKey, false);
             Multi<I> finalInput = telemetry.recordInput(replayScope, typedInput);
             Multi<I> scopedInput = scopedMultiInput(finalInput, contextSnapshot, awaitContextSnapshot);
             Multi<O> result = withStepExecutionMulti(contextSnapshot, awaitContextSnapshot, () -> step.apply(scopedInput))
                 .onItem().invoke(output -> telemetry.recordOutput(replayScope, output));
             return telemetry.instrument(
-                step.getClass(), telemetry.produce(step.getClass(), result), false, replayScope);
+                step.getClass(), stepKey, telemetry.produce(step.getClass(), result), false, replayScope);
         }
         throw new IllegalArgumentException(MessageFormat.format(
             "Unsupported current type for StepManyToMany: type={0} value={1}",

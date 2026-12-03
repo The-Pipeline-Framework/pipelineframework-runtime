@@ -34,6 +34,7 @@ import io.smallrye.mutiny.Multi;
 import io.smallrye.mutiny.infrastructure.Infrastructure;
 import org.pipelineframework.step.ConfigurableStep;
 import org.pipelineframework.step.StepManyToMany;
+import org.pipelineframework.telemetry.TelemetryStepIdentity;
 import org.pipelineframework.type.CanonicalTypeCatalogue;
 
 /**
@@ -56,7 +57,7 @@ import org.pipelineframework.type.CanonicalTypeCatalogue;
  * </ul>
  */
 public final class CanonicalFunctionHostManyToManyStep extends ConfigurableStep
-    implements StepManyToMany<TypedDurablePayload, TypedDurablePayload> {
+    implements StepManyToMany<TypedDurablePayload, TypedDurablePayload>, TelemetryStepIdentity {
 
     public static final String DUPLEX_SUFFIX = "/duplex";
     public static final String STREAMING_BODY_DIGEST_SENTINEL =
@@ -152,6 +153,11 @@ public final class CanonicalFunctionHostManyToManyStep extends ConfigurableStep
 
     public Spec spec() {
         return spec;
+    }
+
+    @Override
+    public String telemetryStepKey() {
+        return TelemetryStepIdentity.polyglotKey(spec.stepId());
     }
 
     @Override

@@ -80,16 +80,28 @@ final class PipelineReplaySupport {
     ExecutionReplayTracker.StepExecutionScope beginStep(
         Class<?> stepClass, PipelineRunContext context, boolean perItemOperation, Object input
     ) {
-        return tracker.filter(ignored -> valid(stepClass, context)).map(current ->
-            current.beginStep(PipelineMetricAttributes.resolveStepClassName(stepClass), context, perItemOperation, input))
+        return beginStep(PipelineMetricAttributes.resolveStepClassName(stepClass), context, perItemOperation, input);
+    }
+
+    ExecutionReplayTracker.StepExecutionScope beginStep(
+        String stepKey, PipelineRunContext context, boolean perItemOperation, Object input
+    ) {
+        return tracker.filter(ignored -> valid(stepKey, context)).map(current ->
+            current.beginStep(stepKey, context, perItemOperation, input))
             .orElse(null);
     }
 
     ExecutionReplayTracker.StepExecutionScope beginPendingStep(
         Class<?> stepClass, PipelineRunContext context, boolean perItemOperation
     ) {
-        return tracker.filter(ignored -> valid(stepClass, context)).map(current ->
-            current.beginPendingStep(PipelineMetricAttributes.resolveStepClassName(stepClass), context, perItemOperation))
+        return beginPendingStep(PipelineMetricAttributes.resolveStepClassName(stepClass), context, perItemOperation);
+    }
+
+    ExecutionReplayTracker.StepExecutionScope beginPendingStep(
+        String stepKey, PipelineRunContext context, boolean perItemOperation
+    ) {
+        return tracker.filter(ignored -> valid(stepKey, context)).map(current ->
+            current.beginPendingStep(stepKey, context, perItemOperation))
             .orElse(null);
     }
 
@@ -105,8 +117,15 @@ final class PipelineReplaySupport {
         Class<?> stepClass, PipelineRunContext context, Object input, List<String> acceptedTypes,
         Optional<BranchVariantIdentity> variantIdentity
     ) {
-        tracker.filter(ignored -> valid(stepClass, context)).ifPresent(current -> current.recordSkip(
-            PipelineMetricAttributes.resolveStepClassName(stepClass), context, input,
+        recordSkip(PipelineMetricAttributes.resolveStepClassName(stepClass), context, input, acceptedTypes, variantIdentity);
+    }
+
+    void recordSkip(
+        String stepKey, PipelineRunContext context, Object input, List<String> acceptedTypes,
+        Optional<BranchVariantIdentity> variantIdentity
+    ) {
+        tracker.filter(ignored -> valid(stepKey, context)).ifPresent(current -> current.recordSkip(
+            stepKey, context, input,
             input == null ? "null" : input.getClass().getName(), acceptedTypes,
             variantIdentity == null ? Optional.empty() : variantIdentity));
     }
@@ -148,8 +167,8 @@ final class PipelineReplaySupport {
             observation.errorType(), observation.errorMessage()));
     }
 
-    private boolean valid(Class<?> stepClass, PipelineRunContext context) {
-        return stepClass != null && context != null && context.enabled();
+    private boolean valid(String stepKey, PipelineRunContext context) {
+        return stepKey != null && !stepKey.isBlank() && context != null && context.enabled();
     }
 
     private static String currentSpanId() {
