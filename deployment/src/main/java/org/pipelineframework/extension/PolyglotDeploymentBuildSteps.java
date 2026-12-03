@@ -55,6 +55,12 @@ public class PolyglotDeploymentBuildSteps {
 
         List<String> resources = new ArrayList<>();
         resources.add(PipelineContractDescriptor.RESOURCE_PATH);
+        if (hasPackagedResource(archives, "pipeline.tpl")) {
+            resources.add("pipeline.tpl");
+        }
+        if (hasPackagedResource(archives, "META-INF/pipeline/pipeline.tpl")) {
+            resources.add("META-INF/pipeline/pipeline.tpl");
+        }
         if (hasPackagedResource(archives, "pipeline.yaml")) {
             resources.add("pipeline.yaml");
         }
