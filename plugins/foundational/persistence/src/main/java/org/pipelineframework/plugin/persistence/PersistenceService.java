@@ -129,16 +129,17 @@ public class PersistenceService<T> implements ReactiveSideEffectService<T>, Para
         if (!supportsStreamExecution()) {
             return ReactiveSideEffectService.super.process(input);
         }
-        return DemandDrivenBatchOperator.apply(input, config.batchMaxSize(), this::persistItemBatch);
+        return DemandDrivenBatchOperator.applyWithOutcome(input, config.batchMaxSize(), this::persistItemBatch);
     }
 
-    private Uni<List<T>> persistItemBatch(List<T> items) {
+    private Uni<DemandDrivenBatchOperator.BatchOutcome<T>> persistItemBatch(List<T> items) {
         if (items.isEmpty()) {
-            return Uni.createFrom().item(List.of());
+            return Uni.createFrom().item(DemandDrivenBatchOperator.BatchOutcome.success(List.of()));
         }
         if (items.size() == 1) {
             T single = items.getFirst();
-            return process(single).onItem().transform(List::of);
+            return process(single).onItem().transform(
+                persisted -> DemandDrivenBatchOperator.BatchOutcome.success(List.of(persisted)));
         }
         if (persistenceManager == null) {
             return Uni.createFrom().failure(new IllegalStateException("PersistenceManager is not available"));
@@ -148,23 +149,45 @@ public class PersistenceService<T> implements ReactiveSideEffectService<T>, Para
             representations.add(toPersistenceRepresentation(item));
         }
         List<Object> immutableReps = List.copyOf(representations);
-        Uni<List<Object>> batchWrite;
+        boolean useVertx;
         try {
-            boolean useVertx = shouldUseVertxContext();
-            batchWrite = !useVertx
-                ? runOnBlockingContext(() -> persistenceManager.persistBatch(immutableReps))
-                : (hasManagedReactiveContext()
-                    ? persistenceManager.persistBatch(immutableReps)
-                    : runOnVertxContext(() -> persistenceManager.persistBatch(immutableReps)));
+            useVertx = shouldUseVertxContext();
         } catch (IllegalStateException failure) {
-            batchWrite = Uni.createFrom().failure(failure);
+            return Uni.createFrom().failure(failure);
         }
+        // Only issue a multi-entity batch write when a single batch-capable provider supports all
+        // entities in the chunk; heterogeneous batches execute sequentially without risking replay
+        // of already-committed leading items.
+        if (!persistenceManager.supportsBatchForAll(immutableReps)) {
+            return persistItemsIndividually(items, List.of());
+        }
+        Uni<List<Object>> batchWrite = !useVertx
+            ? runOnBlockingContext(() -> persistenceManager.persistBatch(immutableReps))
+            : (hasManagedReactiveContext()
+                ? persistenceManager.persistBatch(immutableReps)
+                : runOnVertxContext(() -> persistenceManager.persistBatch(immutableReps)));
         return batchWrite
-            .replaceWith(items)
+            .onItem().transform(ignored -> DemandDrivenBatchOperator.BatchOutcome.success(items))
             .onFailure().recoverWithUni(failure -> handleBatchFailure(items, immutableReps, failure));
     }
 
-    private Uni<List<T>> handleBatchFailure(List<T> items, List<Object> representations, Throwable failure) {
+    private Uni<DemandDrivenBatchOperator.BatchOutcome<T>> handleBatchFailure(
+        List<T> items,
+        List<Object> representations,
+        Throwable failure
+    ) {
+        if (failure instanceof PartialBatchPersistenceException partial) {
+            int committedCount = Math.min(partial.committedEntities().size(), items.size());
+            List<T> alreadyCommitted = items.subList(0, committedCount);
+            Throwable cause = partial.getCause() != null ? partial.getCause() : partial;
+            if (isTransientDbError(cause)) {
+                logger.error("Transient database error while persisting partial batch", cause);
+                return Uni.createFrom().item(
+                    DemandDrivenBatchOperator.BatchOutcome.partialFailure(alreadyCommitted, cause));
+            }
+            List<T> remaining = items.subList(committedCount, items.size());
+            return persistItemsIndividually(remaining, alreadyCommitted);
+        }
         if (isTransientDbError(failure)) {
             logger.error("Transient database error while persisting batch", failure);
             return Uni.createFrom().failure(failure);
@@ -179,21 +202,54 @@ public class PersistenceService<T> implements ReactiveSideEffectService<T>, Para
                     ? persistenceManager.persistOrUpdateBatch(representations)
                     : runOnVertxContext(() -> persistenceManager.persistOrUpdateBatch(representations)));
             return upsertWrite
-                .replaceWith(items)
-                .onFailure().recoverWithUni(upsertFailure -> isTransientDbError(upsertFailure)
-                    ? Uni.createFrom().failure(upsertFailure)
-                    : persistItemsIndividually(items));
+                .onItem().transform(ignored -> DemandDrivenBatchOperator.BatchOutcome.success(items))
+                .onFailure().recoverWithUni(upsertFailure -> {
+                    if (upsertFailure instanceof PartialBatchPersistenceException partial) {
+                        int committedCount = Math.min(partial.committedEntities().size(), items.size());
+                        List<T> alreadyCommitted = items.subList(0, committedCount);
+                        Throwable cause = partial.getCause() != null ? partial.getCause() : partial;
+                        if (isTransientDbError(cause)) {
+                            return Uni.createFrom().item(
+                                DemandDrivenBatchOperator.BatchOutcome.partialFailure(alreadyCommitted, cause));
+                        }
+                        return persistItemsIndividually(items.subList(committedCount, items.size()), alreadyCommitted);
+                    }
+                    return isTransientDbError(upsertFailure)
+                        ? Uni.createFrom().failure(upsertFailure)
+                        : persistItemsIndividually(items, List.of());
+                });
         }
         logger.debugf("Persistence batch of %d items failed non-transiently; falling back to per-item persistence",
             items.size());
-        return persistItemsIndividually(items);
+        return persistItemsIndividually(items, List.of());
     }
 
-    private Uni<List<T>> persistItemsIndividually(List<T> items) {
-        return Multi.createFrom().iterable(items)
-            .onItem().transformToUniAndConcatenate(this::process)
-            .collect().asList()
-            .onItem().transform(List::copyOf);
+    private Uni<DemandDrivenBatchOperator.BatchOutcome<T>> persistItemsIndividually(
+        List<T> items,
+        List<T> alreadyCommitted
+    ) {
+        List<T> committed = new ArrayList<>(alreadyCommitted.size() + items.size());
+        committed.addAll(alreadyCommitted);
+        return persistItemAt(items, 0, committed);
+    }
+
+    private Uni<DemandDrivenBatchOperator.BatchOutcome<T>> persistItemAt(
+        List<T> items,
+        int index,
+        List<T> committed
+    ) {
+        if (index >= items.size()) {
+            return Uni.createFrom().item(DemandDrivenBatchOperator.BatchOutcome.success(committed));
+        }
+        T current = items.get(index);
+        return process(current).onItemOrFailure().transformToUni((persisted, failure) -> {
+            if (failure != null) {
+                return Uni.createFrom().item(
+                    DemandDrivenBatchOperator.BatchOutcome.partialFailure(committed, failure));
+            }
+            committed.add(persisted);
+            return persistItemAt(items, index + 1, committed);
+        });
     }
 
     /**

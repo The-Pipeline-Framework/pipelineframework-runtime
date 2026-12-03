@@ -357,4 +357,300 @@ class PipelineStepExecutorSideEffectStreamTest {
         assertEquals(1, step.streamCalls.get());
         assertEquals(0, step.unaryCalls.get());
     }
+
+    @Test
+    @SuppressWarnings("unchecked")
+    void identityStreamTerminalMismatchDeliversFailureInsteadOfHanging() {
+        StreamAwareSideEffectStep identityStep = new StreamAwareSideEffectStep(
+            true, OrderingRequirement.RELAXED, ThreadSafety.SAFE);
+        StepBranchingDescriptor terminalDescriptor = new StepBranchingDescriptor(
+            0,
+            "TerminalIdentityObserver",
+            identityStep.getClass().getName(),
+            String.class.getName(),
+            String.class,
+            List.of("String"),
+            List.of(String.class.getName()),
+            List.of(String.class),
+            List.of(),
+            List.of(),
+            List.of(),
+            true,
+            false);
+        PipelineBranchingRegistry registry = new PipelineBranchingRegistry() {
+            @Override
+            public Optional<StepBranchingDescriptor> descriptorFor(Class<?> stepClass) {
+                return Optional.of(terminalDescriptor);
+            }
+        };
+        PipelineStepExecutor executor = new PipelineStepExecutor();
+        executor.branchingRegistry = registry;
+
+        Multi<Object> result = (Multi<Object>) executor.applyStep(
+            identityStep,
+            Multi.createFrom().items(999),
+            ParallelismPolicy.AUTO,
+            64,
+            PipelineStepTelemetry.of(null, null),
+            null,
+            null,
+            null,
+            "$root",
+            -1,
+            Optional.empty(),
+            new BranchExecutionTracker());
+
+        AssertSubscriber<Object> sub = result.subscribe().withSubscriber(AssertSubscriber.create(4));
+        sub.assertFailedWith(org.pipelineframework.branching.PipelineBranchRoutingException.class);
+    }
+
+    @Test
+    @SuppressWarnings("unchecked")
+    void preservesArrivalOrderWhenSkipFollowsAsynchronousApplicableItem() {
+        java.util.concurrent.CompletableFuture<String> asyncFirst = new java.util.concurrent.CompletableFuture<>();
+        StreamAwareSideEffectStep asyncStep = new StreamAwareSideEffectStep(
+            true, OrderingRequirement.RELAXED, ThreadSafety.SAFE) {
+            @Override
+            public Multi<String> applyStream(Multi<String> inputs) {
+                streamCalls.incrementAndGet();
+                return inputs.onItem().transformToUniAndConcatenate(item ->
+                    Uni.createFrom().completionStage(() -> asyncFirst));
+            }
+        };
+        StepBranchingDescriptor descriptor = new StepBranchingDescriptor(
+            -1,
+            "OrderedObserver",
+            asyncStep.getClass().getName(),
+            String.class.getName(),
+            String.class,
+            List.of("String"),
+            List.of(String.class.getName()),
+            List.of(String.class),
+            List.of(),
+            List.of(),
+            List.of(),
+            false,
+            true);
+        PipelineBranchingRegistry registry = new PipelineBranchingRegistry() {
+            @Override
+            public Optional<StepBranchingDescriptor> descriptorFor(Class<?> stepClass) {
+                return Optional.of(descriptor);
+            }
+        };
+        PipelineStepExecutor executor = new PipelineStepExecutor();
+        executor.branchingRegistry = registry;
+
+        Integer skippedSecond = Integer.valueOf(777);
+        Multi<Object> result = (Multi<Object>) executor.applyStep(
+            asyncStep,
+            Multi.createFrom().items("A", skippedSecond),
+            ParallelismPolicy.SEQUENTIAL,
+            1,
+            PipelineStepTelemetry.of(null, null),
+            null,
+            null,
+            null,
+            "$root",
+            -1,
+            Optional.empty(),
+            new BranchExecutionTracker());
+
+        AssertSubscriber<Object> sub = result.subscribe().withSubscriber(AssertSubscriber.create(2));
+        // Skipped item B must not overtake pending applicable item A.
+        assertTrue(sub.getItems().isEmpty(), "Skipped item must wait behind earlier in-flight applicable item");
+
+        asyncFirst.complete("A");
+        sub.assertCompleted();
+        assertEquals(List.of("A", skippedSecond), sub.getItems());
+    }
+
+    @Test
+    @SuppressWarnings("unchecked")
+    void allowsBoundedInputLookaheadWhenStreamAdapterBatchesTwoItemsUnderRequestOne() {
+        StreamAwareSideEffectStep batchTwoStep = new StreamAwareSideEffectStep(
+            true, OrderingRequirement.RELAXED, ThreadSafety.SAFE) {
+            @Override
+            public Multi<String> applyStream(Multi<String> inputs) {
+                streamCalls.incrementAndGet();
+                return inputs.group().intoLists().of(2)
+                    .onItem().transformToMultiAndConcatenate(list -> Multi.createFrom().iterable(list));
+            }
+        };
+        StepBranchingDescriptor descriptor = new StepBranchingDescriptor(
+            -1,
+            "BatchTwoObserver",
+            batchTwoStep.getClass().getName(),
+            String.class.getName(),
+            String.class,
+            List.of("String"),
+            List.of(String.class.getName()),
+            List.of(String.class),
+            List.of(),
+            List.of(),
+            List.of(),
+            false,
+            true);
+        PipelineBranchingRegistry registry = new PipelineBranchingRegistry() {
+            @Override
+            public Optional<StepBranchingDescriptor> descriptorFor(Class<?> stepClass) {
+                return Optional.of(descriptor);
+            }
+        };
+        PipelineStepExecutor executor = new PipelineStepExecutor();
+        executor.branchingRegistry = registry;
+
+        Multi<Object> result = (Multi<Object>) executor.applyStep(
+            batchTwoStep,
+            Multi.createFrom().items("a1", "a2"),
+            ParallelismPolicy.AUTO,
+            64,
+            PipelineStepTelemetry.of(null, null),
+            null,
+            null,
+            null,
+            "$root",
+            -1,
+            Optional.empty(),
+            new BranchExecutionTracker());
+
+        AssertSubscriber<Object> sub = result.subscribe().withSubscriber(AssertSubscriber.create(0));
+        sub.request(1);
+        assertEquals(List.of("a1"), sub.getItems());
+        sub.request(1);
+        assertEquals(List.of("a1", "a2"), sub.getItems());
+        sub.request(1);
+        sub.assertCompleted();
+    }
+
+    static class CommandStreamSideEffectStep extends StreamAwareSideEffectStep
+        implements org.pipelineframework.command.CommandStep {
+        CommandStreamSideEffectStep() {
+            super(true, OrderingRequirement.RELAXED, ThreadSafety.SAFE);
+        }
+    }
+
+    @Test
+    @SuppressWarnings("unchecked")
+    void rejectsCommandStepUnderSkipIfPresentOnStreamPath() {
+        PipelineStepExecutor executor = new PipelineStepExecutor();
+        CommandStreamSideEffectStep step = new CommandStreamSideEffectStep();
+        org.pipelineframework.context.PipelineContext ctx =
+            new org.pipelineframework.context.PipelineContext("v1", null, org.pipelineframework.cache.CachePolicy.SKIP_IF_PRESENT.name());
+
+        Object result = executor.applyStep(
+            step,
+            Multi.createFrom().items("a", "b"),
+            ParallelismPolicy.AUTO,
+            64,
+            PipelineStepTelemetry.of(null, null),
+            null,
+            ctx,
+            null);
+
+        assertTrue(result instanceof Multi<?>, "Command SKIP_IF_PRESENT rejection on Multi must return a failed Multi");
+        AssertSubscriber<Object> sub = ((Multi<Object>) result).subscribe().withSubscriber(AssertSubscriber.create(4));
+        sub.assertFailedWith(org.pipelineframework.cache.CachePolicyViolation.class);
+        assertEquals(0, step.streamCalls.get());
+    }
+
+    @Test
+    @SuppressWarnings("unchecked")
+    void preservesExplicitInvocationContextOnDeferredBranchAwareStreamSubscription() {
+        java.util.concurrent.atomic.AtomicReference<Optional<org.pipelineframework.invocation.PipelineInvocationContext>> captured =
+            new java.util.concurrent.atomic.AtomicReference<>(Optional.empty());
+        StreamAwareSideEffectStep step = new StreamAwareSideEffectStep(
+            true, OrderingRequirement.RELAXED, ThreadSafety.SAFE) {
+            @Override
+            public Multi<String> applyStream(Multi<String> inputs) {
+                streamCalls.incrementAndGet();
+                captured.set(org.pipelineframework.invocation.PipelineInvocationContextHolder.get());
+                return inputs;
+            }
+        };
+        StepBranchingDescriptor descriptor = new StepBranchingDescriptor(
+            -1,
+            "ContextObserver",
+            step.getClass().getName(),
+            String.class.getName(),
+            String.class,
+            List.of("String"),
+            List.of(String.class.getName()),
+            List.of(String.class),
+            List.of(),
+            List.of(),
+            List.of(),
+            false,
+            true);
+        PipelineBranchingRegistry registry = new PipelineBranchingRegistry() {
+            @Override
+            public Optional<StepBranchingDescriptor> descriptorFor(Class<?> stepClass) {
+                return Optional.of(descriptor);
+            }
+        };
+        PipelineStepExecutor executor = new PipelineStepExecutor();
+        executor.branchingRegistry = registry;
+
+        org.pipelineframework.invocation.PipelineInvocationContext explicitCtx =
+            org.pipelineframework.invocation.PipelineInvocationContext.root(4);
+        // applyStep runs with NO ambient ThreadLocal invocation context; subscription happens later.
+        Multi<Object> result = (Multi<Object>) executor.applyStep(
+            step,
+            Multi.createFrom().items("x"),
+            ParallelismPolicy.AUTO,
+            64,
+            PipelineStepTelemetry.of(null, null),
+            null,
+            null,
+            null,
+            "$root",
+            -1,
+            Optional.of(explicitCtx),
+            new BranchExecutionTracker());
+
+        assertEquals(List.of("x"), result.collect().asList().await().indefinitely());
+        assertTrue(captured.get().isPresent(), "Explicit invocationContext must be restored on deferred subscription");
+        assertEquals(explicitCtx, captured.get().get());
+    }
+
+    @Test
+    void defaultStepSideEffectApplyStreamPreservesPerItemRetry() {
+        AtomicInteger aCalls = new AtomicInteger();
+        AtomicInteger bCalls = new AtomicInteger();
+        StepSideEffect<String> retryingStep = new StepSideEffect<>() {
+            private final StepConfig cfg = new StepConfig().retryLimit(2).retryWait(java.time.Duration.ofMillis(1));
+
+            @Override
+            public boolean supportsStreamExecution() {
+                return true;
+            }
+
+            @Override
+            public Uni<String> applyOneToOne(String input) {
+                if ("a".equals(input)) {
+                    aCalls.incrementAndGet();
+                    return Uni.createFrom().item("a");
+                }
+                if (bCalls.incrementAndGet() == 1) {
+                    return Uni.createFrom().failure(new RuntimeException("transient failure on b"));
+                }
+                return Uni.createFrom().item(input);
+            }
+
+            @Override
+            public StepConfig effectiveConfig() {
+                return cfg;
+            }
+
+            @Override
+            public void initialiseWithConfig(StepConfig config) {
+            }
+        };
+
+        List<String> out = retryingStep.applyStream(Multi.createFrom().items("a", "b"))
+            .collect().asList()
+            .await().indefinitely();
+        assertEquals(List.of("a", "b"), out);
+        assertEquals(1, aCalls.get(), "Retrying item b must not replay completed item a");
+        assertEquals(2, bCalls.get(), "Default applyStream must honour per-item retry policy");
+    }
 }

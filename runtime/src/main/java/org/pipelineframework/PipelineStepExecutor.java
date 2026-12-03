@@ -73,6 +73,7 @@ import org.pipelineframework.telemetry.PipelineRetryTelemetry;
 import org.pipelineframework.telemetry.PipelineStepTelemetry;
 import org.pipelineframework.telemetry.TelemetryStepIdentity;
 import org.pipelineframework.invocation.PipelineInvocationContext;
+import org.pipelineframework.invocation.PipelineInvocationContextHolder;
 
 @ApplicationScoped
 class PipelineStepExecutor {
@@ -187,6 +188,20 @@ class PipelineStepExecutor {
         if (resolvedStep instanceof StepSideEffect<?> sideEffectStep
             && current instanceof Multi<?>
             && sideEffectStep.supportsStreamExecution()) {
+            if (resolvedStep instanceof CommandStep) {
+                CachePolicy cachePolicy = cacheReadSupport == null
+                    ? contextCachePolicy(contextSnapshot)
+                    : cacheReadSupport.resolvePolicy(contextSnapshot);
+                if (cachePolicy == CachePolicy.SKIP_IF_PRESENT) {
+                    return withPipelineContext(contextSnapshot, () -> Multi.createFrom().failure(
+                        new CachePolicyViolation(
+                            "Cache policy SKIP_IF_PRESENT is not supported for Command steps because it can execute "
+                                + "a live external effect while retaining an older pipeline replay output; use "
+                                + "PREFER_CACHE, REQUIRE_CACHE, CACHE_ONLY, or BYPASS_CACHE")));
+                }
+            }
+            // Enforce ThreadSafety.UNSAFE and OrderingRequirement.STRICT_REQUIRED guards;
+            // stream-capable side-effect steps own their intra-stream batching/concurrency model.
             PipelineParallelismPolicyResolver.shouldParallelize(
                 sideEffectStep,
                 parallelismPolicy,
@@ -198,6 +213,7 @@ class PipelineStepExecutor {
                 contextSnapshot,
                 awaitContextSnapshot,
                 branchingDescriptor,
+                invocationContext,
                 branchExecutionTracker);
         }
         if (resolvedStep instanceof StepOneToOne<?, ?> stepOneToOne) {
@@ -953,6 +969,17 @@ class PipelineStepExecutor {
         return DEFAULT_INVOCATION_RUNTIME.invokeStepMulti(context, awaitContext, supplier);
     }
 
+    static <T> Multi<T> withStepExecutionMulti(
+        PipelineContext context,
+        AwaitExecutionContext awaitContext,
+        java.util.Optional<PipelineInvocationContext> invocationContext,
+        Supplier<Multi<T>> supplier
+    ) {
+        return invocationContext
+            .map(value -> DEFAULT_INVOCATION_RUNTIME.invokeStepMulti(context, awaitContext, value, supplier))
+            .orElseGet(() -> DEFAULT_INVOCATION_RUNTIME.invokeStepMulti(context, awaitContext, supplier));
+    }
+
     static Object contextualizeInput(
         Object input,
         PipelineContext context,
@@ -1425,15 +1452,21 @@ class PipelineStepExecutor {
         PipelineContext contextSnapshot,
         AwaitExecutionContext awaitContextSnapshot,
         StepBranchingDescriptor branchingDescriptor,
+        java.util.Optional<PipelineInvocationContext> invocationContext,
         BranchExecutionTracker branchExecutionTracker) {
         String stepKey = TelemetryStepIdentity.resolveKey(step);
         logger.debugf("Applying stream-capable side-effect step %s on intra-execution stream", step.getClass());
+        java.util.Optional<PipelineInvocationContext> effectiveInvocationContext =
+            invocationContext != null && invocationContext.isPresent()
+                ? invocationContext
+                : PipelineInvocationContextHolder.get();
         if (branchingDescriptor == null) {
             Multi<I> typedInput = telemetry.consume(step.getClass(), (Multi<I>) current);
             var replayScope = telemetry.beginPendingReplayStep(step.getClass(), stepKey, false);
             Multi<I> finalInput = telemetry.recordInput(replayScope, typedInput);
             Multi<I> scopedInput = scopedMultiInput(finalInput, contextSnapshot, awaitContextSnapshot);
-            Multi<I> result = withStepExecutionMulti(contextSnapshot, awaitContextSnapshot, () -> step.applyStream(scopedInput))
+            Multi<I> result = withStepExecutionMulti(
+                contextSnapshot, awaitContextSnapshot, effectiveInvocationContext, () -> step.applyStream(scopedInput))
                 .onItem().invoke(output -> {
                     if (step instanceof CacheReadBypass) {
                         PipelineCacheStatusHolder.clear();
@@ -1457,7 +1490,8 @@ class PipelineStepExecutor {
             applicable -> {
                 Multi<I> recorded = telemetry.recordInput(replayScope, applicable);
                 Multi<I> scoped = scopedMultiInput(recorded, contextSnapshot, awaitContextSnapshot);
-                return withStepExecutionMulti(contextSnapshot, awaitContextSnapshot, () -> step.applyStream(scoped));
+                return withStepExecutionMulti(
+                    contextSnapshot, awaitContextSnapshot, effectiveInvocationContext, () -> step.applyStream(scoped));
             },
             step.getClass(),
             stepKey,

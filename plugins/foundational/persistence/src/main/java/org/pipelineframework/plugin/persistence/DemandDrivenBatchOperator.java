@@ -20,6 +20,7 @@ import java.util.ArrayDeque;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.Objects;
+import java.util.Optional;
 import java.util.concurrent.Flow;
 import java.util.function.Function;
 
@@ -41,21 +42,44 @@ import io.smallrye.mutiny.subscription.MultiSubscriber;
  *   <li>never stalls sparse or single-item streams waiting for a timer or full batch: the first
  *       available item starts a batch immediately when idle;</li>
  *   <li>coalesces any additional items that arrive while a batch write is in flight (up to
- *       {@code maxBatchSize}) into the next single transaction; and</li>
+ *       {@code maxBatchSize}) into the next single transaction;</li>
  *   <li>enforces durability-before-emission by only emitting items downstream after their batch
- *       {@link Uni} completes successfully.</li>
+ *       completes successfully; and</li>
+ *   <li>preserves partial committed progress when a fallback reports committed prefix items before
+ *       a subsequent failure.</li>
  * </ul>
  */
 final class DemandDrivenBatchOperator<T> extends AbstractMulti<T> {
 
+    /**
+     * Outcome of persisting one batch chunk, allowing fallback paths to emit committed prefix items
+     * downstream in order before terminating the stream with the failing item's error.
+     */
+    record BatchOutcome<T>(List<T> committedItems, Optional<Throwable> failure) {
+        BatchOutcome {
+            committedItems = committedItems == null ? List.of() : List.copyOf(committedItems);
+            failure = failure == null ? Optional.empty() : failure;
+        }
+
+        static <T> BatchOutcome<T> success(List<T> items) {
+            return new BatchOutcome<>(items, Optional.empty());
+        }
+
+        static <T> BatchOutcome<T> partialFailure(List<T> committedItems, Throwable failure) {
+            return new BatchOutcome<>(
+                committedItems,
+                Optional.of(Objects.requireNonNull(failure, "failure must not be null")));
+        }
+    }
+
     private final Multi<T> upstream;
     private final int maxBatchSize;
-    private final Function<List<T>, Uni<List<T>>> batchProcessor;
+    private final Function<List<T>, Uni<BatchOutcome<T>>> batchProcessor;
 
     private DemandDrivenBatchOperator(
         Multi<T> upstream,
         int maxBatchSize,
-        Function<List<T>, Uni<List<T>>> batchProcessor
+        Function<List<T>, Uni<BatchOutcome<T>>> batchProcessor
     ) {
         this.upstream = Objects.requireNonNull(upstream, "upstream must not be null");
         if (maxBatchSize < 1) {
@@ -69,6 +93,22 @@ final class DemandDrivenBatchOperator<T> extends AbstractMulti<T> {
         Multi<T> upstream,
         int maxBatchSize,
         Function<List<T>, Uni<List<T>>> batchProcessor
+    ) {
+        Objects.requireNonNull(batchProcessor, "batchProcessor must not be null");
+        return applyWithOutcome(
+            upstream,
+            maxBatchSize,
+            batch -> {
+                Uni<List<T>> result = Objects.requireNonNull(
+                    batchProcessor.apply(batch), "batchProcessor returned null Uni");
+                return result.onItem().transform(BatchOutcome::success);
+            });
+    }
+
+    static <T> Multi<T> applyWithOutcome(
+        Multi<T> upstream,
+        int maxBatchSize,
+        Function<List<T>, Uni<BatchOutcome<T>>> batchProcessor
     ) {
         return new DemandDrivenBatchOperator<>(upstream, maxBatchSize, batchProcessor);
     }
@@ -85,7 +125,7 @@ final class DemandDrivenBatchOperator<T> extends AbstractMulti<T> {
 
         private final MultiSubscriber<? super T> downstream;
         private final int maxBatchSize;
-        private final Function<List<T>, Uni<List<T>>> batchProcessor;
+        private final Function<List<T>, Uni<BatchOutcome<T>>> batchProcessor;
 
         private final Object lock = new Object();
         private final ArrayDeque<T> buffer = new ArrayDeque<>();
@@ -98,6 +138,7 @@ final class DemandDrivenBatchOperator<T> extends AbstractMulti<T> {
         private int inFlightBatchSize;
         private boolean upstreamCompleted;
         private Throwable failure;
+        private Throwable deferredFailure;
         private boolean cancelled;
         private boolean terminated;
         private boolean draining;
@@ -106,7 +147,7 @@ final class DemandDrivenBatchOperator<T> extends AbstractMulti<T> {
         private BatchProcessorSubscriber(
             MultiSubscriber<? super T> downstream,
             int maxBatchSize,
-            Function<List<T>, Uni<List<T>>> batchProcessor
+            Function<List<T>, Uni<BatchOutcome<T>>> batchProcessor
         ) {
             this.downstream = downstream;
             this.maxBatchSize = maxBatchSize;
@@ -136,7 +177,7 @@ final class DemandDrivenBatchOperator<T> extends AbstractMulti<T> {
         public void onItem(T item) {
             Objects.requireNonNull(item, "Reactive Streams item must not be null");
             synchronized (lock) {
-                if (cancelled || terminated) {
+                if (cancelled || terminated || deferredFailure != null) {
                     return;
                 }
                 if (requestedFromUpstream > 0) {
@@ -247,16 +288,27 @@ final class DemandDrivenBatchOperator<T> extends AbstractMulti<T> {
             drain();
         }
 
-        private void onBatchSuccess(List<T> committedItems) {
+        private void onBatchOutcome(BatchOutcome<T> outcome) {
+            Flow.Subscription upstreamToCancel = null;
             synchronized (lock) {
                 if (cancelled || terminated) {
                     return;
                 }
                 inFlightBatch = null;
                 inFlightBatchSize = 0;
-                if (committedItems != null) {
-                    readyToEmit.addAll(committedItems);
+                if (outcome != null && !outcome.committedItems().isEmpty()) {
+                    readyToEmit.addAll(outcome.committedItems());
                 }
+                if (outcome != null && outcome.failure().isPresent()) {
+                    if (deferredFailure == null) {
+                        deferredFailure = outcome.failure().get();
+                    }
+                    buffer.clear();
+                    upstreamToCancel = upstreamSubscription;
+                }
+            }
+            if (upstreamToCancel != null) {
+                upstreamToCancel.cancel();
             }
             drain();
         }
@@ -291,6 +343,7 @@ final class DemandDrivenBatchOperator<T> extends AbstractMulti<T> {
                 draining = true;
             }
 
+            boolean releasedNormally = false;
             try {
                 while (true) {
                     T nextItemToEmit = null;
@@ -303,6 +356,8 @@ final class DemandDrivenBatchOperator<T> extends AbstractMulti<T> {
                     synchronized (lock) {
                         drainPending = false;
                         if (cancelled || terminated) {
+                            draining = false;
+                            releasedNormally = true;
                             return;
                         }
 
@@ -314,7 +369,10 @@ final class DemandDrivenBatchOperator<T> extends AbstractMulti<T> {
                             if (downstreamDemand != Long.MAX_VALUE) {
                                 downstreamDemand--;
                             }
-                        } else if (inFlightBatchSize == 0 && !buffer.isEmpty()) {
+                        } else if (deferredFailure != null && readyToEmit.isEmpty()) {
+                            terminalFailure = deferredFailure;
+                            terminated = true;
+                        } else if (deferredFailure == null && inFlightBatchSize == 0 && !buffer.isEmpty()) {
                             int count = Math.min(maxBatchSize, buffer.size());
                             List<T> chunk = new ArrayList<>(count);
                             for (int i = 0; i < count; i++) {
@@ -322,13 +380,14 @@ final class DemandDrivenBatchOperator<T> extends AbstractMulti<T> {
                             }
                             batchToDispatch = List.copyOf(chunk);
                             inFlightBatchSize = chunk.size();
-                        } else if (upstreamCompleted
+                        } else if (deferredFailure == null
+                            && upstreamCompleted
                             && buffer.isEmpty()
                             && readyToEmit.isEmpty()
                             && inFlightBatchSize == 0) {
                             emitComplete = true;
                             terminated = true;
-                        } else if (!upstreamCompleted && upstreamSubscription != null) {
+                        } else if (deferredFailure == null && !upstreamCompleted && upstreamSubscription != null) {
                             long pendingTotal = addCapped(
                                 (long) readyToEmit.size() + inFlightBatchSize + buffer.size(),
                                 requestedFromUpstream);
@@ -349,6 +408,10 @@ final class DemandDrivenBatchOperator<T> extends AbstractMulti<T> {
 
                     if (terminalFailure != null) {
                         downstream.onFailure(terminalFailure);
+                        synchronized (lock) {
+                            draining = false;
+                            releasedNormally = true;
+                        }
                         return;
                     }
                     if (nextItemToEmit != null) {
@@ -361,6 +424,10 @@ final class DemandDrivenBatchOperator<T> extends AbstractMulti<T> {
                     }
                     if (emitComplete) {
                         downstream.onCompletion();
+                        synchronized (lock) {
+                            draining = false;
+                            releasedNormally = true;
+                        }
                         return;
                     }
                     if (upstreamRequestToSend > 0 && upstreamSub != null) {
@@ -371,19 +438,22 @@ final class DemandDrivenBatchOperator<T> extends AbstractMulti<T> {
                     synchronized (lock) {
                         if (!drainPending) {
                             draining = false;
+                            releasedNormally = true;
                             return;
                         }
                     }
                 }
             } finally {
-                synchronized (lock) {
-                    draining = false;
+                if (!releasedNormally) {
+                    synchronized (lock) {
+                        draining = false;
+                    }
                 }
             }
         }
 
         private void dispatchBatch(List<T> chunk) {
-            Uni<List<T>> batchUni;
+            Uni<BatchOutcome<T>> batchUni;
             try {
                 batchUni = Objects.requireNonNull(batchProcessor.apply(chunk),
                     "batchProcessor returned null Uni");
@@ -392,11 +462,11 @@ final class DemandDrivenBatchOperator<T> extends AbstractMulti<T> {
                 return;
             }
             Cancellable cancellable = batchUni.subscribe().with(
-                this::onBatchSuccess,
+                this::onBatchOutcome,
                 this::onBatchFailure);
             boolean cancelImmediately = false;
             synchronized (lock) {
-                if (cancelled || terminated) {
+                if (cancelled || terminated || failure != null || deferredFailure != null) {
                     cancelImmediately = true;
                 } else if (inFlightBatchSize > 0) {
                     inFlightBatch = cancellable;

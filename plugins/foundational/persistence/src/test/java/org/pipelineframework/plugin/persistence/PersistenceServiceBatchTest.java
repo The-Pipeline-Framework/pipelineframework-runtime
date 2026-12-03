@@ -319,6 +319,132 @@ class PersistenceServiceBatchTest {
         }
     }
 
+    @Test
+    @SuppressWarnings("unchecked")
+    void batchFallbackUnderFailPolicyEmitsCommittedPrefixBeforeTerminalFailure() throws Exception {
+        Vertx vertx = Vertx.vertx();
+        try {
+            Mutiny.SessionFactory sessionFactory = mock(Mutiny.SessionFactory.class);
+            Mutiny.StatelessSession statelessSession = mock(Mutiny.StatelessSession.class);
+            List<String> insertedIndividually = new ArrayList<>();
+
+            when(statelessSession.insertMultiple(any(List.class)))
+                .thenReturn(Uni.createFrom().failure(new RuntimeException("duplicate key value violates unique constraint")));
+            when(statelessSession.insert(any())).thenAnswer(invocation -> {
+                SnapshotEntity entity = invocation.getArgument(0);
+                if ("dup".equals(entity.id)) {
+                    return Uni.createFrom().failure(new RuntimeException("duplicate key value violates unique constraint"));
+                }
+                insertedIndividually.add(entity.id);
+                return Uni.createFrom().voidItem();
+            });
+            when(sessionFactory.withStatelessTransaction(any(Function.class))).thenAnswer(invocation -> {
+                Function<Mutiny.StatelessSession, Uni<Object>> work = invocation.getArgument(0);
+                return work.apply(statelessSession);
+            });
+
+            StatelessReactivePersistenceProvider provider = newStatelessProvider(() -> Optional.of(sessionFactory));
+            PersistenceConfig cfg = config("fail",
+                Optional.of(PersistenceConstants.STATELESS_REACTIVE_PROVIDER_CLASS), true, 8, Optional.empty());
+            MappedPersistenceService service = new MappedPersistenceService();
+            service.persistenceManager = managerWithProviders(List.of(provider), cfg);
+            service.config = cfg;
+            service.vertx = vertx;
+
+            io.smallrye.mutiny.helpers.test.AssertSubscriber<CanonicalItem> sub = service
+                .process(Multi.createFrom().items(
+                    new CanonicalItem("ok"),
+                    new CanonicalItem("dup"),
+                    new CanonicalItem("after")))
+                .subscribe().withSubscriber(io.smallrye.mutiny.helpers.test.AssertSubscriber.create(10));
+
+            sub.awaitFailure();
+            assertEquals(List.of(new CanonicalItem("ok")), sub.getItems(),
+                "Committed prefix item must reach downstream before fallback failure terminates stream");
+            assertEquals(List.of("ok"), insertedIndividually);
+            assertTrue(sub.getFailure() instanceof NonRetryableException);
+        } finally {
+            vertx.close().toCompletionStage().toCompletableFuture().join();
+        }
+    }
+
+    @Test
+    void heterogeneousBatchDoesNotReplayCommittedEntityAndReportsPartialProgress() throws Exception {
+        record EntityA(String id) {}
+        record EntityB(String id) {}
+
+        List<String> persistedA = new ArrayList<>();
+        PersistenceProvider<Object> providerA = new PersistenceProvider<>() {
+            @Override
+            public Class<Object> type() {
+                return Object.class;
+            }
+
+            @Override
+            public Uni<Object> persist(Object entity) {
+                EntityA a = (EntityA) entity;
+                persistedA.add(a.id());
+                return Uni.createFrom().item(entity);
+            }
+
+            @Override
+            public boolean supports(Object entity) {
+                return entity instanceof EntityA;
+            }
+
+            @Override
+            public boolean supportsBatch() {
+                return true;
+            }
+        };
+        PersistenceProvider<Object> providerB = new PersistenceProvider<>() {
+            @Override
+            public Class<Object> type() {
+                return Object.class;
+            }
+
+            @Override
+            public Uni<Object> persist(Object entity) {
+                return Uni.createFrom().failure(new RuntimeException("duplicate key value violates unique constraint"));
+            }
+
+            @Override
+            public boolean supports(Object entity) {
+                return entity instanceof EntityB;
+            }
+
+            @Override
+            public boolean supportsBatch() {
+                return true;
+            }
+        };
+
+        PersistenceConfig cfg = config("fail", Optional.empty(), true, 8, Optional.empty());
+        PersistenceManager manager = managerWithProviders(List.of(providerA, providerB), cfg);
+
+        // 1) Direct PersistenceManager.persistBatch reports partial progress when fallback fails mid-batch.
+        PartialBatchPersistenceException partial = assertThrows(PartialBatchPersistenceException.class,
+            () -> manager.persistBatch(List.of(new EntityA("a-direct"), new EntityB("b-direct"))).await().indefinitely());
+        assertEquals(List.of(new EntityA("a-direct")), partial.committedEntities());
+        assertEquals(1, partial.failedIndex());
+
+        // 2) PersistenceService skips single-provider batch for heterogeneous items so EntityA commits once.
+        persistedA.clear();
+        PersistenceService<Object> service = new PersistenceService<>();
+        service.persistenceManager = manager;
+        service.config = cfg;
+
+        io.smallrye.mutiny.helpers.test.AssertSubscriber<Object> sub = service
+            .process(Multi.createFrom().items(new EntityA("a1"), new EntityB("b1")))
+            .subscribe().withSubscriber(io.smallrye.mutiny.helpers.test.AssertSubscriber.create(10));
+
+        sub.awaitFailure();
+        assertEquals(List.of("a1"), persistedA, "EntityA must be persisted exactly once without duplicate replay");
+        assertEquals(List.of(new EntityA("a1")), sub.getItems(),
+            "Committed EntityA must be emitted downstream before EntityB failure");
+        assertTrue(sub.getFailure() instanceof NonRetryableException);
+    }
+
     @SuppressWarnings("unchecked")
     private static PersistenceManager managerWithProviders(
         List<PersistenceProvider<?>> providers,

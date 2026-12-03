@@ -17,6 +17,7 @@
 package org.pipelineframework.step;
 
 import io.smallrye.mutiny.Multi;
+import io.smallrye.mutiny.Uni;
 
 /**
  * Interface for side effect pipeline steps that perform operations with side effects
@@ -36,6 +37,12 @@ public interface StepSideEffect<I> extends Configurable, StepOneToOne<I, I> {
      * Declares whether this side-effect step provides a specialised intra-execution stream
      * execution path via {@link #applyStream(Multi)}.
      *
+     * <p>A step returning {@code true} owns its intra-stream batching and concurrency strategy inside
+     * {@link #applyStream(Multi)}; {@code pipeline.parallelism=PARALLEL} does not wrap the stream
+     * in per-item {@code merge(maxConcurrency)}, although the executor still enforces
+     * {@code ThreadSafety.UNSAFE} and {@code OrderingRequirement.STRICT_REQUIRED} policy guards
+     * before entering stream execution.</p>
+     *
      * @return {@code true} to execute over {@link Multi} streams via {@link #applyStream(Multi)},
      *         {@code false} to retain per-item {@link StepOneToOne} execution
      */
@@ -47,10 +54,16 @@ public interface StepSideEffect<I> extends Configurable, StepOneToOne<I, I> {
      * Applies this side-effect step over an intra-execution stream while returning the original
      * items unchanged once their side effects complete.
      *
+     * <p>The default implementation delegates each item sequentially to
+     * {@link StepOneToOne#apply(Uni)} so configured per-item retry and rejection policies remain
+     * intact without replaying previously completed items.</p>
+     *
      * @param inputs the upstream stream within a single pipeline execution
      * @return the stream emitting the original items after side-effect completion
      */
     default Multi<I> applyStream(Multi<I> inputs) {
-        return inputs.onItem().transformToUni(this::applyOneToOne).concatenate();
+        return inputs.onItem()
+            .transformToUni(item -> apply(Uni.createFrom().item(item)))
+            .concatenate();
     }
 }

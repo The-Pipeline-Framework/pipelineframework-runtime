@@ -28,7 +28,6 @@ import jakarta.inject.Inject;
 
 import io.quarkus.arc.Unremovable;
 import io.quarkus.arc.ClientProxy;
-import io.smallrye.mutiny.Multi;
 import io.smallrye.mutiny.Uni;
 import org.jboss.logging.Logger;
 import org.pipelineframework.annotation.ParallelismHint;
@@ -153,8 +152,35 @@ public class PersistenceManager {
     }
 
     /**
+     * Indicates whether a single batch-capable persistence provider supports every entity in the
+     * given batch (independent of the caller's current thread context, which {@link PersistenceService}
+     * adapts before invoking {@link #persistBatch(List)}).
+     *
+     * @param entities candidate entities to persist together
+     * @return {@code true} when a single provider supporting {@code supportsBatch()} handles every
+     *         entity in {@code entities}
+     */
+    public boolean supportsBatchForAll(List<?> entities) {
+        if (entities == null || entities.isEmpty() || providers == null || providers.isEmpty()) {
+            return false;
+        }
+        if (hasConfiguredProvider()) {
+            PersistenceProvider<?> provider = resolveConfiguredProvider(configuredProviderClass().get().trim());
+            return provider.supportsBatch() && entities.stream().allMatch(provider::supports);
+        }
+        for (PersistenceProvider<?> provider : defaultEligibleProviders()) {
+            if (provider.supportsBatch() && entities.stream().allMatch(provider::supports)) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    /**
      * Persist a batch of entities using the resolved persistence provider when all entities are supported
-     * by the same batch-capable provider, otherwise falling back cleanly per entity.
+     * by the same batch-capable provider, otherwise falling back sequentially per entity while
+     * reporting committed prefix entities via {@link PartialBatchPersistenceException} if a later
+     * entity fails.
      *
      * @param <T> entity type
      * @param entities non-null list of entities to persist
@@ -181,15 +207,14 @@ public class PersistenceManager {
             LOG.debugf("About to persist batch of %d entities with provider: %s", batch.size(), provider.getClass().getName());
             return typed.persistBatch(batch);
         }
-        return Multi.createFrom().iterable(batch)
-            .onItem().transformToUniAndConcatenate(this::persist)
-            .collect().asList()
-            .onItem().transform(List::copyOf);
+        return persistSequentiallyTrackingProgress(batch, false);
     }
 
     /**
      * Persist or update a batch of entities using the resolved persistence provider when all entities
-     * are supported by the same batch-capable provider, otherwise falling back cleanly per entity.
+     * are supported by the same batch-capable provider, otherwise falling back sequentially per entity
+     * while reporting committed prefix entities via {@link PartialBatchPersistenceException} if a later
+     * entity fails.
      *
      * @param <T> entity type
      * @param entities non-null list of entities to persist or update
@@ -216,15 +241,35 @@ public class PersistenceManager {
             LOG.debugf("About to persist or update batch of %d entities with provider: %s", batch.size(), provider.getClass().getName());
             return typed.persistOrUpdateBatch(batch);
         }
-        return Multi.createFrom().iterable(batch)
-            .onItem().transformToUniAndConcatenate(this::persistOrUpdate)
-            .collect().asList()
-            .onItem().transform(List::copyOf);
+        return persistSequentiallyTrackingProgress(batch, true);
+    }
+
+    private <T> Uni<List<T>> persistSequentiallyTrackingProgress(List<T> batch, boolean upsert) {
+        List<T> committed = new java.util.ArrayList<>(batch.size());
+        return persistSequentiallyAt(batch, 0, upsert, committed);
+    }
+
+    private <T> Uni<List<T>> persistSequentiallyAt(List<T> batch, int index, boolean upsert, List<T> committed) {
+        if (index >= batch.size()) {
+            return Uni.createFrom().item(List.copyOf(committed));
+        }
+        T current = batch.get(index);
+        Uni<T> write = upsert ? persistOrUpdate(current) : persist(current);
+        return write.onItemOrFailure().transformToUni((persisted, failure) -> {
+            if (failure != null) {
+                if (committed.isEmpty()) {
+                    return Uni.createFrom().failure(failure);
+                }
+                return Uni.createFrom().failure(new PartialBatchPersistenceException(committed, index, failure));
+            }
+            committed.add(persisted);
+            return persistSequentiallyAt(batch, index + 1, upsert, committed);
+        });
     }
 
     private <T> Optional<PersistenceProvider<?>> resolveBatchProvider(List<T> batch) {
         PersistenceProvider<?> first = resolveProvider(batch.getFirst());
-        if (first == null) {
+        if (first == null || !first.supportsBatch()) {
             return Optional.empty();
         }
         for (int i = 1; i < batch.size(); i++) {

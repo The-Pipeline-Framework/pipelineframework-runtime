@@ -217,4 +217,57 @@ class DemandDrivenBatchOperatorTest {
         assertTrue(upstreamCancelled.get());
         assertTrue(batchCancelled.get());
     }
+
+    @Test
+    void partialFailureEmitsCommittedPrefixBeforeSignallingError() {
+        RuntimeException itemError = new RuntimeException("second item failed");
+        Multi<String> batched = DemandDrivenBatchOperator.applyWithOutcome(
+            Multi.createFrom().items("a", "b", "c"),
+            4,
+            batch -> Uni.createFrom().item(
+                DemandDrivenBatchOperator.BatchOutcome.partialFailure(List.of("a"), itemError)));
+
+        AssertSubscriber<String> downstream = batched.subscribe().withSubscriber(AssertSubscriber.create(0));
+        downstream.request(1);
+        assertEquals(List.of("a"), downstream.getItems());
+        downstream.assertFailedWith(RuntimeException.class, "second item failed");
+    }
+
+    @Test
+    void cancelsInFlightBatchHandleWhenUpstreamFailsBeforeRegistration() {
+        AtomicBoolean batchCancelled = new AtomicBoolean(false);
+        java.util.concurrent.atomic.AtomicReference<Flow.Subscriber<? super Integer>> subscriberRef =
+            new java.util.concurrent.atomic.AtomicReference<>();
+
+        Multi<Integer> upstream = Multi.createFrom().publisher(subscriber -> {
+            subscriberRef.set(subscriber);
+            subscriber.onSubscribe(new Flow.Subscription() {
+                private boolean emitted;
+
+                @Override
+                public void request(long n) {
+                    if (!emitted) {
+                        emitted = true;
+                        subscriber.onNext(1);
+                    }
+                }
+
+                @Override
+                public void cancel() {
+                }
+            });
+        });
+
+        Multi<Integer> batched = DemandDrivenBatchOperator.apply(upstream, 4, batch -> {
+            // Simulate upstream failing while batchProcessor is constructing the batch Uni,
+            // before the returned handle is registered in dispatchBatch.
+            subscriberRef.get().onError(new IllegalStateException("upstream failed mid-dispatch"));
+            return Uni.createFrom().<List<Integer>>nothing()
+                .onCancellation().invoke(() -> batchCancelled.set(true));
+        });
+
+        AssertSubscriber<Integer> downstream = batched.subscribe().withSubscriber(AssertSubscriber.create(4));
+        downstream.assertFailedWith(IllegalStateException.class, "upstream failed mid-dispatch");
+        assertTrue(batchCancelled.get(), "Returned batch handle must be cancelled when failure preceded registration");
+    }
 }
