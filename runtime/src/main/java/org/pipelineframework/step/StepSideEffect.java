@@ -16,17 +16,41 @@
 
 package org.pipelineframework.step;
 
+import io.smallrye.mutiny.Multi;
 
 /**
  * Interface for side effect pipeline steps that perform operations with side effects
  * but pass the original input item downstream unchanged.
- * 
- * <p>This interface represents a 1 -> side-effect (async) transformation where an input item
+ *
+ * <p>This interface represents a 1 -&gt; side-effect (async) transformation where an input item
  * triggers an asynchronous side effect operation, but the original item continues down
- * the pipeline unchanged.</p>
- * 
+ * the pipeline unchanged. Implementations that support intra-execution stream coalescing
+ * (such as demand-driven batched persistence) may override {@link #supportsStreamExecution()}
+ * and {@link #applyStream(Multi)}.</p>
+ *
  * @param <I> the type of input item
  */
 public interface StepSideEffect<I> extends Configurable, StepOneToOne<I, I> {
 
+    /**
+     * Declares whether this side-effect step provides a specialised intra-execution stream
+     * execution path via {@link #applyStream(Multi)}.
+     *
+     * @return {@code true} to execute over {@link Multi} streams via {@link #applyStream(Multi)},
+     *         {@code false} to retain per-item {@link StepOneToOne} execution
+     */
+    default boolean supportsStreamExecution() {
+        return false;
+    }
+
+    /**
+     * Applies this side-effect step over an intra-execution stream while returning the original
+     * items unchanged once their side effects complete.
+     *
+     * @param inputs the upstream stream within a single pipeline execution
+     * @return the stream emitting the original items after side-effect completion
+     */
+    default Multi<I> applyStream(Multi<I> inputs) {
+        return inputs.onItem().transformToUni(this::applyOneToOne).concatenate();
+    }
 }

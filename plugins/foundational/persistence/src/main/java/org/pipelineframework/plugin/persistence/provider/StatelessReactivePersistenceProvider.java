@@ -16,6 +16,8 @@
 
 package org.pipelineframework.plugin.persistence.provider;
 
+import java.util.ArrayList;
+import java.util.List;
 import java.util.Objects;
 import java.util.Optional;
 import java.util.function.Supplier;
@@ -39,15 +41,17 @@ import org.pipelineframework.persistence.PersistenceProvider;
 
 /**
  * Opt-in stateless reactive persistence provider backed by Hibernate Reactive
- * {@link Mutiny.StatelessSession} (ADR-0095).
+ * {@link Mutiny.StatelessSession} (ADR-0095 / ADR-0099).
  *
  * <p>Avoids first-level persistence context accumulation and dirty checking during high-throughput
- * streaming persistence side-effects. Select explicitly via {@code persistence.provider.class} /
- * {@code -Apersistence.provider.class}.</p>
+ * streaming persistence side-effects, and supports native single-transaction batch writes via
+ * {@link Mutiny.StatelessSession#insertMultiple(List)} and
+ * {@link Mutiny.StatelessSession#upsertMultiple(List)}. Select explicitly via
+ * {@code persistence.provider.class} / {@code -Apersistence.provider.class}.</p>
  */
 @ApplicationScoped
 @Unremovable
-@ParallelismHint(ordering = OrderingRequirement.STRICT_ADVISED, threadSafety = ThreadSafety.SAFE)
+@ParallelismHint(ordering = OrderingRequirement.RELAXED, threadSafety = ThreadSafety.SAFE)
 public class StatelessReactivePersistenceProvider implements PersistenceProvider<Object> {
 
     private static final Logger LOG = Logger.getLogger(StatelessReactivePersistenceProvider.class);
@@ -123,6 +127,87 @@ public class StatelessReactivePersistenceProvider implements PersistenceProvider
             .onFailure()
             .transform(t -> new PersistenceException(
                 "Failed to stateless-upsert entity of type " + entity.getClass().getName(), t));
+    }
+
+    @Override
+    public boolean supportsBatch() {
+        return true;
+    }
+
+    /**
+     * Inserts a non-empty batch of entities inside a single Hibernate Reactive stateless transaction
+     * via {@link Mutiny.StatelessSession#insertMultiple(List)}.
+     *
+     * @param entities non-null list of JPA entities to insert
+     * @return an unmodifiable list containing the original entities in input order after commit
+     */
+    @Override
+    public Uni<List<Object>> persistBatch(List<Object> entities) {
+        if (entities == null) {
+            return Uni.createFrom().failure(new IllegalArgumentException("Cannot persist a null entity batch"));
+        }
+        if (entities.isEmpty()) {
+            return Uni.createFrom().item(List.of());
+        }
+        List<Object> batch;
+        try {
+            batch = List.copyOf(entities);
+        } catch (NullPointerException e) {
+            return Uni.createFrom().failure(new IllegalArgumentException("Cannot persist a batch containing null entities", e));
+        }
+        LOG.tracef("Stateless-inserting batch of %d entities", batch.size());
+        return Uni.createFrom().deferred(() -> requireSessionFactory()
+                .withStatelessTransaction(session -> session.insertMultiple(batch).replaceWith(batch)))
+            .onFailure()
+            .transform(t -> new PersistenceException(
+                "Failed to stateless-insert batch of " + batch.size() + " entities", t));
+    }
+
+    /**
+     * Inserts entities with {@code null} identifiers and upserts entities with assigned identifiers
+     * inside a single Hibernate Reactive stateless transaction.
+     *
+     * @param entities non-null list of JPA entities to insert or upsert
+     * @return an unmodifiable list containing the original entities in input order after commit
+     */
+    @Override
+    public Uni<List<Object>> persistOrUpdateBatch(List<Object> entities) {
+        if (entities == null) {
+            return Uni.createFrom().failure(new IllegalArgumentException("Cannot persist or update a null entity batch"));
+        }
+        if (entities.isEmpty()) {
+            return Uni.createFrom().item(List.of());
+        }
+        List<Object> batch;
+        try {
+            batch = List.copyOf(entities);
+        } catch (NullPointerException e) {
+            return Uni.createFrom().failure(new IllegalArgumentException("Cannot persist or update a batch containing null entities", e));
+        }
+        LOG.tracef("Stateless-upserting batch of %d entities", batch.size());
+        return Uni.createFrom().deferred(() -> requireSessionFactory()
+                .withStatelessTransaction(session -> {
+                    List<Object> toInsert = new ArrayList<>();
+                    List<Object> toUpsert = new ArrayList<>();
+                    for (Object entity : batch) {
+                        if (session.getIdentifier(entity) == null) {
+                            toInsert.add(entity);
+                        } else {
+                            toUpsert.add(entity);
+                        }
+                    }
+                    Uni<Void> write = Uni.createFrom().voidItem();
+                    if (!toInsert.isEmpty()) {
+                        write = write.chain(() -> session.insertMultiple(toInsert));
+                    }
+                    if (!toUpsert.isEmpty()) {
+                        write = write.chain(() -> session.upsertMultiple(toUpsert));
+                    }
+                    return write.replaceWith(batch);
+                }))
+            .onFailure()
+            .transform(t -> new PersistenceException(
+                "Failed to stateless-upsert batch of " + batch.size() + " entities", t));
     }
 
     @Override

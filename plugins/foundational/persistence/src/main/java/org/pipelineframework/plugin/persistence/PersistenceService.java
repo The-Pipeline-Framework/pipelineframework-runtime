@@ -18,15 +18,19 @@ package org.pipelineframework.plugin.persistence;
 
 import java.time.Duration;
 import java.util.ArrayDeque;
+import java.util.ArrayList;
 import java.util.Collections;
 import java.util.IdentityHashMap;
+import java.util.List;
 import java.util.Set;
 import java.util.concurrent.atomic.AtomicReference;
+import java.util.function.Supplier;
 import jakarta.inject.Inject;
 
 import io.quarkus.vertx.core.runtime.context.VertxContextSafetyToggle;
 import io.smallrye.common.vertx.ContextLocals;
 import io.smallrye.common.vertx.VertxContext;
+import io.smallrye.mutiny.Multi;
 import io.smallrye.mutiny.Uni;
 import io.smallrye.mutiny.subscription.Cancellable;
 import io.vertx.core.Context;
@@ -77,7 +81,119 @@ public class PersistenceService<T> implements ReactiveSideEffectService<T>, Para
             return Uni.createFrom().nullItem();
         }
 
-        return persistRepresentation(item).replaceWith(item);
+        return persistRepresentation(toPersistenceRepresentation(item)).replaceWith(item);
+    }
+
+    /**
+     * Translates a canonical domain item into its external persistence representation prior to storage.
+     *
+     * <p>Generated v3 persistence side-effect beans override this hook to apply their configured
+     * persistence {@code Mapper} identically for both single-item and batched stream persistence.</p>
+     *
+     * @param item non-null domain item
+     * @return the persistence representation passed to {@link PersistenceManager}
+     */
+    protected Object toPersistenceRepresentation(T item) {
+        return item;
+    }
+
+    /**
+     * Declares whether intra-execution demand-driven stream batching is active for the currently
+     * configured provider and settings.
+     *
+     * @return {@code true} when batching is enabled, {@code batch.max-size > 1}, and the active
+     *         provider supports native batch persistence
+     */
+    @Override
+    public boolean supportsStreamExecution() {
+        return config != null
+            && config.batchEnabled()
+            && config.batchMaxSize() > 1
+            && persistenceManager != null
+            && persistenceManager.supportsBatch();
+    }
+
+    /**
+     * Persists a stream of items within a single pipeline execution. When {@link #supportsStreamExecution()}
+     * is {@code true}, uses demand-driven ("coalesce-while-busy") batching so items commit in single
+     * transactions without stalling sparse streams or over-prefetching past downstream backpressure.
+     *
+     * @param input the intra-execution stream of items to persist
+     * @return the stream emitting the original items unchanged after persistence commit
+     */
+    @Override
+    public Multi<T> process(Multi<T> input) {
+        if (input == null) {
+            return Multi.createFrom().failure(new IllegalArgumentException("input stream must not be null"));
+        }
+        if (!supportsStreamExecution()) {
+            return ReactiveSideEffectService.super.process(input);
+        }
+        return DemandDrivenBatchOperator.apply(input, config.batchMaxSize(), this::persistItemBatch);
+    }
+
+    private Uni<List<T>> persistItemBatch(List<T> items) {
+        if (items.isEmpty()) {
+            return Uni.createFrom().item(List.of());
+        }
+        if (items.size() == 1) {
+            T single = items.getFirst();
+            return process(single).onItem().transform(List::of);
+        }
+        if (persistenceManager == null) {
+            return Uni.createFrom().failure(new IllegalStateException("PersistenceManager is not available"));
+        }
+        List<Object> representations = new ArrayList<>(items.size());
+        for (T item : items) {
+            representations.add(toPersistenceRepresentation(item));
+        }
+        List<Object> immutableReps = List.copyOf(representations);
+        Uni<List<Object>> batchWrite;
+        try {
+            boolean useVertx = shouldUseVertxContext();
+            batchWrite = !useVertx
+                ? runOnBlockingContext(() -> persistenceManager.persistBatch(immutableReps))
+                : (hasManagedReactiveContext()
+                    ? persistenceManager.persistBatch(immutableReps)
+                    : runOnVertxContext(() -> persistenceManager.persistBatch(immutableReps)));
+        } catch (IllegalStateException failure) {
+            batchWrite = Uni.createFrom().failure(failure);
+        }
+        return batchWrite
+            .replaceWith(items)
+            .onFailure().recoverWithUni(failure -> handleBatchFailure(items, immutableReps, failure));
+    }
+
+    private Uni<List<T>> handleBatchFailure(List<T> items, List<Object> representations, Throwable failure) {
+        if (isTransientDbError(failure)) {
+            logger.error("Transient database error while persisting batch", failure);
+            return Uni.createFrom().failure(failure);
+        }
+        DuplicateKeyPolicy policy = DuplicateKeyPolicy.fromConfig(config != null ? config.duplicateKey() : null);
+        if (isDuplicateKeyError(failure) && policy == DuplicateKeyPolicy.UPSERT) {
+            logger.debugf("Duplicate key detected in persistence batch of %d items; retrying batch with UPSERT",
+                items.size());
+            Uni<List<Object>> upsertWrite = !shouldUseVertxContext()
+                ? runOnBlockingContext(() -> persistenceManager.persistOrUpdateBatch(representations))
+                : (hasManagedReactiveContext()
+                    ? persistenceManager.persistOrUpdateBatch(representations)
+                    : runOnVertxContext(() -> persistenceManager.persistOrUpdateBatch(representations)));
+            return upsertWrite
+                .replaceWith(items)
+                .onFailure().recoverWithUni(upsertFailure -> isTransientDbError(upsertFailure)
+                    ? Uni.createFrom().failure(upsertFailure)
+                    : persistItemsIndividually(items));
+        }
+        logger.debugf("Persistence batch of %d items failed non-transiently; falling back to per-item persistence",
+            items.size());
+        return persistItemsIndividually(items);
+    }
+
+    private Uni<List<T>> persistItemsIndividually(List<T> items) {
+        return Multi.createFrom().iterable(items)
+            .onItem().transformToUniAndConcatenate(this::process)
+            .collect().asList()
+            .onItem().transform(List::copyOf);
     }
 
     /**
@@ -102,9 +218,10 @@ public class PersistenceService<T> implements ReactiveSideEffectService<T>, Para
         Uni<R> persistUni;
         try {
             boolean useVertx = shouldUseVertxContext();
+            boolean providerSafe = persistenceManager.threadSafety() == ThreadSafety.SAFE;
             persistUni = !useVertx
                 ? persistOnBlockingContext(representation)
-                : (hasManagedReactiveContext()
+                : (providerSafe && hasManagedReactiveContext()
                     ? persistenceManager.persist(representation)
                     : persistOnVertxContext(representation));
         } catch (IllegalStateException failure) {
@@ -122,7 +239,11 @@ public class PersistenceService<T> implements ReactiveSideEffectService<T>, Para
 
     /** Invoke blocking persistence providers away from a caller's Vert.x event-loop context. */
     private <R> Uni<R> persistOnBlockingContext(R representation) {
-        return BlockingExecutions.supply(this, () -> persistenceManager.persist(representation))
+        return runOnBlockingContext(() -> persistenceManager.persist(representation));
+    }
+
+    private <R> Uni<R> runOnBlockingContext(Supplier<Uni<R>> operationSupplier) {
+        return BlockingExecutions.supply(this, operationSupplier)
             .chain(operation -> operation);
     }
 
@@ -183,8 +304,12 @@ public class PersistenceService<T> implements ReactiveSideEffectService<T>, Para
      * @return a Uni that emits the persisted item on success, or fails with the underlying error or a timeout error if no item is emitted within the configured timeout
      */
     private <R> Uni<R> persistOnVertxContext(R item) {
+        return runOnVertxContext(() -> persistenceManager.persist(item));
+    }
+
+    private <R> Uni<R> runOnVertxContext(Supplier<Uni<R>> operationSupplier) {
         if (vertx == null) {
-            return persistenceManager.persist(item);
+            return operationSupplier.get();
         }
         int timeoutSeconds = config != null ? Math.max(1, config.vertxContextTimeoutSeconds()) : 30;
         Context baseContext = vertx.getOrCreateContext();
@@ -214,7 +339,7 @@ public class PersistenceService<T> implements ReactiveSideEffectService<T>, Para
                     }
                     ContextLocals.put(context, PersistenceConstants.SESSION_ON_DEMAND_KEY, Boolean.TRUE);
                     try {
-                        Cancellable subscription = persistenceManager.persist(item)
+                        Cancellable subscription = operationSupplier.get()
                             .subscribe().with(result -> {
                                 ContextLocals.remove(context, PersistenceConstants.SESSION_ON_DEMAND_KEY);
                                 emitter.complete(result);
@@ -491,6 +616,21 @@ public class PersistenceService<T> implements ReactiveSideEffectService<T>, Para
         if (persistenceManager == null) {
             return ThreadSafety.UNSAFE;
         }
-        return persistenceManager.threadSafety();
+        ThreadSafety providerSafety = persistenceManager.threadSafety();
+        if (providerSafety == ThreadSafety.SAFE) {
+            return ThreadSafety.SAFE;
+        }
+        if (vertx != null && isVertxProviderSelected()) {
+            return ThreadSafety.SAFE;
+        }
+        return ThreadSafety.UNSAFE;
+    }
+
+    private boolean isVertxProviderSelected() {
+        try {
+            return shouldUseVertxContext();
+        } catch (IllegalStateException ignored) {
+            return false;
+        }
     }
 }

@@ -335,6 +335,51 @@ class StatelessReactivePersistenceProviderTest {
         }
     }
 
+    @Test
+    @SuppressWarnings("unchecked")
+    void statelessProviderSupportsBatchInsertAndUpsertAndDeclaresRelaxedOrdering() throws Exception {
+        Mutiny.SessionFactory sessionFactory = mock(Mutiny.SessionFactory.class);
+        Mutiny.StatelessSession statelessSession = mock(Mutiny.StatelessSession.class);
+        StreamRecordEntity first = new StreamRecordEntity(null);
+        StreamRecordEntity second = new StreamRecordEntity("rec-2");
+        List<Object> batch = List.of(first, second);
+
+        when(statelessSession.insertMultiple(any(List.class))).thenReturn(Uni.createFrom().voidItem());
+        when(statelessSession.upsertMultiple(any(List.class))).thenReturn(Uni.createFrom().voidItem());
+        when(statelessSession.getIdentifier(first)).thenReturn(null);
+        when(statelessSession.getIdentifier(second)).thenReturn("rec-2");
+        when(sessionFactory.withStatelessTransaction(any(Function.class))).thenAnswer(invocation -> {
+            Function<Mutiny.StatelessSession, Uni<Object>> work = invocation.getArgument(0);
+            return work.apply(statelessSession);
+        });
+
+        StatelessReactivePersistenceProvider provider =
+            new StatelessReactivePersistenceProvider(() -> Optional.of(sessionFactory));
+
+        assertTrue(provider.supportsBatch());
+        assertEquals(
+            org.pipelineframework.parallelism.OrderingRequirement.RELAXED,
+            managerWithProviders(
+                List.of(provider),
+                config("fail", Optional.of(PersistenceConstants.STATELESS_REACTIVE_PROVIDER_CLASS)))
+                .orderingRequirement());
+
+        List<Object> inserted = provider.persistBatch(batch)
+            .subscribe().withSubscriber(UniAssertSubscriber.create())
+            .awaitItem()
+            .getItem();
+        assertEquals(batch, inserted);
+        verify(statelessSession).insertMultiple(batch);
+
+        List<Object> upserted = provider.persistOrUpdateBatch(batch)
+            .subscribe().withSubscriber(UniAssertSubscriber.create())
+            .awaitItem()
+            .getItem();
+        assertEquals(batch, upserted);
+        verify(statelessSession).insertMultiple(List.of(first));
+        verify(statelessSession).upsertMultiple(List.of(second));
+    }
+
     @SuppressWarnings("unchecked")
     private static PersistenceManager managerWithProviders(
         List<PersistenceProvider<?>> providers,
@@ -366,6 +411,21 @@ class StatelessReactivePersistenceProviderTest {
             @Override
             public int vertxContextTimeoutSeconds() {
                 return 10;
+            }
+
+            @Override
+            public boolean batchEnabled() {
+                return true;
+            }
+
+            @Override
+            public int batchMaxSize() {
+                return 64;
+            }
+
+            @Override
+            public Optional<String> ordering() {
+                return Optional.empty();
             }
         };
     }

@@ -64,6 +64,7 @@ import org.pipelineframework.step.ConfigurableStep;
 import org.pipelineframework.step.StepManyToMany;
 import org.pipelineframework.step.StepOneToMany;
 import org.pipelineframework.step.StepOneToOne;
+import org.pipelineframework.step.StepSideEffect;
 import org.pipelineframework.step.functional.ManyToOne;
 import org.pipelineframework.step.future.StepOneToOneCompletableFuture;
 import org.pipelineframework.telemetry.PipelineRunContext;
@@ -182,6 +183,22 @@ class PipelineStepExecutor {
                 stepTelemetry,
                 contextSnapshot,
                 awaitContextSnapshot);
+        }
+        if (resolvedStep instanceof StepSideEffect<?> sideEffectStep
+            && current instanceof Multi<?>
+            && sideEffectStep.supportsStreamExecution()) {
+            PipelineParallelismPolicyResolver.shouldParallelize(
+                sideEffectStep,
+                parallelismPolicy,
+                PipelineParallelismPolicyResolver.StepParallelismType.ONE_TO_ONE);
+            return applyStreamSideEffect(
+                sideEffectStep,
+                current,
+                stepTelemetry,
+                contextSnapshot,
+                awaitContextSnapshot,
+                branchingDescriptor,
+                branchExecutionTracker);
         }
         if (resolvedStep instanceof StepOneToOne<?, ?> stepOneToOne) {
             boolean parallel = PipelineParallelismPolicyResolver.shouldParallelize(
@@ -1161,7 +1178,7 @@ class PipelineStepExecutor {
         return (Multi<O>) (Multi<?>) Multi.createFrom().item(item);
     }
 
-    private static PipelineBranchRoutingException terminalMismatch(
+    static PipelineBranchRoutingException terminalMismatch(
         StepBranchingDescriptor branchingDescriptor,
         Object item) {
         String currentType = item == null ? "null" : item.getClass().getName();
@@ -1398,6 +1415,59 @@ class PipelineStepExecutor {
             PipelineStepTelemetry.of(telemetry, telemetryContext),
             contextSnapshot,
             awaitContextSnapshot);
+    }
+
+    @SuppressWarnings("unchecked")
+    private static <I> Multi<?> applyStreamSideEffect(
+        StepSideEffect<I> step,
+        Object current,
+        PipelineStepTelemetry telemetry,
+        PipelineContext contextSnapshot,
+        AwaitExecutionContext awaitContextSnapshot,
+        StepBranchingDescriptor branchingDescriptor,
+        BranchExecutionTracker branchExecutionTracker) {
+        String stepKey = TelemetryStepIdentity.resolveKey(step);
+        logger.debugf("Applying stream-capable side-effect step %s on intra-execution stream", step.getClass());
+        if (branchingDescriptor == null) {
+            Multi<I> typedInput = telemetry.consume(step.getClass(), (Multi<I>) current);
+            var replayScope = telemetry.beginPendingReplayStep(step.getClass(), stepKey, false);
+            Multi<I> finalInput = telemetry.recordInput(replayScope, typedInput);
+            Multi<I> scopedInput = scopedMultiInput(finalInput, contextSnapshot, awaitContextSnapshot);
+            Multi<I> result = withStepExecutionMulti(contextSnapshot, awaitContextSnapshot, () -> step.applyStream(scopedInput))
+                .onItem().invoke(output -> {
+                    if (step instanceof CacheReadBypass) {
+                        PipelineCacheStatusHolder.clear();
+                    }
+                    telemetry.recordOutput(replayScope, output);
+                });
+            return telemetry.instrument(
+                step.getClass(), stepKey, telemetry.produce(step.getClass(), result), false, replayScope);
+        }
+
+        BranchExecutionTracker tracker = branchExecutionTracker == null
+            ? new BranchExecutionTracker()
+            : branchExecutionTracker;
+        Multi<Object> rawInput = telemetry.consume(step.getClass(), (Multi<Object>) current);
+        var replayScope = telemetry.beginPendingReplayStep(step.getClass(), stepKey, false);
+        Runnable outputCleanup = step instanceof CacheReadBypass
+            ? PipelineCacheStatusHolder::clear
+            : () -> { };
+        Multi<Object> result = new BranchAwareStreamSideEffect<I>(
+            rawInput,
+            applicable -> {
+                Multi<I> recorded = telemetry.recordInput(replayScope, applicable);
+                Multi<I> scoped = scopedMultiInput(recorded, contextSnapshot, awaitContextSnapshot);
+                return withStepExecutionMulti(contextSnapshot, awaitContextSnapshot, () -> step.applyStream(scoped));
+            },
+            step.getClass(),
+            stepKey,
+            branchingDescriptor,
+            tracker,
+            telemetry,
+            replayScope,
+            outputCleanup);
+        return telemetry.instrument(
+            step.getClass(), stepKey, telemetry.produce(step.getClass(), result), false, replayScope);
     }
 
     @SuppressWarnings("unchecked")

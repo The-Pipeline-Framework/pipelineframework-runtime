@@ -85,6 +85,36 @@ class VThreadPersistenceProviderTest {
         verify(entityManager).persist(entity);
     }
 
+    @Test
+    void persistsAndMergesBatchesInsideSingleTransactionWithFlushAndClear() {
+        TestEntity e1 = new TestEntity();
+        TestEntity e2 = new TestEntity();
+        when(entityManagerInstance.isResolvable()).thenReturn(true);
+        when(entityManagerInstance.get()).thenReturn(entityManager);
+        when(entityManager.merge(e1)).thenReturn(e1);
+        when(entityManager.merge(e2)).thenReturn(e2);
+
+        assertTrue(provider.supportsBatch());
+
+        java.util.List<Object> persisted = provider.persistBatch(java.util.List.of(e1, e2))
+            .subscribe().withSubscriber(UniAssertSubscriber.create())
+            .awaitItem()
+            .getItem();
+        org.junit.jupiter.api.Assertions.assertEquals(java.util.List.of(e1, e2), persisted);
+        verify(entityManager).persist(e1);
+        verify(entityManager).persist(e2);
+        verify(entityManager).flush();
+        verify(entityManager).clear();
+
+        java.util.List<Object> merged = provider.persistOrUpdateBatch(java.util.List.of(e1, e2))
+            .subscribe().withSubscriber(UniAssertSubscriber.create())
+            .awaitItem()
+            .getItem();
+        org.junit.jupiter.api.Assertions.assertEquals(java.util.List.of(e1, e2), merged);
+        verify(entityManager).merge(e1);
+        verify(entityManager).merge(e2);
+    }
+
     @Setter
     @Getter
     @Entity
