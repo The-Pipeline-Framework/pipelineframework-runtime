@@ -39,6 +39,7 @@ import org.pipelineframework.config.pipeline.PipelineJson;
 import org.pipelineframework.execution.PipelineExecutionContext;
 import org.pipelineframework.execution.PipelineExecutionContextHolder;
 import org.pipelineframework.mapper.Mapper;
+import org.pipelineframework.runtime.parallel.ParallelArmScopeHolder;
 import org.pipelineframework.telemetry.QueryObservationTelemetry;
 
 /**
@@ -1028,12 +1029,16 @@ public class QueryStepSupport {
     }
 
     private String captureKey(PipelineExecutionContext context, QueryStepDescriptor descriptor, String inputJson) {
+        String armScopeSuffix = ParallelArmScopeHolder.get()
+            .map(scope -> ":" + scope)
+            .orElse("");
         String basis = context.tenantId()
             + ":" + context.executionId()
             + ":" + context.currentStepIndex()
             + ":" + descriptor.queryId()
             + ":" + descriptor.version()
-            + ":" + inputJson;
+            + ":" + inputJson
+            + armScopeSuffix;
         String tenant = Base64.getUrlEncoder().withoutPadding().encodeToString(
             context.tenantId().getBytes(StandardCharsets.UTF_8));
         return tenant + "." + HexFormat.of().formatHex(sha256(basis));
@@ -1052,6 +1057,9 @@ public class QueryStepSupport {
         NativeQuerySelector selector
     ) {
         Optional<PipelineExecutionContext> context = PipelineExecutionContextHolder.get();
+        String scopedStepId = ParallelArmScopeHolder.get()
+            .map(scope -> descriptor.stepId() + ":" + scope)
+            .orElseGet(descriptor::stepId);
         org.pipelineframework.connector.ConnectorInvocationTarget target =
             new org.pipelineframework.connector.ConnectorInvocationTarget(
                 selector.binding(), selector.operationIdentity());
@@ -1062,12 +1070,12 @@ public class QueryStepSupport {
                 execution.pipelineId(),
                 execution.contractVersion(),
                 execution.releaseVersion(),
-                descriptor.stepId(),
+                scopedStepId,
                 target,
                 execution.correlationId(),
                 execution.traceId(),
                 Optional.empty()))
-            .orElseGet(() -> ConnectorExecutionContext.forTarget(descriptor.stepId(), target));
+            .orElseGet(() -> ConnectorExecutionContext.forTarget(scopedStepId, target));
     }
 
     private static Throwable unwrapTransportFailure(Throwable failure) {

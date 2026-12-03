@@ -19,6 +19,13 @@ import java.util.concurrent.CompletionException;
 import jakarta.enterprise.inject.Instance;
 
 import org.junit.jupiter.api.Test;
+import org.pipelineframework.config.expression.InlineStepContract;
+import org.pipelineframework.config.expression.InlineStepKind;
+import org.pipelineframework.config.expression.PureExpr;
+import org.pipelineframework.config.expression.PureExprCanonicalizer;
+import org.pipelineframework.config.parallel.ParallelArmContract;
+import org.pipelineframework.config.parallel.ParallelContractCodec;
+import org.pipelineframework.config.parallel.ParallelForkJoinContract;
 import org.pipelineframework.connector.ConnectionRef;
 import org.pipelineframework.connector.ConnectionResolutionException;
 import org.pipelineframework.connector.ConnectionResolutionRequest;
@@ -28,6 +35,8 @@ import org.pipelineframework.orchestrator.CanonicalFunctionHostManyToManyStep;
 import org.pipelineframework.orchestrator.CanonicalFunctionHostManyToOneStep;
 import org.pipelineframework.orchestrator.CanonicalFunctionHostOneToManyStep;
 import org.pipelineframework.orchestrator.CanonicalFunctionHostStep;
+import org.pipelineframework.orchestrator.CanonicalInlineExpressionStep;
+import org.pipelineframework.orchestrator.CanonicalParallelJoinStep;
 import org.pipelineframework.orchestrator.DynamoForeignDispatchIntentStore;
 import org.pipelineframework.orchestrator.ForeignDispatchIntentStore;
 import org.pipelineframework.orchestrator.InMemoryForeignDispatchIntentStore;
@@ -165,6 +174,68 @@ class PolyglotStepAutoWirerTest {
             List.of(),
             List.of(),
             Map.of("schemaVersion", 1, "inputCanonicalTypeId", "Order", "outputCanonicalTypeId", "Summary"));
+    }
+
+    @Test
+    void autoWiresEngineHostedExpressionAndParallelStepsWithoutForeignHostUri() {
+        InlineStepContract proj = InlineStepContract.of(
+            InlineStepKind.PROJECT, "it", "Order", "Line",
+            new PureExpr.RecordConstruct("Line", Map.of(
+                "sku", new PureExpr.FieldAccess(new PureExpr.VarRef("it"), "id"))),
+            Optional.empty());
+        InlineStepContract armA = InlineStepContract.of(
+            InlineStepKind.PROJECT, "it", "Line", "Line",
+            new PureExpr.RecordConstruct("Line", Map.of(
+                "sku", new PureExpr.BuiltinCall(PureExpr.Builtin.UPPER, List.of(
+                    new PureExpr.FieldAccess(new PureExpr.VarRef("it"), "sku"))))),
+            Optional.empty());
+        InlineStepContract armB = InlineStepContract.of(
+            InlineStepKind.PROJECT, "it", "Line", "Summary",
+            new PureExpr.RecordConstruct("Summary", Map.of(
+                "total", new PureExpr.FieldAccess(new PureExpr.VarRef("it"), "sku"))),
+            Optional.empty());
+        ParallelForkJoinContract par = ParallelForkJoinContract.of(
+            "GatherPair", "Line", "PairJoin", false,
+            List.of(
+                new ParallelArmContract("upper", "gather-pair.par.upper", "Line", "Line", List.of(Map.of(
+                    "name", "UpperSku", "kind", "expression", "input", "Line", "output", "Line",
+                    "cardinality", "ONE_TO_ONE", "inlineExpression", PureExprCanonicalizer.toMap(armA)))),
+                new ParallelArmContract("summary", "gather-pair.par.summary", "Line", "Summary", List.of(Map.of(
+                    "name", "ToSummary", "kind", "expression", "input", "Line", "output", "Summary",
+                    "cardinality", "ONE_TO_ONE", "inlineExpression", PureExprCanonicalizer.toMap(armB))))));
+
+        Map<String, Map<String, Object>> types = new LinkedHashMap<>();
+        types.put("Order", recordDef("Order", List.of(field("id", "string"))));
+        types.put("Line", recordDef("Line", List.of(field("sku", "string"))));
+        types.put("Summary", recordDef("Summary", List.of(field("total", "string"))));
+        types.put("PairJoin", recordDef("PairJoin", List.of(
+            Map.of("name", "upper", "presence", "REQUIRED", "nullability", "NON_NULL",
+                "type", Map.of("kind", "named", "id", "Line")),
+            Map.of("name", "summary", "presence", "REQUIRED", "nullability", "NON_NULL",
+                "type", Map.of("kind", "named", "id", "Summary")))));
+
+        PipelineContractDescriptor contract = new PipelineContractDescriptor(
+            3, "engine-only", "v1", "hash-engine", "COMPUTE", "LOCAL", null, false, "MONOLITH",
+            List.of(
+                new PipelineBundleStepDescriptor(0, "ToLine", "expression", "ONE_TO_ONE", "Order", "Line",
+                    null, null, Map.of(), Map.of(), PureExprCanonicalizer.toMap(proj), Map.of()),
+                new PipelineBundleStepDescriptor(1, "GatherPair", "parallel", "ONE_TO_ONE", "Line", "PairJoin",
+                    null, null, Map.of(), Map.of(), Map.of(), ParallelContractCodec.toMap(par))),
+            PipelineBundleCapabilities.defaults(), types, "cat-fp-engine",
+            null, List.of(), List.of(), List.of(),
+            Map.of("schemaVersion", 1, "inputCanonicalTypeId", "Order", "outputCanonicalTypeId", "PairJoin"));
+
+        // Neither functionHostUri nor sharedSecret is set!
+        PolyglotRuntimeConfig engineOnlyCfg = config(
+            true, Optional.empty(), Map.of(), Optional.empty(), false, "memory", Optional.empty(), Map.of());
+        PolyglotStepAutoWirer wirer = new PolyglotStepAutoWirer(
+            engineOnlyCfg, resolverFor(contract), new InMemoryForeignDispatchIntentStore(),
+            Optional.empty(), Optional.empty());
+
+        List<Object> steps = wirer.loadOrderedSteps();
+        assertEquals(2, steps.size());
+        assertInstanceOf(CanonicalInlineExpressionStep.class, steps.get(0));
+        assertInstanceOf(CanonicalParallelJoinStep.class, steps.get(1));
     }
 
     private static Map<String, Object> recordDef(String id, List<Map<String, Object>> fields) {
