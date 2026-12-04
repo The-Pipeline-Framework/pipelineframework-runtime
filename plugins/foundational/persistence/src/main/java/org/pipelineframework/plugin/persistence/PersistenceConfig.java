@@ -48,4 +48,34 @@ public interface PersistenceConfig {
      */
     @WithDefault("30")
     int vertxContextTimeoutSeconds();
+
+    /**
+     * Enables demand-driven intra-execution batch persistence on {@code Multi} streams when the
+     * active {@link org.pipelineframework.persistence.PersistenceProvider} declares
+     * {@code supportsBatch() == true}.
+     *
+     * @return {@code true} when demand-driven intra-execution batching is enabled
+     */
+    @WithName("batch.enabled")
+    @WithDefault("true")
+    boolean batchEnabled();
+
+    /**
+     * Maximum number of items coalesced into a single intra-execution persistence transaction.
+     * Values {@code <= 1} disable batch coalescing.
+     *
+     * @return maximum persistence batch size
+     */
+    @WithName("batch.max-size")
+    @WithDefault("64")
+    int batchMaxSize();
+
+    /**
+     * Optional runtime ordering override for the persistence aspect ({@code RELAXED},
+     * {@code STRICT_ADVISED}, or {@code STRICT_REQUIRED}). When absent, the active persistence
+     * provider's {@code @ParallelismHint} ordering is used.
+     *
+     * @return optional ordering requirement override
+     */
+    Optional<String> ordering();
 }

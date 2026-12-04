@@ -30,7 +30,7 @@ import org.junit.jupiter.api.Test;
 import org.mockito.Mock;
 import org.mockito.MockitoAnnotations;
 import org.pipelineframework.persistence.PersistenceProvider;
-import org.pipelineframework.plugin.persistence.provider.ReactivePanachePersistenceProvider;
+import org.pipelineframework.plugin.persistence.provider.StatelessReactivePersistenceProvider;
 
 import static org.junit.jupiter.api.Assertions.*;
 import static org.mockito.Mockito.*;
@@ -98,19 +98,16 @@ class PersistenceManagerTest {
     void persist_WithSupportedProvider_ShouldUseProvider() {
         TestEntity entity = new TestEntity();
 
-        // Create a mock that extends ReactivePanachePersistenceProvider to pass the instanceof
-        // check
-        // but with method implementations that don't depend on Vert.x context
-        ReactivePanachePersistenceProvider panacheMockProvider = mock(ReactivePanachePersistenceProvider.class);
-        when(panacheMockProvider.supports(entity)).thenReturn(true);
-        when(panacheMockProvider.supportsThreadContext())
-                .thenReturn(true); // For regular threads, it should return true
-        when(panacheMockProvider.persist(entity)).thenReturn(Uni.createFrom().item(entity));
-        when(panacheMockProvider.type()).thenReturn(Object.class);
+        StatelessReactivePersistenceProvider statelessMockProvider = mock(StatelessReactivePersistenceProvider.class);
+        when(statelessMockProvider.supports(entity)).thenReturn(true);
+        when(statelessMockProvider.supportsThreadContext())
+                .thenReturn(true);
+        when(statelessMockProvider.persist(entity)).thenReturn(Uni.createFrom().item(entity));
+        when(statelessMockProvider.type()).thenReturn(Object.class);
 
-        // Set up the mock instance to use our specific provider
+        // Set up the mock instance to use our specific default provider
         when(mockProviderInstance.isUnsatisfied()).thenReturn(false);
-        when(mockProviderInstance.stream()).thenReturn(java.util.stream.Stream.of(panacheMockProvider));
+        when(mockProviderInstance.stream()).thenReturn(java.util.stream.Stream.of(statelessMockProvider));
 
         // Re-initialize the provider list in the PersistenceManager
         reinitializeProviders();
@@ -121,9 +118,9 @@ class PersistenceManagerTest {
         subscriber.awaitItem();
 
         assertSame(entity, subscriber.getItem());
-        verify(panacheMockProvider).supports(entity);
-        verify(panacheMockProvider).supportsThreadContext();
-        verify(panacheMockProvider).persist(entity);
+        verify(statelessMockProvider).supports(entity);
+        verify(statelessMockProvider).supportsThreadContext();
+        verify(statelessMockProvider).persist(entity);
     }
 
     @Test
