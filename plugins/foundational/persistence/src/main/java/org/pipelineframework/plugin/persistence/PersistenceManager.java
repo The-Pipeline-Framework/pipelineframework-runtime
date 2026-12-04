@@ -432,8 +432,8 @@ public class PersistenceManager {
 
     private boolean isOptInOnlyProvider(PersistenceProvider<?> provider) {
         String className = providerClassName(provider);
-        return className.equals(PersistenceConstants.STATELESS_REACTIVE_PROVIDER_CLASS)
-            || className.equals(PersistenceConstants.STATELESS_REACTIVE_PROVIDER_CLASS + "_Subclass");
+        return className.equals(PersistenceConstants.REACTIVE_PROVIDER_CLASS)
+            || className.equals(PersistenceConstants.REACTIVE_PROVIDER_CLASS + "_Subclass");
     }
 
     /**

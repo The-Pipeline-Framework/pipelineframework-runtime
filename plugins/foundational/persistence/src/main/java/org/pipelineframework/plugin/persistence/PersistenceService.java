@@ -45,7 +45,7 @@ import org.pipelineframework.config.StepConfig;
 import org.pipelineframework.parallelism.OrderingRequirement;
 import org.pipelineframework.parallelism.ParallelismHints;
 import org.pipelineframework.parallelism.ThreadSafety;
-import org.pipelineframework.service.ReactiveSideEffectService;
+import org.pipelineframework.service.ReactiveStreamSideEffectService;
 import org.pipelineframework.step.Configurable;
 import org.pipelineframework.step.NonRetryableException;
 import org.pipelineframework.step.StreamStepConfigHolder;
@@ -55,7 +55,7 @@ import org.pipelineframework.telemetry.PipelineRetryTelemetry;
  * A general-purpose persistence plugin that can persist any entity that has a corresponding
  * PersistenceProvider configured in the system.
  */
-public class PersistenceService<T> implements ReactiveSideEffectService<T>, ParallelismHints {
+public class PersistenceService<T> implements ReactiveStreamSideEffectService<T>, ParallelismHints {
     private static final Configurable DEFAULT_RETRY_CLASSIFIER = new Configurable() {
         @Override
         public StepConfig effectiveConfig() {
@@ -160,7 +160,7 @@ public class PersistenceService<T> implements ReactiveSideEffectService<T>, Para
             return Multi.createFrom().failure(new IllegalArgumentException("input stream must not be null"));
         }
         if (!supportsStreamExecution()) {
-            return ReactiveSideEffectService.super.process(input);
+            return input.onItem().transformToUni(this::process).concatenate();
         }
         Optional<StreamRetryPolicy> retryPolicy = resolveStreamRetryPolicy();
         return DemandDrivenBatchOperator.applyWithOutcome(
