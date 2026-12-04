@@ -219,8 +219,18 @@ class AwsDurableHostedProfileTest {
         assertThatThrownBy(() -> AwsDurableHostedProfile.requireSupported(release, contract, facts, authorization))
             .isInstanceOf(UnsupportedOperationException.class).hasMessageContaining("configuration reference");
         query.remove("externalConfigurationReferenceFields");
-        callback.put("providerVersion", 2);
-        assertThatThrownBy(() -> AwsDurableHostedProfile.requireSupported(release, contract, facts, authorization))
+        var mismatchedCallback = new java.util.HashMap<>(callback);
+        mismatchedCallback.put("providerVersion", 2);
+        var mismatchedDeferred = new java.util.HashMap<>(deferred);
+        mismatchedDeferred.put("callback", mismatchedCallback);
+        var mismatchedSteps = List.of(
+            steps.get(0),
+            new PipelineBundleStepDescriptor(1, "Run", "command", "ONE_TO_ONE", "com.customer.Observed", "com.customer.Output",
+                "com.customer.Command", "com.customer.GeneratedCommand", mismatchedDeferred));
+        var mismatchedContract = new PipelineContractDescriptor(base.schemaVersion(), base.pipelineId(), base.contractVersion(), base.contractHash(),
+            base.platform(), base.transport(), base.module(), false, base.runtimeLayout(), mismatchedSteps, base.capabilities(), Map.of(), "", null,
+            List.of(), List.of(), List.of());
+        assertThatThrownBy(() -> AwsDurableHostedProfile.requireSupported(release, mismatchedContract, facts, authorization))
             .isInstanceOf(UnsupportedOperationException.class).hasMessageContaining("authorized connector operation");
     }
 

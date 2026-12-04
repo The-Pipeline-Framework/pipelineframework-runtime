@@ -15,6 +15,9 @@ import jakarta.inject.Inject;
 
 import io.quarkus.arc.lookup.LookupIfProperty;
 import io.quarkus.runtime.StartupEvent;
+import org.pipelineframework.config.parallel.ParallelArmContract;
+import org.pipelineframework.config.parallel.ParallelContractCodec;
+import org.pipelineframework.config.parallel.ParallelForkJoinContract;
 import org.pipelineframework.config.pipeline.PipelineYamlConfig;
 import org.pipelineframework.config.pipeline.PipelineYamlConnectorBinding;
 import org.pipelineframework.config.pipeline.PipelineYamlOperationSelection;
@@ -94,6 +97,12 @@ public class PolyglotConnectorAutoConfiguration {
         Map<String, PolyglotConnectorSpec.CommandOperationSpec> commands = new LinkedHashMap<>();
 
         for (PipelineBundleStepDescriptor step : contract.steps()) {
+            String stepKind = step.kind() == null ? "internal" : step.kind().trim().toLowerCase(Locale.ROOT);
+            if ("parallel".equals(stepKind)) {
+                registerParallelArmQueries(step, yamlByToken.get(normalizeToken(step.authoredName())),
+                    yamlConfig.connectors(), queries);
+                continue;
+            }
             PipelineYamlStep yamlStep = yamlByToken.get(normalizeToken(step.authoredName()));
             if (yamlStep == null || yamlStep.operationSelection().isEmpty()) {
                 continue;
@@ -133,6 +142,50 @@ public class PolyglotConnectorAutoConfiguration {
             }
         }
         return new PolyglotConnectorSpec(catalogue, List.copyOf(queries.values()), List.copyOf(commands.values()));
+    }
+
+    private static void registerParallelArmQueries(
+        PipelineBundleStepDescriptor step,
+        PipelineYamlStep yamlStep,
+        Map<String, PipelineYamlConnectorBinding> connectors,
+        Map<String, PolyglotConnectorSpec.QueryOperationSpec> queries
+    ) {
+        ParallelForkJoinContract parallel;
+        if (step.parallel() != null && !step.parallel().isEmpty()) {
+            parallel = ParallelContractCodec.fromMap(step.parallel());
+        } else if (yamlStep != null && yamlStep.parallel().isPresent()) {
+            parallel = yamlStep.parallel().orElseThrow();
+        } else {
+            return;
+        }
+        for (ParallelArmContract arm : parallel.arms()) {
+            String prevType = parallel.inputTypeName();
+            for (int i = 0; i < arm.steps().size(); i++) {
+                Map<String, Object> armStep = arm.steps().get(i);
+                String armIn = armStep.get("input") instanceof String s && !s.isBlank() ? s.trim() : prevType;
+                String armOut = armStep.get("output") instanceof String s && !s.isBlank()
+                    ? s.trim()
+                    : (i + 1 == arm.steps().size() ? arm.outputTypeName() : armIn);
+                String armKind = armStep.get("kind") instanceof String s ? s.trim().toLowerCase(Locale.ROOT) : "internal";
+                if ("query".equals(armKind)
+                    && armStep.get("using") instanceof String using
+                    && armStep.get("operation") instanceof String op) {
+                    PipelineYamlConnectorBinding binding = connectors.get(using.trim());
+                    if (binding != null
+                        && PolyglotConnectorProvider.PROVIDER_ID.value().equalsIgnoreCase(binding.provider())) {
+                        int major = armStep.get("operationVersion") instanceof Number n ? n.intValue() : 1;
+                        String opKey = op.trim() + "@" + major;
+                        var spec = new PolyglotConnectorSpec.QueryOperationSpec(op.trim(), major, armIn, armOut);
+                        var existing = queries.putIfAbsent(opKey, spec);
+                        if (existing != null && !existing.equals(spec)) {
+                            throw new IllegalStateException(
+                                "Conflicting polyglot.connector query declarations for '" + opKey + "'");
+                        }
+                    }
+                }
+                prevType = armOut;
+            }
+        }
     }
 
     private static Map<String, PipelineYamlStep> indexYamlSteps(PipelineYamlConfig yamlConfig) {

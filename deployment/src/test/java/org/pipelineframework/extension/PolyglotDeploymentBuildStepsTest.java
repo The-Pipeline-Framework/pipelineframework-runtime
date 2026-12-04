@@ -46,6 +46,23 @@ class PolyglotDeploymentBuildStepsTest {
             () -> PolyglotDeploymentBuildSteps.validateClassFreeContract(commandDuplex));
         assertTrue(cmdFailure.getMessage().contains("MANY_TO_MANY"));
 
+        PipelineContractDescriptor unaryExprAndPar = contractWithSteps(List.of(
+            new PipelineBundleStepDescriptor(0, "ProjectOrder", "expression", "ONE_TO_ONE", "Order", "Summary", null, null, Map.of()),
+            new PipelineBundleStepDescriptor(1, "GatherParallel", "parallel", "ONE_TO_ONE", "Summary", "Summary", null, null, Map.of())));
+        assertDoesNotThrow(() -> PolyglotDeploymentBuildSteps.validateClassFreeContract(unaryExprAndPar));
+
+        PipelineContractDescriptor streamingExpr = contractWithSteps(List.of(
+            new PipelineBundleStepDescriptor(0, "BadExpr", "expression", "ONE_TO_MANY", "Order", "Line", null, null, Map.of())));
+        IllegalStateException exprFailure = assertThrows(IllegalStateException.class,
+            () -> PolyglotDeploymentBuildSteps.validateClassFreeContract(streamingExpr));
+        assertTrue(exprFailure.getMessage().contains("ONE_TO_MANY"));
+
+        PipelineContractDescriptor streamingPar = contractWithSteps(List.of(
+            new PipelineBundleStepDescriptor(0, "BadPar", "parallel", "ONE_TO_MANY", "Order", "Line", null, null, Map.of())));
+        IllegalStateException parFailure = assertThrows(IllegalStateException.class,
+            () -> PolyglotDeploymentBuildSteps.validateClassFreeContract(streamingPar));
+        assertTrue(parFailure.getMessage().contains("ONE_TO_MANY"));
+
         PipelineContractDescriptor bad = contractWithSteps(List.of(
             new PipelineBundleStepDescriptor(0, "Weird", "internal", "ZERO_TO_ZERO", "Order", "Summary", null, null, Map.of())));
         IllegalStateException failure = assertThrows(IllegalStateException.class,

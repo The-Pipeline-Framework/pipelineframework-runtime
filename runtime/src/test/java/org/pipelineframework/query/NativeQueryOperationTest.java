@@ -40,6 +40,7 @@ import org.pipelineframework.mapper.Mapper;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertInstanceOf;
+import static org.junit.jupiter.api.Assertions.assertNotNull;
 import static org.junit.jupiter.api.Assertions.assertSame;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
@@ -309,6 +310,53 @@ class NativeQueryOperationTest {
             .subscribe().with(ignored -> { }, ignored -> { });
         cancellable.cancel();
         assertTrue(pending.isCancelled());
+    }
+
+    @Test
+    void preservesManagedExecutionContextAndArmScopeAfterAsyncCaptureMissOnUnrelatedThread() {
+        java.util.concurrent.ExecutorService asyncExecutor = java.util.concurrent.Executors.newSingleThreadExecutor(
+            runnable -> new Thread(runnable, "tpf-test-async-store"));
+        QueryCaptureStore asyncStore = new InMemoryQueryCaptureStore() {
+            @Override
+            public CompletionStage<Optional<QueryCaptureRecord>> get(String captureKey) {
+                return CompletableFuture.supplyAsync(() -> {
+                    PipelineExecutionContextHolder.clear();
+                    org.pipelineframework.runtime.parallel.ParallelArmScopeHolder.clear();
+                    return super.get(captureKey).toCompletableFuture().join();
+                }, asyncExecutor);
+            }
+        };
+        FakeQueryOperation asyncOp = new FakeQueryOperation();
+        QueryStepSupport asyncSupport = new QueryStepSupport(List.of(), List.of(asyncStore), bindings(asyncOp));
+
+        PipelineExecutionContext execCtx = new PipelineExecutionContext(
+            "tenant-par", "exec-par", "pipe-1", "v1", "1.0.0", 7, Optional.of("corr-1"), Optional.of("trace-1"));
+        PipelineExecutionContextHolder.set(execCtx);
+        org.pipelineframework.runtime.parallel.ParallelArmScopeHolder.set("fetch-ctx.par.spec");
+        try {
+            Snapshot first = asyncSupport.queryOneToOne(
+                descriptor(Map.of("index", "customers")), new Lookup("customer-async"), Snapshot.class)
+                .await().atMost(Duration.ofSeconds(5));
+            assertEquals(new Snapshot("default", "LOW"), first);
+            assertNotNull(asyncOp.executionContext);
+            assertEquals(Optional.of("tenant-par"), asyncOp.executionContext.tenantId());
+            assertEquals(Optional.of("exec-par"), asyncOp.executionContext.executionId());
+            assertEquals(Optional.of("LoadCustomer:fetch-ctx.par.spec"), asyncOp.executionContext.stepId(),
+                "Native provider must still receive arm-scoped managed context after async capture miss");
+
+            // Outside a parallel arm, stepId remains unscoped even across an async capture miss.
+            org.pipelineframework.runtime.parallel.ParallelArmScopeHolder.clear();
+            asyncSupport.queryOneToOne(
+                descriptor(Map.of("index", "customers")), new Lookup("customer-seq"), Snapshot.class)
+                .await().atMost(Duration.ofSeconds(5));
+            assertEquals(Optional.of("tenant-par"), asyncOp.executionContext.tenantId());
+            assertEquals(Optional.of("LoadCustomer"), asyncOp.executionContext.stepId(),
+                "Sequential call outside any arm must keep unscoped stepId");
+        } finally {
+            asyncExecutor.shutdownNow();
+            PipelineExecutionContextHolder.clear();
+            org.pipelineframework.runtime.parallel.ParallelArmScopeHolder.clear();
+        }
     }
 
     private void assertOutcome(QueryOutcome<Snapshot> outcome, Class<? extends Throwable> expected) {
