@@ -436,6 +436,7 @@ final class BranchAwareStreamSideEffect<I> extends AbstractMulti<Object> {
 
                 @Override
                 public void onCompletion() {
+                    boolean cancelUpstream = false;
                     synchronized (stateLock) {
                         persistedCompleted = true;
                         if (!pendingApplicableSlots.isEmpty()) {
@@ -444,6 +445,12 @@ final class BranchAwareStreamSideEffect<I> extends AbstractMulti<Object> {
                             }
                             pendingApplicableSlots.clear();
                         }
+                        if (!upstreamCompleted && applicableCancelled.compareAndSet(false, true)) {
+                            cancelUpstream = true;
+                        }
+                    }
+                    if (cancelUpstream) {
+                        upstreamActor.cancel();
                     }
                     drain();
                 }

@@ -1029,4 +1029,107 @@ class PipelineStepExecutorSideEffectStreamTest {
         assertEquals(List.of(Optional.of(explicitCtx), Optional.of(explicitCtx)), branchItemContexts,
             "Explicit invocationContext must remain visible inside branch-aware stream item callbacks");
     }
+
+    @Test
+    @SuppressWarnings("unchecked")
+    void streamStepWithoutCacheReadBypassFailsRequireCacheWhenCacheSupportIsAbsent() {
+        AtomicInteger streamCalls = new AtomicInteger();
+        StepSideEffect<String> nonBypassStep = new StepSideEffect<>() {
+            private final StepConfig cfg = new StepConfig();
+
+            @Override
+            public boolean supportsStreamExecution() {
+                return true;
+            }
+
+            @Override
+            public Multi<String> applyStream(Multi<String> inputs) {
+                streamCalls.incrementAndGet();
+                return inputs;
+            }
+
+            @Override
+            public Uni<String> applyOneToOne(String input) {
+                return Uni.createFrom().item(input);
+            }
+
+            @Override
+            public StepConfig effectiveConfig() {
+                return cfg;
+            }
+
+            @Override
+            public void initialiseWithConfig(StepConfig config) {
+            }
+        };
+
+        org.pipelineframework.context.PipelineContext ctx =
+            new org.pipelineframework.context.PipelineContext(
+                "v1", null, org.pipelineframework.cache.CachePolicy.REQUIRE_CACHE.name());
+
+        PipelineStepExecutor executor = new PipelineStepExecutor();
+        Multi<String> result = (Multi<String>) executor.applyStep(
+            nonBypassStep,
+            Multi.createFrom().items("a"),
+            ParallelismPolicy.AUTO,
+            64,
+            PipelineStepTelemetry.of(null, null),
+            null,
+            ctx,
+            null);
+
+        AssertSubscriber<String> sub = result.subscribe().withSubscriber(AssertSubscriber.create(4));
+        sub.assertFailedWith(org.pipelineframework.cache.CachePolicyViolation.class);
+        assertEquals(0, streamCalls.get(),
+            "Non-bypass stream step must enforce REQUIRE_CACHE via unary path when cacheReadSupport is null");
+    }
+
+    @Test
+    void branchAwareStreamCancelsUpstreamWhenPersistedStreamCompletesEarly() {
+        java.util.concurrent.atomic.AtomicBoolean upstreamCancelled = new java.util.concurrent.atomic.AtomicBoolean();
+        Multi<Object> openUpstream = Multi.createFrom().publisher(subscriber ->
+            subscriber.onSubscribe(new java.util.concurrent.Flow.Subscription() {
+                @Override
+                public void request(long n) {
+                    // Stay open without completing so early persisted completion must cancel us.
+                }
+
+                @Override
+                public void cancel() {
+                    upstreamCancelled.set(true);
+                }
+            }));
+
+        StepBranchingDescriptor descriptor = new StepBranchingDescriptor(
+            -1,
+            "EarlyCompleteObserver",
+            StreamAwareSideEffectStep.class.getName(),
+            String.class.getName(),
+            String.class,
+            List.of("String"),
+            List.of(String.class.getName()),
+            List.of(String.class),
+            List.of(),
+            List.of(),
+            List.of(),
+            false,
+            true);
+
+        BranchAwareStreamSideEffect<String> multi = new BranchAwareStreamSideEffect<>(
+            openUpstream,
+            // Complete immediately without cancelling applicable input.
+            applicable -> Multi.createFrom().empty(),
+            StreamAwareSideEffectStep.class,
+            "EarlyCompleteObserver",
+            descriptor,
+            new BranchExecutionTracker(),
+            PipelineStepTelemetry.of(null, null),
+            null,
+            () -> { });
+
+        AssertSubscriber<Object> sub = multi.subscribe().withSubscriber(AssertSubscriber.create(4));
+        sub.assertCompleted();
+        assertTrue(upstreamCancelled.get(),
+            "Early persisted-stream completion must cancel the upstream subscription");
+    }
 }

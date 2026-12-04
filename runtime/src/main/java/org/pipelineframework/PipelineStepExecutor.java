@@ -1520,14 +1520,19 @@ class PipelineStepExecutor {
         PipelineCacheReadSupport cacheReadSupport,
         PipelineContext contextSnapshot
     ) {
-        if (cacheReadSupport == null || step instanceof CacheReadBypass) {
+        if (step instanceof CacheReadBypass) {
             return false;
         }
         if (step instanceof ProviderQueryStep) {
             return true;
         }
-        CachePolicy policy = cacheReadSupport.resolvePolicy(contextSnapshot);
-        return cacheReadSupport.shouldRead(policy);
+        CachePolicy policy = cacheReadSupport == null
+            ? contextCachePolicy(contextSnapshot)
+            : cacheReadSupport.resolvePolicy(contextSnapshot);
+        if (policy == CachePolicy.REQUIRE_CACHE) {
+            return true;
+        }
+        return cacheReadSupport != null && cacheReadSupport.shouldRead(policy);
     }
 
     @SuppressWarnings("unchecked")
