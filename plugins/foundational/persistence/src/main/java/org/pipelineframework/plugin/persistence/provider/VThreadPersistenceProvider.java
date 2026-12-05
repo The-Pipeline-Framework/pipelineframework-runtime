@@ -16,6 +16,8 @@
 
 package org.pipelineframework.plugin.persistence.provider;
 
+import java.util.ArrayList;
+import java.util.List;
 import jakarta.enterprise.context.Dependent;
 import jakarta.persistence.Entity;
 import jakarta.persistence.EntityManager;
@@ -38,7 +40,7 @@ import org.pipelineframework.persistence.PersistenceProvider;
  */
 @Dependent
 @Unremovable
-@ParallelismHint(ordering = OrderingRequirement.STRICT_ADVISED, threadSafety = ThreadSafety.SAFE)
+@ParallelismHint(ordering = OrderingRequirement.RELAXED, threadSafety = ThreadSafety.SAFE)
 public class VThreadPersistenceProvider implements PersistenceProvider<Object> {
 
     private final Logger logger = Logger.getLogger(VThreadPersistenceProvider.class);
@@ -105,6 +107,84 @@ public class VThreadPersistenceProvider implements PersistenceProvider<Object> {
             EntityManager em = entityManagerInstance.get();
             Object mergedEntity = em.merge(entity);
             return mergedEntity;
+        });
+    }
+
+    @Override
+    public boolean supportsBatch() {
+        return true;
+    }
+
+    /**
+     * Persists a batch of entities within a single JPA transaction, flushing and clearing the
+     * persistence context at batch completion to avoid retaining managed entities across batches.
+     *
+     * @param entities non-null list of entities to persist
+     * @return an unmodifiable list of persisted entities in input order
+     */
+    @Override
+    @Transactional
+    public Uni<List<Object>> persistBatch(List<Object> entities) {
+        if (entities == null) {
+            return Uni.createFrom().failure(new IllegalArgumentException("Cannot persist a null entity batch"));
+        }
+        if (entities.isEmpty()) {
+            return Uni.createFrom().item(List.of());
+        }
+        List<Object> batch;
+        try {
+            batch = List.copyOf(entities);
+        } catch (NullPointerException e) {
+            return Uni.createFrom().failure(new IllegalArgumentException("Cannot persist a batch containing null entities", e));
+        }
+        return Uni.createFrom().item(() -> {
+            if (!entityManagerInstance.isResolvable()) {
+                throw new IllegalStateException("No EntityManager available for VThreadPersistenceProvider");
+            }
+            EntityManager em = entityManagerInstance.get();
+            for (Object entity : batch) {
+                em.persist(entity);
+            }
+            em.flush();
+            em.clear();
+            return batch;
+        });
+    }
+
+    /**
+     * Merges a batch of entities within a single JPA transaction, flushing and clearing the
+     * persistence context at batch completion.
+     *
+     * @param entities non-null list of entities to persist or update
+     * @return an unmodifiable list of merged entities in input order
+     */
+    @Override
+    @Transactional
+    public Uni<List<Object>> persistOrUpdateBatch(List<Object> entities) {
+        if (entities == null) {
+            return Uni.createFrom().failure(new IllegalArgumentException("Cannot persist or update a null entity batch"));
+        }
+        if (entities.isEmpty()) {
+            return Uni.createFrom().item(List.of());
+        }
+        List<Object> batch;
+        try {
+            batch = List.copyOf(entities);
+        } catch (NullPointerException e) {
+            return Uni.createFrom().failure(new IllegalArgumentException("Cannot persist or update a batch containing null entities", e));
+        }
+        return Uni.createFrom().item(() -> {
+            if (!entityManagerInstance.isResolvable()) {
+                throw new IllegalStateException("No EntityManager available for VThreadPersistenceProvider");
+            }
+            EntityManager em = entityManagerInstance.get();
+            List<Object> merged = new ArrayList<>(batch.size());
+            for (Object entity : batch) {
+                merged.add(em.merge(entity));
+            }
+            em.flush();
+            em.clear();
+            return List.copyOf(merged);
         });
     }
 

@@ -213,33 +213,19 @@ class StatelessReactivePersistenceProviderTest {
 
             StatelessReactivePersistenceProvider statelessProvider =
                 new StatelessReactivePersistenceProvider(() -> Optional.of(sessionFactory));
-            ReactivePanachePersistenceProvider managedProvider = mock(ReactivePanachePersistenceProvider.class);
-            when(managedProvider.supports(entity)).thenReturn(true);
-            when(managedProvider.supportsThreadContext()).thenReturn(true);
-            when(managedProvider.threadSafety()).thenReturn(ThreadSafety.UNSAFE);
-            when(managedProvider.persist(entity)).thenReturn(Uni.createFrom().item(entity));
+            ReactivePanachePersistenceProvider managedProvider = new ReactivePanachePersistenceProvider();
 
-            // 1) Default (unconfigured) preserves managed provider even if stateless provider is discovered first.
+            // 1) Default (unconfigured) selects StatelessReactivePersistenceProvider even if Panache is discovered first.
+            PersistenceConfig defaultUpsertConfig = config("upsert", Optional.empty());
             PersistenceManager defaultManager = managerWithProviders(
-                List.of(statelessProvider, managedProvider),
-                config("fail", Optional.empty()));
-            assertEquals(ThreadSafety.UNSAFE, defaultManager.threadSafety());
-            defaultManager.persist(entity).subscribe().withSubscriber(UniAssertSubscriber.create()).awaitItem();
-            verify(managedProvider).persist(entity);
-            verify(statelessSession, never()).insert(any());
-
-            // 2) Explicit opt-in selects StatelessReactivePersistenceProvider and runs UPSERT on duplicate key.
-            PersistenceConfig statelessUpsertConfig = config(
-                "upsert",
-                Optional.of(PersistenceConstants.STATELESS_REACTIVE_PROVIDER_CLASS));
-            PersistenceManager statelessManager = managerWithProviders(
                 List.of(managedProvider, statelessProvider),
-                statelessUpsertConfig);
-            assertEquals(ThreadSafety.SAFE, statelessManager.threadSafety());
+                defaultUpsertConfig);
+            assertEquals(ThreadSafety.SAFE, defaultManager.threadSafety());
+            assertTrue(defaultManager.supportsBatch());
 
             PersistenceService<StreamRecordEntity> service = new PersistenceService<>();
-            setField(service, "persistenceManager", statelessManager);
-            setField(service, "config", statelessUpsertConfig);
+            setField(service, "persistenceManager", defaultManager);
+            setField(service, "config", defaultUpsertConfig);
             setField(service, "vertx", vertx);
 
             StreamRecordEntity persisted = service.process(entity)
@@ -250,6 +236,16 @@ class StatelessReactivePersistenceProviderTest {
             assertSame(entity, persisted);
             verify(statelessSession).insert(entity);
             verify(statelessSession).upsert(entity);
+
+            // 2) Explicit opt-in selects ReactivePanachePersistenceProvider (UNSAFE, non-batching).
+            PersistenceConfig panacheConfig = config(
+                "fail",
+                Optional.of(PersistenceConstants.REACTIVE_PROVIDER_CLASS));
+            PersistenceManager panacheManager = managerWithProviders(
+                List.of(statelessProvider, managedProvider),
+                panacheConfig);
+            assertEquals(ThreadSafety.UNSAFE, panacheManager.threadSafety());
+            assertFalse(panacheManager.supportsBatch());
 
             // 3) Duplicate-key FAIL policy wraps non-transient constraint conflict as NonRetryableException.
             PersistenceConfig statelessFailConfig = config(
@@ -272,25 +268,16 @@ class StatelessReactivePersistenceProviderTest {
     }
 
     @Test
-    @SuppressWarnings("unchecked")
-    void defaultSelectionExcludesStatelessProviderWhenItIsTheOnlyDiscoveredProvider() throws Exception {
+    void defaultSelectionExcludesManagedPanacheProviderUnlessExplicitlyConfigured() throws Exception {
         Vertx vertx = Vertx.vertx();
         try {
-            Mutiny.SessionFactory sessionFactory = mock(Mutiny.SessionFactory.class);
-            Mutiny.StatelessSession statelessSession = mock(Mutiny.StatelessSession.class);
+            ReactivePanachePersistenceProvider managedProvider = new ReactivePanachePersistenceProvider();
             StreamRecordEntity entity = new StreamRecordEntity("rec-only");
 
-            when(statelessSession.insert(entity)).thenReturn(Uni.createFrom().voidItem());
-            when(sessionFactory.withStatelessTransaction(any(Function.class))).thenAnswer(invocation -> {
-                Function<Mutiny.StatelessSession, Uni<Object>> work = invocation.getArgument(0);
-                return work.apply(statelessSession);
-            });
-
-            StatelessReactivePersistenceProvider statelessProvider =
-                new StatelessReactivePersistenceProvider(() -> Optional.of(sessionFactory));
             PersistenceManager defaultManager = managerWithProviders(
-                List.of(statelessProvider),
+                List.of(managedProvider),
                 config("fail", Optional.empty()));
+            assertFalse(defaultManager.supportsBatch());
 
             Context duplicated = VertxContext.createNewDuplicatedContext(vertx.getOrCreateContext());
             StreamRecordEntity passthrough = Uni.createFrom().<StreamRecordEntity>emitter(emitter ->
@@ -299,19 +286,14 @@ class StatelessReactivePersistenceProviderTest {
                 .await().indefinitely();
 
             assertSame(entity, passthrough);
-            verify(sessionFactory, never()).withStatelessTransaction(any(Function.class));
-            verify(statelessSession, never()).insert(any());
 
             PersistenceManager explicitManager = managerWithProviders(
-                List.of(statelessProvider),
-                config("fail", Optional.of(PersistenceConstants.STATELESS_REACTIVE_PROVIDER_CLASS)));
-            StreamRecordEntity persisted = Uni.createFrom().<StreamRecordEntity>emitter(emitter ->
-                    duplicated.runOnContext(ignored -> explicitManager.persist(entity)
-                        .subscribe().with(emitter::complete, emitter::fail)))
-                .await().indefinitely();
-
-            assertSame(entity, persisted);
-            verify(statelessSession).insert(entity);
+                List.of(managedProvider),
+                config("fail", Optional.of(PersistenceConstants.REACTIVE_PROVIDER_SIMPLE)));
+            assertEquals(ThreadSafety.UNSAFE, explicitManager.threadSafety());
+            assertEquals(
+                org.pipelineframework.parallelism.OrderingRequirement.STRICT_ADVISED,
+                explicitManager.orderingRequirement());
         } finally {
             vertx.close().toCompletionStage().toCompletableFuture().join();
         }
@@ -333,6 +315,162 @@ class StatelessReactivePersistenceProviderTest {
         } finally {
             vertx.close().toCompletionStage().toCompletableFuture().join();
         }
+    }
+
+    @Test
+    @SuppressWarnings("unchecked")
+    void statelessProviderSupportsBatchInsertAndUpsertAndDeclaresRelaxedOrdering() throws Exception {
+        Mutiny.SessionFactory sessionFactory = mock(Mutiny.SessionFactory.class);
+        Mutiny.StatelessSession statelessSession = mock(Mutiny.StatelessSession.class);
+        StreamRecordEntity first = new StreamRecordEntity(null);
+        StreamRecordEntity second = new StreamRecordEntity("rec-2");
+        List<Object> batch = List.of(first, second);
+
+        when(statelessSession.insertMultiple(any(List.class))).thenReturn(Uni.createFrom().voidItem());
+        when(statelessSession.upsertMultiple(any(List.class))).thenReturn(Uni.createFrom().voidItem());
+        when(statelessSession.getIdentifier(first)).thenReturn(null);
+        when(statelessSession.getIdentifier(second)).thenReturn("rec-2");
+        when(sessionFactory.withStatelessTransaction(any(Function.class))).thenAnswer(invocation -> {
+            Function<Mutiny.StatelessSession, Uni<Object>> work = invocation.getArgument(0);
+            return work.apply(statelessSession);
+        });
+
+        StatelessReactivePersistenceProvider provider =
+            new StatelessReactivePersistenceProvider(() -> Optional.of(sessionFactory));
+
+        assertTrue(provider.supportsBatch());
+        assertEquals(
+            org.pipelineframework.parallelism.OrderingRequirement.RELAXED,
+            managerWithProviders(
+                List.of(provider),
+                config("fail", Optional.of(PersistenceConstants.STATELESS_REACTIVE_PROVIDER_CLASS)))
+                .orderingRequirement());
+
+        List<Object> inserted = provider.persistBatch(batch)
+            .subscribe().withSubscriber(UniAssertSubscriber.create())
+            .awaitItem()
+            .getItem();
+        assertEquals(batch, inserted);
+        verify(statelessSession).insertMultiple(batch);
+
+        List<Object> upserted = provider.persistOrUpdateBatch(batch)
+            .subscribe().withSubscriber(UniAssertSubscriber.create())
+            .awaitItem()
+            .getItem();
+        assertEquals(batch, upserted);
+        verify(statelessSession).insertMultiple(List.of(first));
+        verify(statelessSession).upsertMultiple(List.of(second));
+    }
+
+    static abstract class BaseLifecycleEntity {
+        String id;
+        final List<String> events = new java.util.ArrayList<>();
+
+        @jakarta.persistence.PrePersist
+        protected void basePrePersist() {
+            events.add("base:prePersist");
+            if (id == null) {
+                id = "base-id";
+            }
+        }
+
+        @jakarta.persistence.PrePersist
+        protected void overriddenHook() {
+            events.add("base:overridden");
+        }
+
+        @jakarta.persistence.PreUpdate
+        protected void basePreUpdate() {
+            events.add("base:preUpdate");
+        }
+    }
+
+    @Entity
+    static class ChildLifecycleEntity extends BaseLifecycleEntity {
+        boolean failValidation;
+
+        @jakarta.persistence.PrePersist
+        protected void childPrePersist() {
+            if (failValidation) {
+                throw new IllegalStateException("validation failed");
+            }
+            events.add("child:prePersist");
+            id = "stable-id";
+        }
+
+        @Override
+        @jakarta.persistence.PrePersist
+        protected void overriddenHook() {
+            events.add("child:overridden");
+        }
+
+        @jakarta.persistence.PreUpdate
+        protected void childPreUpdate() {
+            events.add("child:preUpdate");
+        }
+    }
+
+    @Test
+    @SuppressWarnings("unchecked")
+    void invokesJpaPrePersistAndPreUpdateCallbacksInHierarchyOrderForUnaryAndBatchWrites() {
+        Mutiny.SessionFactory sessionFactory = mock(Mutiny.SessionFactory.class);
+        Mutiny.StatelessSession statelessSession = mock(Mutiny.StatelessSession.class);
+
+        when(statelessSession.insert(any())).thenReturn(Uni.createFrom().voidItem());
+        when(statelessSession.upsert(any())).thenReturn(Uni.createFrom().voidItem());
+        when(statelessSession.insertMultiple(any(List.class))).thenReturn(Uni.createFrom().voidItem());
+        when(statelessSession.upsertMultiple(any(List.class))).thenReturn(Uni.createFrom().voidItem());
+        when(sessionFactory.withStatelessTransaction(any(Function.class))).thenAnswer(invocation -> {
+            Function<Mutiny.StatelessSession, Uni<Object>> work = invocation.getArgument(0);
+            return work.apply(statelessSession);
+        });
+
+        StatelessReactivePersistenceProvider provider =
+            new StatelessReactivePersistenceProvider(() -> Optional.of(sessionFactory));
+
+        // 1) Unary persist invokes superclass @PrePersist before subclass, deduplicating overrides.
+        ChildLifecycleEntity unary = new ChildLifecycleEntity();
+        provider.persist(unary).subscribe().withSubscriber(UniAssertSubscriber.create()).awaitItem();
+        assertEquals("stable-id", unary.id);
+        assertEquals(List.of("base:prePersist", "child:prePersist", "child:overridden"), unary.events);
+
+        // 2) Batch persist invokes @PrePersist for every entity before insertMultiple.
+        ChildLifecycleEntity b1 = new ChildLifecycleEntity();
+        ChildLifecycleEntity b2 = new ChildLifecycleEntity();
+        provider.persistBatch(List.of(b1, b2)).subscribe().withSubscriber(UniAssertSubscriber.create()).awaitItem();
+        assertEquals("stable-id", b1.id);
+        assertEquals("stable-id", b2.id);
+        assertEquals(List.of("base:prePersist", "child:prePersist", "child:overridden"), b1.events);
+        assertEquals(List.of("base:prePersist", "child:prePersist", "child:overridden"), b2.events);
+
+        // 3) Batch persistOrUpdate invokes @PrePersist for null-ID inserts and @PreUpdate for assigned-ID upserts.
+        ChildLifecycleEntity toInsert = new ChildLifecycleEntity();
+        ChildLifecycleEntity toUpsert = new ChildLifecycleEntity();
+        toUpsert.id = "existing-id";
+        when(statelessSession.getIdentifier(toInsert)).thenReturn(null);
+        when(statelessSession.getIdentifier(toUpsert)).thenReturn("existing-id");
+
+        provider.persistOrUpdateBatch(List.of(toInsert, toUpsert))
+            .subscribe().withSubscriber(UniAssertSubscriber.create())
+            .awaitItem();
+        assertEquals("stable-id", toInsert.id);
+        assertEquals(List.of("base:prePersist", "child:prePersist", "child:overridden"), toInsert.events);
+        assertEquals(List.of("base:preUpdate", "child:preUpdate"), toUpsert.events);
+
+        // 4) Failing @PrePersist validation fails fast without opening a stateless transaction.
+        Mutiny.SessionFactory untouchedFactory = mock(Mutiny.SessionFactory.class);
+        StatelessReactivePersistenceProvider validatingProvider =
+            new StatelessReactivePersistenceProvider(() -> Optional.of(untouchedFactory));
+        ChildLifecycleEntity invalid = new ChildLifecycleEntity();
+        invalid.failValidation = true;
+
+        Throwable failure = validatingProvider.persist(invalid)
+            .subscribe().withSubscriber(UniAssertSubscriber.create())
+            .awaitFailure()
+            .getFailure();
+        assertInstanceOf(PersistenceException.class, failure);
+        assertInstanceOf(IllegalStateException.class, failure.getCause());
+        verify(untouchedFactory, never()).withStatelessTransaction(any(Function.class));
     }
 
     @SuppressWarnings("unchecked")
@@ -366,6 +504,21 @@ class StatelessReactivePersistenceProviderTest {
             @Override
             public int vertxContextTimeoutSeconds() {
                 return 10;
+            }
+
+            @Override
+            public boolean batchEnabled() {
+                return true;
+            }
+
+            @Override
+            public int batchMaxSize() {
+                return 64;
+            }
+
+            @Override
+            public Optional<String> ordering() {
+                return Optional.empty();
             }
         };
     }

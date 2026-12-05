@@ -110,6 +110,17 @@ public class PipelineInvocationRuntime {
             pipelineContext, awaitContext, PipelineInvocationContextHolder.get()), supplier);
     }
 
+    public <T> Multi<T> invokeStepMulti(
+        PipelineContext pipelineContext,
+        AwaitExecutionContext awaitContext,
+        PipelineInvocationContext invocationContext,
+        Supplier<Multi<T>> supplier
+    ) {
+        return invokeMulti(new StepInvocationStrategy(
+            pipelineContext, awaitContext,
+            Optional.of(Objects.requireNonNull(invocationContext, "invocationContext must not be null"))), supplier);
+    }
+
     public <T> Uni<T> invokeTransitionWorker(
         LongConsumer durationNanosRecorder,
         Supplier<Uni<T>> supplier
