@@ -1,0 +1,249 @@
+/*
+ * Copyright (c) 2023-2026 Mariano Barcia
+ *
+ * Licensed under the Apache License, Version 2.0 (the "License");
+ * you may not use this file except in compliance with the License.
+ * You may obtain a copy of the License at
+ *
+ *     http://www.apache.org/licenses/LICENSE-2.0
+ *
+ * Unless required by applicable law or agreed to in writing, software
+ * distributed under the License is distributed on an "AS IS" BASIS,
+ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+ * See the License for the specific language governing permissions and
+ * limitations under the License.
+ */
+
+package org.pipelineframework.plugin.persistence;
+
+import java.lang.reflect.Field;
+import java.util.List;
+import java.util.Optional;
+import java.util.stream.Stream;
+import jakarta.enterprise.inject.Instance;
+
+import org.junit.jupiter.api.Test;
+import org.pipelineframework.config.ParallelismPolicy;
+import org.pipelineframework.config.PipelineConfig;
+import org.pipelineframework.persistence.PersistenceProvider;
+import org.pipelineframework.plugin.persistence.provider.ReactivePanachePersistenceProvider;
+import org.pipelineframework.plugin.persistence.provider.StatelessReactivePersistenceProvider;
+
+import static org.junit.jupiter.api.Assertions.assertThrows;
+import static org.junit.jupiter.api.Assertions.assertTrue;
+import static org.mockito.Mockito.mock;
+import static org.mockito.Mockito.when;
+
+class PersistenceConfigurationGuardTest {
+
+    @Test
+    void rejectsUnknownDuplicateKeyPolicyAtStartupAndRuntime() throws Exception {
+        PersistenceConfig badDup = config("upsertt", Optional.empty(), true, 64, 30, Optional.empty());
+        PersistenceConfigurationGuard guard = guardWith(
+            badDup,
+            List.of(new StatelessReactivePersistenceProvider()),
+            ParallelismPolicy.AUTO);
+
+        IllegalStateException startupFailure = assertThrows(IllegalStateException.class, guard::validateAndAdvise);
+        assertTrue(startupFailure.getMessage().contains("persistence.duplicate-key"));
+        assertTrue(startupFailure.getMessage().contains("upsertt"));
+
+        assertThrows(IllegalStateException.class, () -> PersistenceDuplicateKeyPolicy.fromConfig("merge"));
+    }
+
+    @Test
+    void rejectsNonPositiveBatchMaxSizeAndTimeoutAtStartup() throws Exception {
+        PersistenceConfig zeroBatch = config("ignore", Optional.empty(), true, 0, 30, Optional.empty());
+        PersistenceConfigurationGuard zeroBatchGuard = guardWith(
+            zeroBatch,
+            List.of(new StatelessReactivePersistenceProvider()),
+            ParallelismPolicy.AUTO);
+        IllegalStateException batchError = assertThrows(IllegalStateException.class, zeroBatchGuard::validateAndAdvise);
+        assertTrue(batchError.getMessage().contains("persistence.batch.max-size"));
+
+        PersistenceConfig zeroTimeout = config("ignore", Optional.empty(), true, 64, 0, Optional.empty());
+        PersistenceConfigurationGuard zeroTimeoutGuard = guardWith(
+            zeroTimeout,
+            List.of(new StatelessReactivePersistenceProvider()),
+            ParallelismPolicy.AUTO);
+        IllegalStateException timeoutError = assertThrows(IllegalStateException.class, zeroTimeoutGuard::validateAndAdvise);
+        assertTrue(timeoutError.getMessage().contains("persistence.vertx-context-timeout-seconds"));
+    }
+
+    @Test
+    void rejectsUnknownOrderingAndUnmatchedProviderClassAtStartup() throws Exception {
+        PersistenceConfig badOrdering = config("ignore", Optional.empty(), true, 64, 30, Optional.of("INVALID"));
+        PersistenceConfigurationGuard orderingGuard = guardWith(
+            badOrdering,
+            List.of(new StatelessReactivePersistenceProvider()),
+            ParallelismPolicy.AUTO);
+        assertThrows(IllegalStateException.class, orderingGuard::validateAndAdvise);
+
+        PersistenceConfig badProvider = config("ignore", Optional.of("com.example.MissingProvider"), true, 64, 30, Optional.empty());
+        PersistenceConfigurationGuard providerGuard = guardWith(
+            badProvider,
+            List.of(new StatelessReactivePersistenceProvider()),
+            ParallelismPolicy.AUTO);
+        assertThrows(IllegalStateException.class, providerGuard::validateAndAdvise);
+    }
+
+    @Test
+    void warnsWhenBatchingIsActiveWithDuplicateKeyFail() throws Exception {
+        PersistenceConfig failBatch = config("fail", Optional.empty(), true, 64, 30, Optional.empty());
+        PersistenceConfigurationGuard guard = guardWith(
+            failBatch,
+            List.of(new StatelessReactivePersistenceProvider()),
+            ParallelismPolicy.AUTO);
+
+        List<String> advisories = guard.validateAndAdvise();
+        assertTrue(advisories.stream().anyMatch(msg ->
+            msg.contains("persistence.duplicate-key=fail") && msg.contains("in-flight commit")));
+
+        // Idempotent policy produces zero advisories.
+        PersistenceConfig ignoreBatch = config("ignore", Optional.empty(), true, 64, 30, Optional.empty());
+        PersistenceConfigurationGuard cleanGuard = guardWith(
+            ignoreBatch,
+            List.of(new StatelessReactivePersistenceProvider()),
+            ParallelismPolicy.AUTO);
+        assertTrue(cleanGuard.validateAndAdvise().isEmpty());
+    }
+
+    @Test
+    void warnsWhenBatchingIsDisabledOnRelaxedProviderWithoutExplicitOrdering() throws Exception {
+        PersistenceConfig noBatchAuto = config("ignore", Optional.empty(), false, 64, 30, Optional.empty());
+        PersistenceConfigurationGuard guard = guardWith(
+            noBatchAuto,
+            List.of(new StatelessReactivePersistenceProvider()),
+            ParallelismPolicy.AUTO);
+
+        List<String> advisories = guard.validateAndAdvise();
+        assertTrue(advisories.stream().anyMatch(msg ->
+            msg.contains("OrderingRequirement.RELAXED") && msg.contains("persistence.ordering")));
+
+        // Explicit ordering override suppresses the ordering advisory.
+        PersistenceConfig explicitOrdering = config("ignore", Optional.empty(), false, 64, 30, Optional.of("STRICT_ADVISED"));
+        PersistenceConfigurationGuard strictGuard = guardWith(
+            explicitOrdering,
+            List.of(new StatelessReactivePersistenceProvider()),
+            ParallelismPolicy.AUTO);
+        assertTrue(strictGuard.validateAndAdvise().isEmpty());
+
+        // SEQUENTIAL pipeline policy also suppresses the ordering advisory.
+        PersistenceConfigurationGuard seqGuard = guardWith(
+            noBatchAuto,
+            List.of(new StatelessReactivePersistenceProvider()),
+            ParallelismPolicy.SEQUENTIAL);
+        assertTrue(seqGuard.validateAndAdvise().isEmpty());
+    }
+
+    @Test
+    void advisesWhenBatchingIsEnabledWithNonBatchingPanacheProvider() throws Exception {
+        PersistenceConfig panacheConfig = config(
+            "ignore",
+            Optional.of(PersistenceConstants.REACTIVE_PROVIDER_CLASS),
+            true,
+            64,
+            30,
+            Optional.empty());
+        PersistenceConfigurationGuard guard = guardWith(
+            panacheConfig,
+            List.of(new ReactivePanachePersistenceProvider()),
+            ParallelismPolicy.AUTO);
+
+        List<String> advisories = guard.validateAndAdvise();
+        assertTrue(advisories.stream().anyMatch(msg ->
+            msg.contains("supportsBatch() == false") && msg.contains("single-item")));
+    }
+
+    @Test
+    void serviceSupportsStreamExecutionFailsFastOnNonPositiveBatchMaxSize() throws Exception {
+        PersistenceConfig zeroBatch = config("ignore", Optional.empty(), true, 0, 30, Optional.empty());
+        PersistenceService<Object> service = new PersistenceService<>();
+        service.config = zeroBatch;
+        service.persistenceManager = managerWithProviders(
+            List.of(new StatelessReactivePersistenceProvider()), zeroBatch);
+
+        assertThrows(IllegalStateException.class, service::supportsStreamExecution);
+    }
+
+    @SuppressWarnings("unchecked")
+    private static PersistenceConfigurationGuard guardWith(
+        PersistenceConfig config,
+        List<PersistenceProvider<?>> providers,
+        ParallelismPolicy parallelism
+    ) throws Exception {
+        PersistenceConfigurationGuard guard = new PersistenceConfigurationGuard();
+        guard.config = config;
+        guard.persistenceManager = managerWithProviders(providers, config);
+        Instance<PipelineConfig> pipelineConfigInstance = mock(Instance.class);
+        PipelineConfig pipelineConfig = new PipelineConfig();
+        pipelineConfig.parallelism(parallelism);
+        when(pipelineConfigInstance.isResolvable()).thenReturn(true);
+        when(pipelineConfigInstance.get()).thenReturn(pipelineConfig);
+        guard.pipelineConfig = pipelineConfigInstance;
+        return guard;
+    }
+
+    @SuppressWarnings("unchecked")
+    private static PersistenceManager managerWithProviders(
+        List<PersistenceProvider<?>> providers,
+        PersistenceConfig config
+    ) throws Exception {
+        Instance<PersistenceProvider<?>> instance = mock(Instance.class);
+        when(instance.stream()).thenAnswer(ignored -> Stream.of(providers.toArray(PersistenceProvider[]::new)));
+        PersistenceManager manager = new PersistenceManager();
+        setField(manager, "providerInstance", instance);
+        setField(manager, "persistenceConfig", config);
+        var init = PersistenceManager.class.getDeclaredMethod("init");
+        init.setAccessible(true);
+        init.invoke(manager);
+        return manager;
+    }
+
+    private static PersistenceConfig config(
+        String duplicateKey,
+        Optional<String> providerClass,
+        boolean batchEnabled,
+        int batchMaxSize,
+        int vertxContextTimeoutSeconds,
+        Optional<String> ordering
+    ) {
+        return new PersistenceConfig() {
+            @Override
+            public String duplicateKey() {
+                return duplicateKey;
+            }
+
+            @Override
+            public Optional<String> providerClass() {
+                return providerClass;
+            }
+
+            @Override
+            public int vertxContextTimeoutSeconds() {
+                return vertxContextTimeoutSeconds;
+            }
+
+            @Override
+            public boolean batchEnabled() {
+                return batchEnabled;
+            }
+
+            @Override
+            public int batchMaxSize() {
+                return batchMaxSize;
+            }
+
+            @Override
+            public Optional<String> ordering() {
+                return ordering;
+            }
+        };
+    }
+
+    private static void setField(Object target, String fieldName, Object value) throws Exception {
+        Field field = target.getClass().getDeclaredField(fieldName);
+        field.setAccessible(true);
+        field.set(target, value);
+    }
+}

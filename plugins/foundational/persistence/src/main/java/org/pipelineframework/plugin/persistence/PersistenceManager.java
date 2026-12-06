@@ -134,6 +134,10 @@ public class PersistenceManager {
         return Uni.createFrom().item(entity);
     }
 
+    boolean hasProviders() {
+        return providers != null && !providers.isEmpty();
+    }
+
     /**
      * Indicates whether the active persistence provider supports native multi-entity batch persistence.
      *
