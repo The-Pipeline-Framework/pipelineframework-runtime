@@ -249,6 +249,21 @@ class PersistenceServiceTest {
             public int vertxContextTimeoutSeconds() {
                 return 30;
             }
+
+            @Override
+            public boolean batchEnabled() {
+                return true;
+            }
+
+            @Override
+            public int batchMaxSize() {
+                return 64;
+            }
+
+            @Override
+            public Optional<String> ordering() {
+                return Optional.empty();
+            }
         };
     }
 }
