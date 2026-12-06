@@ -139,9 +139,15 @@ public class PersistenceService<T> implements ReactiveStreamSideEffectService<T>
      */
     @Override
     public boolean supportsStreamExecution() {
-        return config != null
-            && config.batchEnabled()
-            && config.batchMaxSize() > 1
+        if (config == null || !config.batchEnabled()) {
+            return false;
+        }
+        if (config.batchMaxSize() < 1) {
+            throw new IllegalStateException(
+                "Invalid persistence.batch.max-size=" + config.batchMaxSize()
+                    + ". Value must be >= 1 (set to 1 or set persistence.batch.enabled=false to disable batching).");
+        }
+        return config.batchMaxSize() > 1
             && persistenceManager != null
             && persistenceManager.supportsBatch();
     }
@@ -251,8 +257,9 @@ public class PersistenceService<T> implements ReactiveStreamSideEffectService<T>
             logger.error("Transient database error while persisting batch", failure);
             return Uni.createFrom().failure(failure);
         }
-        DuplicateKeyPolicy policy = DuplicateKeyPolicy.fromConfig(config != null ? config.duplicateKey() : null);
-        if (isDuplicateKeyError(failure) && policy == DuplicateKeyPolicy.UPSERT) {
+        PersistenceDuplicateKeyPolicy policy =
+            PersistenceDuplicateKeyPolicy.fromConfig(config != null ? config.duplicateKey() : null);
+        if (isDuplicateKeyError(failure) && policy == PersistenceDuplicateKeyPolicy.UPSERT) {
             logger.debugf("Duplicate key detected in persistence batch of %d items; retrying batch with UPSERT",
                 items.size());
             Uni<List<Object>> upsertWrite = withStreamRetry(
@@ -480,7 +487,12 @@ public class PersistenceService<T> implements ReactiveStreamSideEffectService<T>
         if (vertx == null) {
             return operationSupplier.get();
         }
-        int timeoutSeconds = config != null ? Math.max(1, config.vertxContextTimeoutSeconds()) : 30;
+        int timeoutSeconds = config != null ? config.vertxContextTimeoutSeconds() : 30;
+        if (timeoutSeconds < 1) {
+            return Uni.createFrom().failure(new IllegalStateException(
+                "Invalid persistence.vertx-context-timeout-seconds=" + timeoutSeconds
+                    + ". Value must be >= 1."));
+        }
         Context baseContext = vertx.getOrCreateContext();
         Context context = VertxContext.createNewDuplicatedContext(baseContext);
         VertxContextSafetyToggle.setContextSafe(context, true);
@@ -542,31 +554,12 @@ public class PersistenceService<T> implements ReactiveStreamSideEffectService<T>
      */
     private <R> Uni<R> handleDuplicateKey(R item, Throwable failure) {
         String policyValue = config != null ? config.duplicateKey() : null;
-        DuplicateKeyPolicy policy = DuplicateKeyPolicy.fromConfig(policyValue);
+        PersistenceDuplicateKeyPolicy policy = PersistenceDuplicateKeyPolicy.fromConfig(policyValue);
         return switch (policy) {
             case IGNORE -> Uni.createFrom().item(item);
             case UPSERT -> persistenceManager.persistOrUpdate(item).replaceWith(item);
             case FAIL -> Uni.createFrom().failure(failure);
         };
-    }
-
-    private enum DuplicateKeyPolicy {
-        FAIL,
-        IGNORE,
-        UPSERT;
-
-        static DuplicateKeyPolicy fromConfig(String value) {
-            if (value == null || value.isBlank()) {
-                return FAIL;
-            }
-            String normalized = value.trim().replace('-', '_').toUpperCase();
-            for (DuplicateKeyPolicy policy : values()) {
-                if (policy.name().equals(normalized)) {
-                    return policy;
-                }
-            }
-            return FAIL;
-        }
     }
 
     /**
