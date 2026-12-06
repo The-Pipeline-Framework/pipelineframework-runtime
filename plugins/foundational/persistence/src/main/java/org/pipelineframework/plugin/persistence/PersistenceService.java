@@ -145,7 +145,7 @@ public class PersistenceService<T> implements ReactiveStreamSideEffectService<T>
         if (config.batchMaxSize() < 1) {
             throw new IllegalStateException(
                 "Invalid persistence.batch.max-size=" + config.batchMaxSize()
-                    + ". Value must be >= 1 (set to 1 or set persistence.batch.enabled=false to disable batching).");
+                    + ". Value must be >= 1 (set to 1 to disable coalescing).");
         }
         return config.batchMaxSize() > 1
             && persistenceManager != null

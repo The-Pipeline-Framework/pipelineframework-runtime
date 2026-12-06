@@ -18,10 +18,12 @@ package org.pipelineframework.plugin.persistence;
 
 import java.util.ArrayList;
 import java.util.List;
+import jakarta.annotation.Priority;
 import jakarta.enterprise.context.ApplicationScoped;
 import jakarta.enterprise.event.Observes;
 import jakarta.enterprise.inject.Instance;
 import jakarta.inject.Inject;
+import jakarta.interceptor.Interceptor;
 
 import io.quarkus.arc.Unremovable;
 import io.quarkus.runtime.StartupEvent;
@@ -55,7 +57,7 @@ public class PersistenceConfigurationGuard {
     @Inject
     Instance<PipelineConfig> pipelineConfig;
 
-    void onStart(@Observes StartupEvent event) {
+    void onStart(@Observes @Priority(Interceptor.Priority.APPLICATION + 600) StartupEvent event) {
         validateAndAdvise();
     }
 
@@ -73,7 +75,7 @@ public class PersistenceConfigurationGuard {
         if (config.batchMaxSize() < 1) {
             throw new IllegalStateException(
                 "Invalid persistence.batch.max-size=" + config.batchMaxSize()
-                    + ". Value must be >= 1 (set to 1 or set persistence.batch.enabled=false to disable batching).");
+                    + ". Value must be >= 1 (set to 1 to disable coalescing).");
         }
         if (config.vertxContextTimeoutSeconds() < 1) {
             throw new IllegalStateException(
@@ -84,8 +86,9 @@ public class PersistenceConfigurationGuard {
             return List.of();
         }
 
-        // Eagerly validate persistence.ordering and persistence.provider.class (when configured).
+        // Eagerly validate persistence.ordering and persistence.provider.class (even when no providers are discovered).
         OrderingRequirement effectiveOrdering = persistenceManager.orderingRequirement();
+        persistenceManager.validateConfiguredProvider();
         persistenceManager.threadSafety();
 
         if (!persistenceManager.hasProviders()) {
@@ -122,7 +125,9 @@ public class PersistenceConfigurationGuard {
                 "Persistence batching is disabled while the active provider declares OrderingRequirement.RELAXED "
                     + "with no explicit persistence.ordering override. Single-row writes may execute concurrently out "
                     + "of arrival order under pipeline.parallelism=AUTO or PARALLEL; set "
-                    + "persistence.ordering=STRICT_ADVISED or STRICT_REQUIRED if same-key write order matters.";
+                    + "pipeline.parallelism=SEQUENTIAL if same-key write order matters "
+                    + "(persistence.ordering=STRICT_ADVISED keeps AUTO sequential but is overridden under PARALLEL, "
+                    + "while STRICT_REQUIRED requires pipeline.parallelism=SEQUENTIAL and fails under AUTO or PARALLEL).";
             LOG.warn(message);
             advisories.add(message);
         }

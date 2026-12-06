@@ -17,11 +17,16 @@
 package org.pipelineframework.plugin.persistence;
 
 import java.lang.reflect.Field;
+import java.lang.reflect.Method;
+import java.lang.reflect.Parameter;
 import java.util.List;
 import java.util.Optional;
 import java.util.stream.Stream;
+import jakarta.annotation.Priority;
 import jakarta.enterprise.inject.Instance;
+import jakarta.interceptor.Interceptor;
 
+import io.quarkus.runtime.StartupEvent;
 import org.junit.jupiter.api.Test;
 import org.pipelineframework.config.ParallelismPolicy;
 import org.pipelineframework.config.PipelineConfig;
@@ -29,6 +34,8 @@ import org.pipelineframework.persistence.PersistenceProvider;
 import org.pipelineframework.plugin.persistence.provider.ReactivePanachePersistenceProvider;
 import org.pipelineframework.plugin.persistence.provider.StatelessReactivePersistenceProvider;
 
+import static org.junit.jupiter.api.Assertions.assertFalse;
+import static org.junit.jupiter.api.Assertions.assertNotNull;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 import static org.mockito.Mockito.mock;
@@ -84,7 +91,37 @@ class PersistenceConfigurationGuardTest {
             badProvider,
             List.of(new StatelessReactivePersistenceProvider()),
             ParallelismPolicy.AUTO);
-        assertThrows(IllegalStateException.class, providerGuard::validateAndAdvise);
+        IllegalStateException providerError = assertThrows(IllegalStateException.class, providerGuard::validateAndAdvise);
+        assertTrue(providerError.getMessage().contains("does not match any discovered provider"));
+
+        // Even when zero providers are discovered, an explicitly configured provider class must fail with the same error.
+        PersistenceConfigurationGuard emptyProvidersBadClassGuard = guardWith(
+            badProvider,
+            List.of(),
+            ParallelismPolicy.AUTO);
+        IllegalStateException emptyProvidersError = assertThrows(
+            IllegalStateException.class, emptyProvidersBadClassGuard::validateAndAdvise);
+        assertTrue(emptyProvidersError.getMessage().contains("does not match any discovered provider"));
+        assertTrue(emptyProvidersError.getMessage().contains("Available providers: []"));
+
+        // Empty providers with no configured provider class or invalid ordering still starts cleanly.
+        PersistenceConfig cleanEmptyConfig = config("ignore", Optional.empty(), true, 64, 30, Optional.empty());
+        PersistenceConfigurationGuard cleanEmptyGuard = guardWith(
+            cleanEmptyConfig,
+            List.of(),
+            ParallelismPolicy.AUTO);
+        assertTrue(cleanEmptyGuard.validateAndAdvise().isEmpty());
+    }
+
+    @Test
+    void startupObserverRunsAfterPipelineConfigInitializerDefaultPriority() throws Exception {
+        Method onStart = PersistenceConfigurationGuard.class.getDeclaredMethod("onStart", StartupEvent.class);
+        Parameter eventParam = onStart.getParameters()[0];
+        Priority priority = eventParam.getAnnotation(Priority.class);
+        assertNotNull(priority, "onStart must declare @Priority so it runs after PipelineConfigInitializer");
+        assertTrue(
+            priority.value() > Interceptor.Priority.APPLICATION + 500,
+            "Priority must be greater than CDI default observer priority (APPLICATION + 500)");
     }
 
     @Test
@@ -118,7 +155,10 @@ class PersistenceConfigurationGuardTest {
 
         List<String> advisories = guard.validateAndAdvise();
         assertTrue(advisories.stream().anyMatch(msg ->
-            msg.contains("OrderingRequirement.RELAXED") && msg.contains("persistence.ordering")));
+            msg.contains("OrderingRequirement.RELAXED")
+                && msg.contains("pipeline.parallelism=SEQUENTIAL")
+                && msg.contains("persistence.ordering=STRICT_ADVISED")
+                && msg.contains("STRICT_REQUIRED")));
 
         // Explicit ordering override suppresses the ordering advisory.
         PersistenceConfig explicitOrdering = config("ignore", Optional.empty(), false, 64, 30, Optional.of("STRICT_ADVISED"));
@@ -163,7 +203,10 @@ class PersistenceConfigurationGuardTest {
         service.persistenceManager = managerWithProviders(
             List.of(new StatelessReactivePersistenceProvider()), zeroBatch);
 
-        assertThrows(IllegalStateException.class, service::supportsStreamExecution);
+        IllegalStateException failure = assertThrows(IllegalStateException.class, service::supportsStreamExecution);
+        assertTrue(failure.getMessage().contains("persistence.batch.max-size"));
+        assertTrue(failure.getMessage().contains("set to 1"));
+        assertFalse(failure.getMessage().contains("persistence.batch.enabled=false"));
     }
 
     @SuppressWarnings("unchecked")

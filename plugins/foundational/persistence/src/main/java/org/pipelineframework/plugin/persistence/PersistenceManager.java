@@ -138,6 +138,12 @@ public class PersistenceManager {
         return providers != null && !providers.isEmpty();
     }
 
+    void validateConfiguredProvider() {
+        if (hasConfiguredProvider()) {
+            resolveConfiguredProvider(configuredProviderClass().get().trim());
+        }
+    }
+
     /**
      * Indicates whether the active persistence provider supports native multi-entity batch persistence.
      *
@@ -468,8 +474,9 @@ public class PersistenceManager {
     }
 
     private PersistenceProvider<?> resolveConfiguredProviderUncached(String configured, String configuredClass) {
+        List<PersistenceProvider<?>> discoveredProviders = providers == null ? List.of() : providers;
         boolean simpleNameConfigured = !configured.contains(".");
-        for (PersistenceProvider<?> provider : providers) {
+        for (PersistenceProvider<?> provider : discoveredProviders) {
             Object unwrapped = provider instanceof ClientProxy
                 ? ClientProxy.unwrap(provider)
                 : provider;
@@ -487,7 +494,7 @@ public class PersistenceManager {
                 return provider;
             }
         }
-        String available = providers.stream()
+        String available = discoveredProviders.stream()
             .map(this::providerClassName)
             .distinct()
             .sorted()
