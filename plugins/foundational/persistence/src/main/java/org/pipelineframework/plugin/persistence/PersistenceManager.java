@@ -17,6 +17,7 @@
 package org.pipelineframework.plugin.persistence;
 
 import java.util.List;
+import java.util.Locale;
 import java.util.Optional;
 import java.util.Set;
 import java.util.concurrent.ConcurrentHashMap;
@@ -134,6 +135,182 @@ public class PersistenceManager {
     }
 
     /**
+     * Indicates whether the active persistence provider supports native multi-entity batch persistence.
+     *
+     * @return {@code true} when the configured or eligible default provider declares {@code supportsBatch()}
+     */
+    public boolean supportsBatch() {
+        if (providers == null || providers.isEmpty()) {
+            return false;
+        }
+        if (hasConfiguredProvider()) {
+            return resolveConfiguredProvider(configuredProviderClass().get().trim()).supportsBatch();
+        }
+        List<PersistenceProvider<?>> defaultCandidates = defaultEligibleProviders();
+        return !defaultCandidates.isEmpty()
+            && defaultCandidates.stream().allMatch(PersistenceProvider::supportsBatch);
+    }
+
+    /**
+     * Indicates whether a single batch-capable persistence provider supports every entity in the
+     * given batch (independent of the caller's current thread context, which {@link PersistenceService}
+     * adapts before invoking {@link #persistBatch(List)}).
+     *
+     * @param entities candidate entities to persist together
+     * @return {@code true} when a single provider supporting {@code supportsBatch()} handles every
+     *         entity in {@code entities}
+     */
+    public boolean supportsBatchForAll(List<?> entities) {
+        if (entities == null || entities.isEmpty() || providers == null || providers.isEmpty()) {
+            return false;
+        }
+        if (hasConfiguredProvider()) {
+            PersistenceProvider<?> provider = resolveConfiguredProvider(configuredProviderClass().get().trim());
+            return provider.supportsBatch() && entities.stream().allMatch(provider::supports);
+        }
+        List<PersistenceProvider<?>> candidates = defaultEligibleProviders();
+        Optional<PersistenceProvider<?>> first = firstSupportingProvider(candidates, entities.getFirst());
+        if (first.isEmpty() || !first.get().supportsBatch()) {
+            return false;
+        }
+        PersistenceProvider<?> expected = first.get();
+        for (int i = 1; i < entities.size(); i++) {
+            Optional<PersistenceProvider<?>> resolved = firstSupportingProvider(candidates, entities.get(i));
+            if (resolved.isEmpty() || resolved.get() != expected) {
+                return false;
+            }
+        }
+        return true;
+    }
+
+    private static Optional<PersistenceProvider<?>> firstSupportingProvider(
+        List<PersistenceProvider<?>> candidates,
+        Object entity
+    ) {
+        for (PersistenceProvider<?> candidate : candidates) {
+            if (candidate.supports(entity)) {
+                return Optional.of(candidate);
+            }
+        }
+        return Optional.empty();
+    }
+
+    /**
+     * Persist a batch of entities using the resolved persistence provider when all entities are supported
+     * by the same batch-capable provider, otherwise falling back sequentially per entity while
+     * reporting committed prefix entities via {@link PartialBatchPersistenceException} if a later
+     * entity fails.
+     *
+     * @param <T> entity type
+     * @param entities non-null list of entities to persist
+     * @return an unmodifiable list of persisted entities in input order
+     */
+    public <T> Uni<List<T>> persistBatch(List<T> entities) {
+        if (entities == null) {
+            return Uni.createFrom().failure(new IllegalArgumentException("Cannot persist a null entity batch"));
+        }
+        if (entities.isEmpty()) {
+            return Uni.createFrom().item(List.of());
+        }
+        List<T> batch;
+        try {
+            batch = List.copyOf(entities);
+        } catch (NullPointerException e) {
+            return Uni.createFrom().failure(new IllegalArgumentException("Cannot persist a batch containing null entities", e));
+        }
+        Optional<PersistenceProvider<?>> resolved = resolveBatchProvider(batch);
+        if (resolved.isPresent()) {
+            PersistenceProvider<?> provider = resolved.get();
+            @SuppressWarnings("unchecked")
+            PersistenceProvider<T> typed = (PersistenceProvider<T>) provider;
+            LOG.debugf("About to persist batch of %d entities with provider: %s", batch.size(), provider.getClass().getName());
+            return typed.persistBatch(batch);
+        }
+        return persistSequentiallyTrackingProgress(batch, false);
+    }
+
+    /**
+     * Persist or update a batch of entities using the resolved persistence provider when all entities
+     * are supported by the same batch-capable provider, otherwise falling back sequentially per entity
+     * while reporting committed prefix entities via {@link PartialBatchPersistenceException} if a later
+     * entity fails.
+     *
+     * @param <T> entity type
+     * @param entities non-null list of entities to persist or update
+     * @return an unmodifiable list of persisted/updated entities in input order
+     */
+    public <T> Uni<List<T>> persistOrUpdateBatch(List<T> entities) {
+        if (entities == null) {
+            return Uni.createFrom().failure(new IllegalArgumentException("Cannot persist or update a null entity batch"));
+        }
+        if (entities.isEmpty()) {
+            return Uni.createFrom().item(List.of());
+        }
+        List<T> batch;
+        try {
+            batch = List.copyOf(entities);
+        } catch (NullPointerException e) {
+            return Uni.createFrom().failure(new IllegalArgumentException("Cannot persist or update a batch containing null entities", e));
+        }
+        Optional<PersistenceProvider<?>> resolved = resolveBatchProvider(batch);
+        if (resolved.isPresent()) {
+            PersistenceProvider<?> provider = resolved.get();
+            @SuppressWarnings("unchecked")
+            PersistenceProvider<T> typed = (PersistenceProvider<T>) provider;
+            LOG.debugf("About to persist or update batch of %d entities with provider: %s", batch.size(), provider.getClass().getName());
+            return typed.persistOrUpdateBatch(batch);
+        }
+        return persistSequentiallyTrackingProgress(batch, true);
+    }
+
+    private <T> Uni<List<T>> persistSequentiallyTrackingProgress(List<T> batch, boolean upsert) {
+        return Uni.createFrom().deferred(() -> {
+            List<T> committed = new java.util.ArrayList<>(batch.size());
+            return persistSequentiallyAt(batch, 0, upsert, committed);
+        });
+    }
+
+    private <T> Uni<List<T>> persistSequentiallyAt(List<T> batch, int index, boolean upsert, List<T> committed) {
+        if (index >= batch.size()) {
+            return Uni.createFrom().item(List.copyOf(committed));
+        }
+        T current = batch.get(index);
+        Uni<T> write = Uni.createFrom().deferred(() -> upsert ? persistOrUpdate(current) : persist(current));
+        return write.onItemOrFailure().transformToUni((persisted, failure) -> {
+            if (failure != null) {
+                if (committed.isEmpty()) {
+                    return Uni.createFrom().failure(failure);
+                }
+                return Uni.createFrom().failure(new PartialBatchPersistenceException(committed, index, failure));
+            }
+            committed.add(persisted);
+            return persistSequentiallyAt(batch, index + 1, upsert, committed);
+        });
+    }
+
+    private <T> Optional<PersistenceProvider<?>> resolveBatchProvider(List<T> batch) {
+        PersistenceProvider<?> first = resolveProvider(batch.getFirst());
+        if (first == null || !first.supportsBatch()) {
+            return Optional.empty();
+        }
+        if (hasConfiguredProvider()) {
+            for (int i = 1; i < batch.size(); i++) {
+                if (!first.supports(batch.get(i))) {
+                    return Optional.empty();
+                }
+            }
+            return Optional.of(first);
+        }
+        for (int i = 1; i < batch.size(); i++) {
+            PersistenceProvider<?> resolved = resolveProvider(batch.get(i));
+            if (resolved != first) {
+                return Optional.empty();
+            }
+        }
+        return Optional.of(first);
+    }
+
+    /**
      * Determine the aggregate thread-safety requirement of the registered persistence providers.
      *
      * @return {@code SAFE} if all applicable providers report {@code SAFE}, {@code UNSAFE} otherwise
@@ -168,6 +345,10 @@ public class PersistenceManager {
          * @throws IllegalStateException if a provider class is configured but cannot be resolved to a registered provider
          */
     public OrderingRequirement orderingRequirement() {
+        Optional<OrderingRequirement> configuredOverride = configuredOrderingOverride();
+        if (configuredOverride.isPresent()) {
+            return configuredOverride.get();
+        }
         if (providers == null || providers.isEmpty()) {
             return OrderingRequirement.RELAXED;
         }
@@ -180,6 +361,25 @@ public class PersistenceManager {
             return orderingRequirementFor(defaultCandidates.get(0), OrderingRequirement.RELAXED);
         }
         return OrderingRequirement.RELAXED;
+    }
+
+    private Optional<OrderingRequirement> configuredOrderingOverride() {
+        if (persistenceConfig == null || persistenceConfig.ordering() == null || persistenceConfig.ordering().isEmpty()) {
+            return Optional.empty();
+        }
+        String raw = persistenceConfig.ordering().get().trim();
+        if (raw.isEmpty()) {
+            return Optional.empty();
+        }
+        String normalized = raw.replace('-', '_').toUpperCase(Locale.ROOT);
+        try {
+            return Optional.of(OrderingRequirement.valueOf(normalized));
+        } catch (IllegalArgumentException failure) {
+            throw new IllegalStateException(
+                "Unknown persistence.ordering value '" + raw
+                    + "'. Supported values are RELAXED, STRICT_ADVISED, and STRICT_REQUIRED.",
+                failure);
+        }
     }
 
     /**
@@ -232,8 +432,8 @@ public class PersistenceManager {
 
     private boolean isOptInOnlyProvider(PersistenceProvider<?> provider) {
         String className = providerClassName(provider);
-        return className.equals(PersistenceConstants.STATELESS_REACTIVE_PROVIDER_CLASS)
-            || className.equals(PersistenceConstants.STATELESS_REACTIVE_PROVIDER_CLASS + "_Subclass");
+        return className.equals(PersistenceConstants.REACTIVE_PROVIDER_CLASS)
+            || className.equals(PersistenceConstants.REACTIVE_PROVIDER_CLASS + "_Subclass");
     }
 
     /**
@@ -370,16 +570,33 @@ public class PersistenceManager {
         if (provider == null) {
             return fallback;
         }
-        ParallelismHint hint = provider.getClass().getAnnotation(ParallelismHint.class);
-        if (hint == null) {
-            warnIfOrderingDefault(provider);
+        Class<?> targetClass = unwrapProviderClass(provider);
+        Optional<ParallelismHint> hint = findParallelismHint(targetClass);
+        if (hint.isEmpty()) {
+            warnIfOrderingDefault(targetClass);
             return fallback;
         }
-        return hint.ordering();
+        return hint.get().ordering();
     }
 
-    private void warnIfOrderingDefault(PersistenceProvider<?> provider) {
-        Class<?> providerClass = provider.getClass();
+    private static Class<?> unwrapProviderClass(PersistenceProvider<?> provider) {
+        Object unwrapped = provider instanceof ClientProxy proxy
+            ? ClientProxy.unwrap(proxy)
+            : provider;
+        return unwrapped != null ? unwrapped.getClass() : provider.getClass();
+    }
+
+    private static Optional<ParallelismHint> findParallelismHint(Class<?> type) {
+        for (Class<?> current = type; current != null && current != Object.class; current = current.getSuperclass()) {
+            ParallelismHint hint = current.getAnnotation(ParallelismHint.class);
+            if (hint != null) {
+                return Optional.of(hint);
+            }
+        }
+        return Optional.empty();
+    }
+
+    private void warnIfOrderingDefault(Class<?> providerClass) {
         if (warnedOrderingDefaults.add(providerClass)) {
             LOG.warnf("Persistence provider %s does not declare @ParallelismHint; assuming RELAXED ordering.",
                 providerClass.getName());
@@ -387,12 +604,13 @@ public class PersistenceManager {
     }
 
     private void warnIfThreadSafetyDefault(PersistenceProvider<?> provider) {
+        Class<?> providerClass = unwrapProviderClass(provider);
         try {
-            var method = provider.getClass().getMethod("threadSafety");
+            var method = providerClass.getMethod("threadSafety");
             if (method.getDeclaringClass().equals(PersistenceProvider.class)
-                && warnedThreadSafetyDefaults.add(provider.getClass())) {
+                && warnedThreadSafetyDefaults.add(providerClass)) {
                 LOG.warnf("Persistence provider %s does not override threadSafety(); assuming SAFE.",
-                    provider.getClass().getName());
+                    providerClass.getName());
             }
         } catch (NoSuchMethodException ignored) {
             // No warning; fallback to provider implementation.

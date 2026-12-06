@@ -16,12 +16,22 @@
 
 package org.pipelineframework.plugin.persistence.provider;
 
+import java.lang.reflect.InvocationTargetException;
+import java.lang.reflect.Method;
+import java.lang.reflect.Modifier;
+import java.util.ArrayList;
+import java.util.Arrays;
+import java.util.Collections;
+import java.util.Comparator;
+import java.util.List;
 import java.util.Objects;
 import java.util.Optional;
 import java.util.function.Supplier;
 import jakarta.enterprise.context.ApplicationScoped;
 import jakarta.persistence.Entity;
 import jakarta.persistence.PersistenceException;
+import jakarta.persistence.PrePersist;
+import jakarta.persistence.PreUpdate;
 
 import io.quarkus.arc.Arc;
 import io.quarkus.arc.InjectableInstance;
@@ -38,19 +48,31 @@ import org.pipelineframework.parallelism.ThreadSafety;
 import org.pipelineframework.persistence.PersistenceProvider;
 
 /**
- * Opt-in stateless reactive persistence provider backed by Hibernate Reactive
- * {@link Mutiny.StatelessSession} (ADR-0095).
+ * Default stateless reactive persistence provider backed by Hibernate Reactive
+ * {@link Mutiny.StatelessSession} (ADR-0095 / ADR-0099).
  *
  * <p>Avoids first-level persistence context accumulation and dirty checking during high-throughput
- * streaming persistence side-effects. Select explicitly via {@code persistence.provider.class} /
+ * streaming persistence side-effects, invokes JPA {@link PrePersist} / {@link PreUpdate} entity
+ * lifecycle callbacks before stateless writes, and supports native single-transaction batch writes
+ * via {@link Mutiny.StatelessSession#insertMultiple(List)} and
+ * {@link Mutiny.StatelessSession#upsertMultiple(List)}. Applications requiring managed JPA entity
+ * graphs, cascades, lazy proxies, or {@code @EntityListeners} may opt in to
+ * {@link ReactivePanachePersistenceProvider} via {@code persistence.provider.class} /
  * {@code -Apersistence.provider.class}.</p>
  */
 @ApplicationScoped
 @Unremovable
-@ParallelismHint(ordering = OrderingRequirement.STRICT_ADVISED, threadSafety = ThreadSafety.SAFE)
+@ParallelismHint(ordering = OrderingRequirement.RELAXED, threadSafety = ThreadSafety.SAFE)
 public class StatelessReactivePersistenceProvider implements PersistenceProvider<Object> {
 
     private static final Logger LOG = Logger.getLogger(StatelessReactivePersistenceProvider.class);
+
+    private static final ClassValue<LifecycleCallbacks> LIFECYCLE_CALLBACKS = new ClassValue<>() {
+        @Override
+        protected LifecycleCallbacks computeValue(Class<?> entityClass) {
+            return LifecycleCallbacks.discover(entityClass);
+        }
+    };
 
     private final Supplier<Optional<Mutiny.SessionFactory>> sessionFactorySupplier;
 
@@ -92,8 +114,11 @@ public class StatelessReactivePersistenceProvider implements PersistenceProvider
             return Uni.createFrom().failure(new IllegalArgumentException("Cannot persist a null entity"));
         }
         LOG.tracef("Stateless-inserting entity of type %s", entity.getClass().getSimpleName());
-        return Uni.createFrom().deferred(() -> requireSessionFactory()
-                .withStatelessTransaction(session -> session.insert(entity).replaceWith(entity)))
+        return Uni.createFrom().deferred(() -> {
+                invokePrePersist(entity);
+                return requireSessionFactory()
+                    .withStatelessTransaction(session -> session.insert(entity).replaceWith(entity));
+            })
             .onFailure()
             .transform(t -> new PersistenceException(
                 "Failed to stateless-insert entity of type " + entity.getClass().getName(), t));
@@ -115,14 +140,217 @@ public class StatelessReactivePersistenceProvider implements PersistenceProvider
         LOG.tracef("Stateless-upserting entity of type %s", entity.getClass().getSimpleName());
         return Uni.createFrom().deferred(() -> requireSessionFactory()
                 .withStatelessTransaction(session -> {
-                    Uni<Void> write = session.getIdentifier(entity) == null
-                        ? session.insert(entity)
-                        : session.upsert(entity);
+                    Uni<Void> write;
+                    if (session.getIdentifier(entity) == null) {
+                        invokePrePersist(entity);
+                        write = session.insert(entity);
+                    } else {
+                        invokePreUpdate(entity);
+                        write = session.upsert(entity);
+                    }
                     return write.replaceWith(entity);
                 }))
             .onFailure()
             .transform(t -> new PersistenceException(
                 "Failed to stateless-upsert entity of type " + entity.getClass().getName(), t));
+    }
+
+    @Override
+    public boolean supportsBatch() {
+        return true;
+    }
+
+    /**
+     * Inserts a non-empty batch of entities inside a single Hibernate Reactive stateless transaction
+     * via {@link Mutiny.StatelessSession#insertMultiple(List)}.
+     *
+     * @param entities non-null list of JPA entities to insert
+     * @return an unmodifiable list containing the original entities in input order after commit
+     */
+    @Override
+    public Uni<List<Object>> persistBatch(List<Object> entities) {
+        if (entities == null) {
+            return Uni.createFrom().failure(new IllegalArgumentException("Cannot persist a null entity batch"));
+        }
+        if (entities.isEmpty()) {
+            return Uni.createFrom().item(List.of());
+        }
+        List<Object> batch;
+        try {
+            batch = List.copyOf(entities);
+        } catch (NullPointerException e) {
+            return Uni.createFrom().failure(new IllegalArgumentException("Cannot persist a batch containing null entities", e));
+        }
+        LOG.tracef("Stateless-inserting batch of %d entities", batch.size());
+        return Uni.createFrom().deferred(() -> {
+                for (Object entity : batch) {
+                    invokePrePersist(entity);
+                }
+                return requireSessionFactory()
+                    .withStatelessTransaction(session -> session.insertMultiple(batch).replaceWith(batch));
+            })
+            .onFailure()
+            .transform(t -> new PersistenceException(
+                "Failed to stateless-insert batch of " + batch.size() + " entities", t));
+    }
+
+    /**
+     * Inserts entities with {@code null} identifiers and upserts entities with assigned identifiers
+     * inside a single Hibernate Reactive stateless transaction.
+     *
+     * @param entities non-null list of JPA entities to insert or upsert
+     * @return an unmodifiable list containing the original entities in input order after commit
+     */
+    @Override
+    public Uni<List<Object>> persistOrUpdateBatch(List<Object> entities) {
+        if (entities == null) {
+            return Uni.createFrom().failure(new IllegalArgumentException("Cannot persist or update a null entity batch"));
+        }
+        if (entities.isEmpty()) {
+            return Uni.createFrom().item(List.of());
+        }
+        List<Object> batch;
+        try {
+            batch = List.copyOf(entities);
+        } catch (NullPointerException e) {
+            return Uni.createFrom().failure(new IllegalArgumentException("Cannot persist or update a batch containing null entities", e));
+        }
+        LOG.tracef("Stateless-upserting batch of %d entities", batch.size());
+        return Uni.createFrom().deferred(() -> requireSessionFactory()
+                .withStatelessTransaction(session -> {
+                    List<Object> toInsert = new ArrayList<>();
+                    List<Object> toUpsert = new ArrayList<>();
+                    for (Object entity : batch) {
+                        if (session.getIdentifier(entity) == null) {
+                            invokePrePersist(entity);
+                            toInsert.add(entity);
+                        } else {
+                            invokePreUpdate(entity);
+                            toUpsert.add(entity);
+                        }
+                    }
+                    Uni<Void> write = Uni.createFrom().voidItem();
+                    if (!toInsert.isEmpty()) {
+                        write = write.chain(() -> session.insertMultiple(toInsert));
+                    }
+                    if (!toUpsert.isEmpty()) {
+                        write = write.chain(() -> session.upsertMultiple(toUpsert));
+                    }
+                    return write.replaceWith(batch);
+                }))
+            .onFailure()
+            .transform(t -> new PersistenceException(
+                "Failed to stateless-upsert batch of " + batch.size() + " entities", t));
+    }
+
+    private static void invokePrePersist(Object entity) {
+        LIFECYCLE_CALLBACKS.get(entity.getClass()).invokePrePersist(entity);
+    }
+
+    private static void invokePreUpdate(Object entity) {
+        LIFECYCLE_CALLBACKS.get(entity.getClass()).invokePreUpdate(entity);
+    }
+
+    private static final class LifecycleCallbacks {
+        private final Method[] prePersist;
+        private final Method[] preUpdate;
+
+        private LifecycleCallbacks(Method[] prePersist, Method[] preUpdate) {
+            this.prePersist = prePersist;
+            this.preUpdate = preUpdate;
+        }
+
+        static LifecycleCallbacks discover(Class<?> entityClass) {
+            List<Class<?>> hierarchy = new ArrayList<>();
+            for (Class<?> current = entityClass; current != null && current != Object.class; current = current.getSuperclass()) {
+                hierarchy.add(current);
+            }
+            Collections.reverse(hierarchy);
+
+            List<Method> prePersistMethods = new ArrayList<>();
+            List<Method> preUpdateMethods = new ArrayList<>();
+            for (int i = 0; i < hierarchy.size(); i++) {
+                Class<?> current = hierarchy.get(i);
+                Method[] declared = current.getDeclaredMethods();
+                Arrays.sort(declared, Comparator.comparing(Method::getName));
+                for (Method method : declared) {
+                    if (Modifier.isStatic(method.getModifiers()) || method.getParameterCount() != 0) {
+                        continue;
+                    }
+                    boolean hasPrePersist = method.isAnnotationPresent(PrePersist.class);
+                    boolean hasPreUpdate = method.isAnnotationPresent(PreUpdate.class);
+                    if (!hasPrePersist && !hasPreUpdate) {
+                        continue;
+                    }
+                    if (!Modifier.isPrivate(method.getModifiers()) && isOverriddenBySubclass(method, hierarchy, i + 1)) {
+                        continue;
+                    }
+                    method.setAccessible(true);
+                    if (hasPrePersist) {
+                        prePersistMethods.add(method);
+                    }
+                    if (hasPreUpdate) {
+                        preUpdateMethods.add(method);
+                    }
+                }
+            }
+            return new LifecycleCallbacks(
+                prePersistMethods.toArray(Method[]::new),
+                preUpdateMethods.toArray(Method[]::new));
+        }
+
+        private static boolean isOverriddenBySubclass(Method candidate, List<Class<?>> hierarchy, int startIndex) {
+            boolean packagePrivate = !Modifier.isPublic(candidate.getModifiers())
+                && !Modifier.isProtected(candidate.getModifiers());
+            String candidatePackage = candidate.getDeclaringClass().getPackageName();
+            for (int j = startIndex; j < hierarchy.size(); j++) {
+                Class<?> sub = hierarchy.get(j);
+                try {
+                    Method subMethod = sub.getDeclaredMethod(candidate.getName());
+                    if (Modifier.isStatic(subMethod.getModifiers()) || Modifier.isPrivate(subMethod.getModifiers())) {
+                        continue;
+                    }
+                    if (packagePrivate && !candidatePackage.equals(sub.getPackageName())) {
+                        continue;
+                    }
+                    return true;
+                } catch (NoSuchMethodException ignored) {
+                    // Continue searching deeper subclasses.
+                }
+            }
+            return false;
+        }
+
+        void invokePrePersist(Object entity) {
+            invokeAll(prePersist, entity);
+        }
+
+        void invokePreUpdate(Object entity) {
+            invokeAll(preUpdate, entity);
+        }
+
+        private static void invokeAll(Method[] methods, Object entity) {
+            for (Method method : methods) {
+                try {
+                    method.invoke(entity);
+                } catch (InvocationTargetException e) {
+                    Throwable cause = e.getTargetException();
+                    if (cause instanceof RuntimeException runtime) {
+                        throw runtime;
+                    }
+                    if (cause instanceof Error error) {
+                        throw error;
+                    }
+                    throw new PersistenceException(
+                        "Entity lifecycle callback " + method.getDeclaringClass().getName() + "#" + method.getName() + " failed",
+                        cause);
+                } catch (IllegalAccessException e) {
+                    throw new PersistenceException(
+                        "Unable to invoke entity lifecycle callback " + method.getDeclaringClass().getName() + "#" + method.getName(),
+                        e);
+                }
+            }
+        }
     }
 
     @Override
