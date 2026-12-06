@@ -27,6 +27,11 @@ import org.pipelineframework.command.CommandDescriptor;
 import org.pipelineframework.command.CommandDuplicatePolicy;
 import org.pipelineframework.command.CommandStepSupport;
 import org.pipelineframework.command.NativeCommandSelector;
+import org.pipelineframework.config.expression.InlineStepContract;
+import org.pipelineframework.config.expression.PureExprCanonicalizer;
+import org.pipelineframework.config.parallel.ParallelArmContract;
+import org.pipelineframework.config.parallel.ParallelContractCodec;
+import org.pipelineframework.config.parallel.ParallelForkJoinContract;
 import org.pipelineframework.config.pipeline.PipelineJson;
 import org.pipelineframework.config.pipeline.PipelineYamlConfig;
 import org.pipelineframework.config.pipeline.PipelineYamlConnectorBinding;
@@ -45,6 +50,8 @@ import org.pipelineframework.orchestrator.CanonicalFunctionHostManyToManyStep;
 import org.pipelineframework.orchestrator.CanonicalFunctionHostManyToOneStep;
 import org.pipelineframework.orchestrator.CanonicalFunctionHostOneToManyStep;
 import org.pipelineframework.orchestrator.CanonicalFunctionHostStep;
+import org.pipelineframework.orchestrator.CanonicalInlineExpressionStep;
+import org.pipelineframework.orchestrator.CanonicalParallelJoinStep;
 import org.pipelineframework.orchestrator.ForeignDispatchIntentStore;
 import org.pipelineframework.orchestrator.JsonDurablePayloadCodec;
 import org.pipelineframework.orchestrator.PipelineBundleStepDescriptor;
@@ -270,6 +277,30 @@ public class PolyglotStepAutoWirer {
                     commandSupport.orElseThrow(() -> new IllegalStateException(
                         "Command step '" + step.authoredName() + "' requires a CommandStepSupport CDI bean")),
                     descriptor, catalogue, stepId, inputType, outputType, outputFp, catalogFingerprint));
+            } else if ("expression".equals(kind)) {
+                String exprCardinality = normalizeCardinality(step.cardinality());
+                if (!"ONE_TO_ONE".equals(exprCardinality)) {
+                    throw new IllegalStateException(
+                        "Polyglot expression step '" + step.authoredName()
+                            + "' requires ONE_TO_ONE cardinality, got '" + step.cardinality() + "'");
+                }
+                InlineStepContract exprContract = resolveInlineExpressionContract(step, yamlByToken);
+                steps.add(new CanonicalInlineExpressionStep(new CanonicalInlineExpressionStep.Spec(
+                    stepId, step.index(), exprContract, inputFp, outputFp, catalogFingerprint, catalogue)));
+            } else if ("parallel".equals(kind)) {
+                String parallelCardinality = normalizeCardinality(step.cardinality());
+                if (!"ONE_TO_ONE".equals(parallelCardinality)) {
+                    throw new IllegalStateException(
+                        "Polyglot parallel step '" + step.authoredName()
+                            + "' requires ONE_TO_ONE cardinality, got '" + step.cardinality() + "'");
+                }
+                ParallelForkJoinContract parallelContract = resolveParallelContract(step, yamlByToken);
+                List<CanonicalParallelJoinStep.BoundArm> boundArms = buildBoundArms(
+                    stepId, step.index(), parallelContract, definitionFingerprints, catalogFingerprint,
+                    catalogue, yamlConnectors, intentStore, querySupport);
+                steps.add(new CanonicalParallelJoinStep(new CanonicalParallelJoinStep.Spec(
+                    stepId, step.index(), parallelContract, inputFp, outputFp, catalogFingerprint,
+                    catalogue, boundArms)));
             } else if ("internal".equals(kind)) {
                 URI targetUri = resolveStepHostUri(stepId);
                 String secret = requireSharedSecret(stepId);
@@ -312,6 +343,157 @@ public class PolyglotStepAutoWirer {
             }
         }
         return List.copyOf(steps);
+    }
+
+    private static InlineStepContract resolveInlineExpressionContract(
+        PipelineBundleStepDescriptor step,
+        Map<String, PipelineYamlStep> yamlByToken
+    ) {
+        if (step.inlineExpression() != null && !step.inlineExpression().isEmpty()) {
+            return PureExprCanonicalizer.fromStepMap(step.inlineExpression());
+        }
+        PipelineYamlStep yamlStep = yamlByToken.get(normalizeToken(step.authoredName()));
+        if (yamlStep != null && yamlStep.inlineExpression().isPresent()) {
+            return yamlStep.inlineExpression().orElseThrow();
+        }
+        throw new IllegalStateException(
+            "Polyglot expression step '" + step.authoredName() + "' is missing inlineExpression contract metadata");
+    }
+
+    private static ParallelForkJoinContract resolveParallelContract(
+        PipelineBundleStepDescriptor step,
+        Map<String, PipelineYamlStep> yamlByToken
+    ) {
+        if (step.parallel() != null && !step.parallel().isEmpty()) {
+            return ParallelContractCodec.fromMap(step.parallel());
+        }
+        PipelineYamlStep yamlStep = yamlByToken.get(normalizeToken(step.authoredName()));
+        if (yamlStep != null && yamlStep.parallel().isPresent()) {
+            return yamlStep.parallel().orElseThrow();
+        }
+        throw new IllegalStateException(
+            "Polyglot parallel step '" + step.authoredName() + "' is missing parallel fork-join contract metadata");
+    }
+
+    private List<CanonicalParallelJoinStep.BoundArm> buildBoundArms(
+        String parentStepId,
+        int parentStepIndex,
+        ParallelForkJoinContract contract,
+        Map<String, String> definitionFingerprints,
+        String catalogFingerprint,
+        CanonicalTypeCatalogue catalogue,
+        Map<String, PipelineYamlConnectorBinding> yamlConnectors,
+        ForeignDispatchIntentStore intentStore,
+        Optional<QueryStepSupport> querySupport
+    ) {
+        List<CanonicalParallelJoinStep.BoundArm> boundArms = new ArrayList<>(contract.arms().size());
+        for (ParallelArmContract arm : contract.arms()) {
+            List<StepOneToOne<TypedDurablePayload, TypedDurablePayload>> armSteps = new ArrayList<>(arm.steps().size());
+            String currentInputType = contract.inputTypeName();
+            for (int i = 0; i < arm.steps().size(); i++) {
+                Map<String, Object> armStepMap = arm.steps().get(i);
+                String armStepName = stringField(armStepMap, "name")
+                    .orElse(parentStepId + "-" + arm.armName() + "-" + i);
+                String armStepId = toKebabCase(armStepName);
+                String armKind = stringField(armStepMap, "kind")
+                    .map(v -> v.toLowerCase(Locale.ROOT))
+                    .orElse("internal");
+                String armCardinality = normalizeCardinality(stringField(armStepMap, "cardinality").orElse("ONE_TO_ONE"));
+                if (!"ONE_TO_ONE".equals(armCardinality)) {
+                    throw new IllegalStateException(
+                        "Parallel arm '" + arm.armName() + "' step '" + armStepName
+                            + "' requires ONE_TO_ONE cardinality, got '" + armCardinality + "'");
+                }
+                String stepInputType = stringField(armStepMap, "input").orElse(currentInputType);
+                String stepOutputType = stringField(armStepMap, "output")
+                    .orElse(i + 1 == arm.steps().size() ? arm.outputTypeName() : stepInputType);
+                String stepInputFp = requireDefinitionFingerprint(definitionFingerprints, stepInputType, armStepId);
+                String stepOutputFp = requireDefinitionFingerprint(definitionFingerprints, stepOutputType, armStepId);
+
+                if ("expression".equals(armKind)) {
+                    Object rawExpr = armStepMap.get("inlineExpression");
+                    if (!(rawExpr instanceof Map<?, ?> exprMap) || exprMap.isEmpty()) {
+                        throw new IllegalStateException(
+                            "Parallel arm '" + arm.armName() + "' expression step '" + armStepName
+                                + "' is missing inlineExpression contract");
+                    }
+                    InlineStepContract exprContract = PureExprCanonicalizer.fromStepMap(exprMap);
+                    armSteps.add(new CanonicalInlineExpressionStep(new CanonicalInlineExpressionStep.Spec(
+                        armStepId, parentStepIndex, exprContract, stepInputFp, stepOutputFp,
+                        catalogFingerprint, catalogue)));
+                } else if ("query".equals(armKind)) {
+                    String using = stringField(armStepMap, "using").orElseThrow(() ->
+                        new IllegalStateException("Parallel arm '" + arm.armName() + "' query step '" + armStepName
+                            + "' is missing 'using' connector binding"));
+                    String operation = stringField(armStepMap, "operation").orElseThrow(() ->
+                        new IllegalStateException("Parallel arm '" + arm.armName() + "' query step '" + armStepName
+                            + "' is missing 'operation'"));
+                    int opVersion = intField(armStepMap, "operationVersion", 1);
+                    PipelineYamlConnectorBinding binding = requireConnectorBinding(yamlConnectors, using, armStepName);
+                    @SuppressWarnings("unchecked")
+                    Map<String, Object> rawOpConfig = armStepMap.get("config") instanceof Map<?, ?> cfg
+                        ? (Map<String, Object>) cfg
+                        : armStepMap.get("operationConfig") instanceof Map<?, ?> cfg2
+                            ? (Map<String, Object>) cfg2
+                            : Map.of();
+                    Map<String, Object> opConfig = operationConfiguration(rawOpConfig);
+                    QueryStepDescriptor descriptor = QueryStepDescriptor.nativeQuery(
+                        armStepId,
+                        JsonNode.class.getName(),
+                        JsonNode.class.getName(),
+                        "ONE_TO_ONE",
+                        new NativeQuerySelector(
+                            ConnectorBindingName.of(using),
+                            new ConnectorOperationIdentity(
+                                ConnectorProviderId.of(binding.provider()),
+                                operation,
+                                ConnectorOperationKind.QUERY,
+                                opVersion),
+                            binding.version()),
+                        opConfig);
+                    armSteps.add(new BoundPolyglotQueryStep(
+                        querySupport.orElseThrow(() -> new IllegalStateException(
+                            "Parallel arm query step '" + armStepName + "' requires a QueryStepSupport CDI bean")),
+                        descriptor, catalogue, stepOutputType, stepOutputFp, catalogFingerprint));
+                } else if ("internal".equals(armKind)) {
+                    URI targetUri = resolveStepHostUri(armStepId);
+                    String secret = requireSharedSecret(armStepId);
+                    armSteps.add(new CanonicalFunctionHostStep(
+                        new CanonicalFunctionHostStep.Spec(
+                            armStepId, parentStepIndex, stepInputType, stepInputFp, stepOutputType, stepOutputFp,
+                            catalogFingerprint, catalogue, targetUri, secret,
+                            config.requestTimeout(), Optional.of("cmd-" + armStepId), intentStore,
+                            config.maxResponseBytes()),
+                        config.allowLoopbackHttp()));
+                } else {
+                    throw new IllegalStateException(
+                        "Unsupported step kind '" + armKind + "' inside parallel arm '" + arm.armName()
+                            + "' (only pure internal, expression, and unary query steps are allowed)");
+                }
+                currentInputType = stepOutputType;
+            }
+            boundArms.add(new CanonicalParallelJoinStep.BoundArm(arm.armName(), armSteps));
+        }
+        return List.copyOf(boundArms);
+    }
+
+    private static Optional<String> stringField(Map<String, Object> map, String key) {
+        Object value = map.get(key);
+        if (value instanceof String s && !s.isBlank()) {
+            return Optional.of(s.trim());
+        }
+        return Optional.empty();
+    }
+
+    private static int intField(Map<String, Object> map, String key, int defaultValue) {
+        Object value = map.get(key);
+        if (value instanceof Number n) {
+            return n.intValue();
+        }
+        if (value instanceof String s && !s.isBlank()) {
+            return Integer.parseInt(s.trim());
+        }
+        return defaultValue;
     }
 
     private ForeignDispatchIntentStore resolveIntentStore() {
