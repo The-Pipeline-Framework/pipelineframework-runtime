@@ -40,6 +40,8 @@ public class PolyglotDeploymentBuildSteps {
         "ONE_TO_ONE", "UNARY", "SIDE_EFFECT",
         "ONE_TO_MANY", "EXPANSION",
         "MANY_TO_ONE", "REDUCTION");
+    private static final Set<String> SUPPORTED_ENGINE_INLINE_CARDINALITIES = Set.of(
+        "ONE_TO_ONE", "UNARY", "SIDE_EFFECT");
 
     @BuildStep
     void registerClassFreePolyglotDeployment(
@@ -55,6 +57,12 @@ public class PolyglotDeploymentBuildSteps {
 
         List<String> resources = new ArrayList<>();
         resources.add(PipelineContractDescriptor.RESOURCE_PATH);
+        if (hasPackagedResource(archives, "pipeline.tpl")) {
+            resources.add("pipeline.tpl");
+        }
+        if (hasPackagedResource(archives, "META-INF/pipeline/pipeline.tpl")) {
+            resources.add("META-INF/pipeline/pipeline.tpl");
+        }
         if (hasPackagedResource(archives, "pipeline.yaml")) {
             resources.add("pipeline.yaml");
         }
@@ -88,9 +96,11 @@ public class PolyglotDeploymentBuildSteps {
                 ? "internal"
                 : step.kind().trim().toLowerCase(Locale.ROOT);
             String card = step.cardinality() == null ? "ONE_TO_ONE" : step.cardinality().trim().toUpperCase(Locale.ROOT);
-            Set<String> allowed = "internal".equals(kind)
-                ? SUPPORTED_INTERNAL_CARDINALITIES
-                : SUPPORTED_CONNECTOR_CARDINALITIES;
+            Set<String> allowed = switch (kind) {
+                case "internal" -> SUPPORTED_INTERNAL_CARDINALITIES;
+                case "expression", "parallel" -> SUPPORTED_ENGINE_INLINE_CARDINALITIES;
+                default -> SUPPORTED_CONNECTOR_CARDINALITIES;
+            };
             if (!allowed.contains(card)) {
                 throw new IllegalStateException(
                     "Class-free polyglot step '" + step.authoredName()
