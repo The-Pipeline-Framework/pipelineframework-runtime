@@ -676,7 +676,7 @@ public final class AwsDurableDeploymentConfigSourceFactory implements ConfigSour
                 if (pgParts.username() != null && !pgParts.username().isBlank()) {
                     properties.put("quarkus.datasource.username", pgParts.username());
                 }
-                if (pgParts.password() != null && !pgParts.password().isBlank()) {
+                if (pgParts.password() != null) {
                     properties.put("quarkus.datasource.password", pgParts.password());
                 }
             }
@@ -708,7 +708,7 @@ public final class AwsDurableDeploymentConfigSourceFactory implements ConfigSour
             if (pgParts.username() != null && !pgParts.username().isBlank()) {
                 target.put(prefix + "username", pgParts.username());
             }
-            if (pgParts.password() != null && !pgParts.password().isBlank()) {
+            if (pgParts.password() != null) {
                 target.put(prefix + "password", pgParts.password());
             }
             if (pgParts.database() != null && !pgParts.database().isBlank()) {
@@ -859,26 +859,35 @@ public final class AwsDurableDeploymentConfigSourceFactory implements ConfigSour
         if (raw == null || raw.indexOf('%') < 0) {
             return raw;
         }
-        var out = new java.io.ByteArrayOutputStream(raw.length());
-        for (int i = 0; i < raw.length(); i++) {
+        var decoded = new StringBuilder(raw.length());
+        var pctBytes = new java.io.ByteArrayOutputStream();
+        int i = 0;
+        while (i < raw.length()) {
             char ch = raw.charAt(i);
             if (ch == '%') {
-                if (i + 2 >= raw.length()) {
-                    throw new IllegalStateException("Malformed percent-encoding in dependency URI");
+                pctBytes.reset();
+                while (i < raw.length() && raw.charAt(i) == '%') {
+                    if (i + 2 >= raw.length()) {
+                        throw new IllegalStateException("Malformed percent-encoding in dependency URI");
+                    }
+                    int hi = Character.digit(raw.charAt(i + 1), 16);
+                    int lo = Character.digit(raw.charAt(i + 2), 16);
+                    if (hi < 0 || lo < 0) {
+                        throw new IllegalStateException("Malformed percent-encoding in dependency URI");
+                    }
+                    pctBytes.write((hi << 4) | lo);
+                    i += 3;
                 }
-                int hi = Character.digit(raw.charAt(i + 1), 16);
-                int lo = Character.digit(raw.charAt(i + 2), 16);
-                if (hi < 0 || lo < 0) {
-                    throw new IllegalStateException("Malformed percent-encoding in dependency URI");
-                }
-                out.write((hi << 4) | lo);
-                i += 2;
+                decoded.append(pctBytes.toString(StandardCharsets.UTF_8));
             } else {
-                byte[] utf8 = String.valueOf(ch).getBytes(StandardCharsets.UTF_8);
-                out.write(utf8, 0, utf8.length);
+                int literalStart = i;
+                while (i < raw.length() && raw.charAt(i) != '%') {
+                    i++;
+                }
+                decoded.append(raw, literalStart, i);
             }
         }
-        return out.toString(StandardCharsets.UTF_8);
+        return decoded.toString();
     }
 
     private static String requiredJsonText(JsonNode node, String field, String regex) {

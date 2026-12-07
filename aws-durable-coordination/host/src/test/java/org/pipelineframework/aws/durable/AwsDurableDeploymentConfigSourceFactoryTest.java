@@ -877,6 +877,8 @@ class AwsDurableDeploymentConfigSourceFactoryTest {
             .isEqualTo("jdbc:postgresql://[2001:db8::1]:5432/appdb?sslmode=require");
         assertThat(config.getValue("tpf.dependency.bindings.customer.db.username", String.class)).isEqualTo("byod_user");
         assertThat(config.getValue("tpf.dependency.bindings.customer.db.password", String.class)).isEqualTo("byod+pw/1");
+        assertThat(AwsDurableDeploymentConfigSourceFactory.percentDecodeUriComponent("\uD83D\uDE00%21+"))
+            .isEqualTo("\uD83D\uDE00!+");
         // Non-postgres cache.redis exposes username, database, and connection-uri
         assertThat(config.getValue("tpf.dependency.bindings.cache.primary.username", String.class)).isEqualTo("acl_user");
         assertThat(config.getValue("tpf.dependency.bindings.cache.primary.database", String.class)).isEqualTo("0");
@@ -918,6 +920,22 @@ class AwsDurableDeploymentConfigSourceFactoryTest {
         assertThat(sharedCfg.getValue("quarkus.datasource.password", String.class)).isEqualTo("direct_pw");
         assertThat(sharedCfg.getOptionalValue("tpf.dependency.slots.application-db.persistence_runtime.username", String.class)).isEmpty();
 
+        // Explicit space password (%20) is preserved (not omitted via isBlank) and overrides app-secrets
+        var spacePwCfg = buildSsm(sharedValues, new ArrayList<>(), new ArrayList<>(), req -> {
+            if (req.name().equals(sharedArn + ":1")) {
+                return parameterResponse(sharedArn, 1L, ParameterType.SECURE_STRING,
+                    "{\"connectionUri\":\"postgresql://u:%20@ep-direct.us-east-2.aws.neon.tech:5432/neondb?sslmode=require\","
+                        + "\"endpointMode\":\"DIRECT\",\"maxPoolSize\":2}");
+            }
+            if (req.name().equals(appSecretsArn + ":1")) {
+                return parameterResponse(appSecretsArn, 1L, ParameterType.SECURE_STRING,
+                    "{\"quarkus.datasource.password\":\"spoofed-by-app-secrets\"}");
+            }
+            return validParameterResponse(req);
+        });
+        assertThat(spacePwCfg.getValue("quarkus.datasource.password", String.class)).isEqualTo(" ");
+        assertThat(spacePwCfg.getValue("tpf.dependency.bindings.persistence.default.password", String.class)).isEqualTo(" ");
+
         // 3. Structural & bounds rejections BEFORE any SSM read:
         //    empty array, >12 entries, duplicate bindingId, >4096 bytes, duplicate JSON key,
         //    integer overflow (> Integer.MAX_VALUE), out-of-range maxPoolSizePerWorker (0 & 33),
@@ -936,7 +954,7 @@ class AwsDurableDeploymentConfigSourceFactoryTest {
             "[]",
             thirteen.toString(),
             "[" + singleBindingEntry("dup", sharedArn, 1, 2) + "," + singleBindingEntry("dup", sharedArn, 1, 2) + "]",
-            "[" + singleBindingEntry("a".repeat(120), sharedArn, 1, 2) + "," + singleBindingEntry("b".repeat(120), sharedArn, 1, 2) + ","
+            "[" + singleBindingEntry("a".repeat(120), sharedArn, 1, 2) + "," + singleBindingEntry("b".repeat(120), sharedArn, 1, 2)
                 + " ".repeat(4000) + "]",
             "[{\"bindingId\":\"x\",\"bindingId\":\"y\",\"category\":\"postgres\",\"credentialVersion\":1,\"endpointMode\":\"POOLED\","
                 + "\"maxPoolSizePerWorker\":2,\"principalRole\":\"persistence_runtime\",\"slotName\":\"application-db\","
