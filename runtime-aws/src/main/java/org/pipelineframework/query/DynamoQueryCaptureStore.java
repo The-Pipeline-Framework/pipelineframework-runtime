@@ -26,6 +26,7 @@ import jakarta.inject.Inject;
 
 import io.quarkus.arc.properties.IfBuildProperty;
 import io.smallrye.mutiny.infrastructure.Infrastructure;
+import org.pipelineframework.orchestrator.DurableStoreMetadata;
 import software.amazon.awssdk.services.dynamodb.DynamoDbClient;
 import software.amazon.awssdk.services.dynamodb.model.AttributeValue;
 import software.amazon.awssdk.services.dynamodb.model.BatchWriteItemRequest;
@@ -55,9 +56,10 @@ import software.amazon.awssdk.services.dynamodb.model.WriteRequest;
  */
 @ApplicationScoped
 @IfBuildProperty(name = "pipeline.query.capture-store.provider", stringValue = "dynamo")
-public class DynamoQueryCaptureStore implements QueryCaptureStore {
+public class DynamoQueryCaptureStore implements QueryCaptureStore, DurableStoreMetadata {
 
     /** Returns the table bound to this store instance. */
+    @Override
     public String tableName() {
         return tableName;
     }

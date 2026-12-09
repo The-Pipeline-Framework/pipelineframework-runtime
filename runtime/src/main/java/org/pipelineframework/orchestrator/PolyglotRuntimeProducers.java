@@ -2,12 +2,14 @@ package org.pipelineframework.orchestrator;
 
 import java.net.URI;
 import java.util.LinkedHashMap;
+import java.util.List;
 import java.util.Locale;
 import java.util.Map;
 import java.util.Objects;
 import java.util.Optional;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.CompletionStage;
+import java.util.stream.StreamSupport;
 
 import jakarta.enterprise.context.ApplicationScoped;
 import jakarta.enterprise.inject.Instance;
@@ -21,7 +23,6 @@ import org.pipelineframework.connector.ConnectionResolutionRequest;
 import org.pipelineframework.connector.ConnectionResolver;
 import org.pipelineframework.connector.ResolvedConnection;
 import org.pipelineframework.connector.polyglot.PolyglotConnectorConnection;
-import software.amazon.awssdk.services.dynamodb.DynamoDbClient;
 
 /**
  * Quarkus CDI default producers for ADR-0092 polyglot runtime infrastructure:
@@ -38,42 +39,50 @@ public class PolyglotRuntimeProducers {
     PolyglotRuntimeConfig config;
 
     @Inject
-    Instance<DynamoDbClient> dynamoClients;
+    Instance<ForeignDispatchIntentStoreProvider> intentStoreProviders;
 
     @Produces
     @ApplicationScoped
     @DefaultBean
     @LookupIfProperty(name = "pipeline.polyglot.enabled", stringValue = "true")
     public ForeignDispatchIntentStore foreignDispatchIntentStore() {
-        return createIntentStore(config, dynamoClients);
+        return createIntentStore(config, intentStoreProviders);
+    }
+
+    public ForeignDispatchIntentStore createIntentStore(PolyglotRuntimeConfig runtimeConfig) {
+        return createIntentStore(runtimeConfig, List.of());
     }
 
     public ForeignDispatchIntentStore createIntentStore(
         PolyglotRuntimeConfig runtimeConfig,
-        Instance<DynamoDbClient> clients
+        Iterable<ForeignDispatchIntentStoreProvider> providers
     ) {
         Objects.requireNonNull(runtimeConfig, "config must not be null");
         String provider = runtimeConfig.dispatchIntentStore() == null
             ? "memory"
             : runtimeConfig.dispatchIntentStore().trim().toLowerCase(Locale.ROOT);
-        return switch (provider) {
-            case "memory" -> new InMemoryForeignDispatchIntentStore();
-            case "noop" -> ForeignDispatchIntentStore.noop();
-            case "dynamo" -> {
-                if (clients == null || clients.isUnsatisfied()) {
-                    throw new IllegalStateException(
-                        "pipeline.polyglot.dispatch-intent-store=dynamo requires a DynamoDbClient CDI bean");
-                }
-                if (clients.isAmbiguous()) {
-                    throw new IllegalStateException(
-                        "Multiple DynamoDbClient CDI beans found for pipeline.polyglot.dispatch-intent-store=dynamo");
-                }
-                yield new DynamoForeignDispatchIntentStore(clients.get(), runtimeConfig.dispatchIntentTable());
+        if ("memory".equals(provider)) {
+            return new InMemoryForeignDispatchIntentStore();
+        }
+        if ("noop".equals(provider)) {
+            return ForeignDispatchIntentStore.noop();
+        }
+        if (providers != null) {
+            Optional<ForeignDispatchIntentStoreProvider> match = StreamSupport.stream(providers.spliterator(), false)
+                .filter(candidate -> provider.equalsIgnoreCase(candidate.providerName()))
+                .findFirst();
+            if (match.isPresent()) {
+                return match.orElseThrow().create(runtimeConfig);
             }
-            default -> throw new IllegalArgumentException(
-                "Unsupported pipeline.polyglot.dispatch-intent-store '" + runtimeConfig.dispatchIntentStore()
-                    + "' (expected memory, dynamo, or noop)");
-        };
+        }
+        if ("dynamo".equals(provider)) {
+            throw new IllegalStateException(
+                "pipeline.polyglot.dispatch-intent-store=dynamo requires "
+                    + "org.pipelineframework:pipelineframework-runtime-aws on the classpath");
+        }
+        throw new IllegalArgumentException(
+            "Unsupported pipeline.polyglot.dispatch-intent-store '" + runtimeConfig.dispatchIntentStore()
+                + "' (expected memory, dynamo, or noop)");
     }
 
     @Produces

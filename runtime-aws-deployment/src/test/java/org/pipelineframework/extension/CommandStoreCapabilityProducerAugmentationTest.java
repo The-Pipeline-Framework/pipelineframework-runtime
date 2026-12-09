@@ -28,8 +28,7 @@ import static org.junit.jupiter.api.Assertions.*;
 class CommandStoreCapabilityProducerAugmentationTest {
     @RegisterExtension
     static final QuarkusExtensionTest APPLICATION = new QuarkusExtensionTest()
-        .withApplicationRoot(archive -> archive.addClasses(Stores.class, Unrelated.class,
-            CommandStoreCapabilityMemoryAugmentationTest.Handler.class))
+        .withApplicationRoot(archive -> archive.addClasses(Stores.class, Unrelated.class, Handler.class))
         .overrideConfigKey("pipeline.command.effect-store.provider", "custom")
         .overrideConfigKey("quarkus.devservices.enabled", "false")
         .overrideConfigKey("quarkus.http.test-port", "0")
@@ -69,4 +68,11 @@ class CommandStoreCapabilityProducerAugmentationTest {
 
     @Qualifier @Retention(RetentionPolicy.RUNTIME)
     public @interface Unrelated {}
+
+    public static class Handler implements com.amazonaws.services.lambda.runtime.RequestHandler<String, String> {
+        @Override
+        public String handleRequest(String input, com.amazonaws.services.lambda.runtime.Context context) {
+            return input;
+        }
+    }
 }

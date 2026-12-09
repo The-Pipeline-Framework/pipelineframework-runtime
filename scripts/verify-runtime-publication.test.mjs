@@ -60,3 +60,8 @@ test("publishes the Runtime-owned release resolver", () => {
 test("publishes the Spring Boot Foreign Host starter", () => {
   assert.equal(expectedDeployability.get("pipelineframework-spring-host-starter"), true);
 });
+
+test("publishes the optional AWS runtime extension pair", () => {
+  assert.equal(expectedDeployability.get("pipelineframework-runtime-aws"), true);
+  assert.equal(expectedDeployability.get("pipelineframework-runtime-aws-deployment"), true);
+});

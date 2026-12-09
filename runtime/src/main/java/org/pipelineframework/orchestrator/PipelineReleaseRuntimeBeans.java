@@ -1,22 +1,26 @@
 package org.pipelineframework.orchestrator;
 
-import org.pipelineframework.orchestrator.release.FileBackedPipelineReleaseRegistry;
-import org.pipelineframework.orchestrator.release.DynamoPipelineReleaseRegistry;
-import org.pipelineframework.orchestrator.release.InMemoryPipelineReleaseRegistry;
-import org.pipelineframework.orchestrator.release.PipelineReleaseRegistry;
-import org.pipelineframework.orchestrator.worker.DynamoPipelineWorkerRegistry;
-import org.pipelineframework.orchestrator.worker.InMemoryPipelineWorkerRegistry;
-import org.pipelineframework.orchestrator.worker.PipelineWorkerRegistry;
 import java.nio.file.Path;
 import java.time.Duration;
+import java.util.Optional;
+import java.util.stream.StreamSupport;
 
 import jakarta.enterprise.context.ApplicationScoped;
 import jakarta.enterprise.inject.Disposes;
+import jakarta.enterprise.inject.Instance;
 import jakarta.enterprise.inject.Produces;
 import jakarta.inject.Inject;
 
+import org.pipelineframework.orchestrator.release.FileBackedPipelineReleaseRegistry;
+import org.pipelineframework.orchestrator.release.InMemoryPipelineReleaseRegistry;
+import org.pipelineframework.orchestrator.release.PipelineReleaseRegistry;
+import org.pipelineframework.orchestrator.release.PipelineReleaseRegistryProvider;
+import org.pipelineframework.orchestrator.worker.InMemoryPipelineWorkerRegistry;
+import org.pipelineframework.orchestrator.worker.PipelineWorkerRegistry;
+import org.pipelineframework.orchestrator.worker.PipelineWorkerRegistryProvider;
+
 /**
- * Selects local/dev release runtime collaborators from orchestrator config.
+ * Selects release runtime collaborators from orchestrator config and optional extension SPI providers.
  */
 @ApplicationScoped
 public class PipelineReleaseRuntimeBeans {
@@ -25,6 +29,15 @@ public class PipelineReleaseRuntimeBeans {
 
     @Inject
     PipelineOrchestratorConfig orchestratorConfig;
+
+    @Inject
+    Instance<PipelineReleaseArtifactStoreProvider> artifactStoreProviders;
+
+    @Inject
+    Instance<PipelineReleaseRegistryProvider> releaseRegistryProviders;
+
+    @Inject
+    Instance<PipelineWorkerRegistryProvider> workerRegistryProviders;
 
     @Produces
     @ApplicationScoped
@@ -37,14 +50,14 @@ public class PipelineReleaseRuntimeBeans {
         if (provider == null || provider.isBlank() || "local".equalsIgnoreCase(provider)) {
             return new LocalPipelineReleaseArtifactStore(storageRoot());
         }
-        if ("s3".equalsIgnoreCase(provider)) {
-            return new S3PipelineReleaseArtifactStore(
-                S3PipelineReleaseArtifactStore.newClient(orchestratorConfig),
-                S3PipelineReleaseArtifactStore.bucket(orchestratorConfig),
-                S3PipelineReleaseArtifactStore.prefix(orchestratorConfig));
+        Optional<PipelineReleaseArtifactStoreProvider> match = findProvider(
+            artifactStoreProviders, provider, PipelineReleaseArtifactStoreProvider::providerName);
+        if (match.isPresent()) {
+            return match.orElseThrow().create(orchestratorConfig);
         }
         throw new IllegalStateException(
-            "Unsupported pipeline.orchestrator.releases.storage.provider '" + provider + "'");
+            "Unsupported pipeline.orchestrator.releases.storage.provider '" + provider + "'"
+                + ("s3".equalsIgnoreCase(provider) ? " (add org.pipelineframework:pipelineframework-runtime-aws)" : ""));
     }
 
     void closePipelineReleaseArtifactStore(@Disposes PipelineReleaseArtifactStore store) {
@@ -65,11 +78,14 @@ public class PipelineReleaseRuntimeBeans {
         if ("file".equalsIgnoreCase(provider)) {
             return new FileBackedPipelineReleaseRegistry(storageRoot());
         }
-        if ("dynamo".equalsIgnoreCase(provider)) {
-            return new DynamoPipelineReleaseRegistry(orchestratorConfig);
+        Optional<PipelineReleaseRegistryProvider> match = findProvider(
+            releaseRegistryProviders, provider, PipelineReleaseRegistryProvider::providerName);
+        if (match.isPresent()) {
+            return match.orElseThrow().create(orchestratorConfig);
         }
         throw new IllegalStateException(
-            "Unsupported pipeline.orchestrator.releases.registry.provider '" + provider + "'");
+            "Unsupported pipeline.orchestrator.releases.registry.provider '" + provider + "'"
+                + ("dynamo".equalsIgnoreCase(provider) ? " (add org.pipelineframework:pipelineframework-runtime-aws)" : ""));
     }
 
     @Produces
@@ -83,11 +99,27 @@ public class PipelineReleaseRuntimeBeans {
         if (provider == null || provider.isBlank() || "memory".equalsIgnoreCase(provider)) {
             return new InMemoryPipelineWorkerRegistry();
         }
-        if ("dynamo".equalsIgnoreCase(provider)) {
-            return new DynamoPipelineWorkerRegistry(orchestratorConfig);
+        Optional<PipelineWorkerRegistryProvider> match = findProvider(
+            workerRegistryProviders, provider, PipelineWorkerRegistryProvider::providerName);
+        if (match.isPresent()) {
+            return match.orElseThrow().create(orchestratorConfig);
         }
         throw new IllegalStateException(
-            "Unsupported pipeline.orchestrator.worker.lifecycle.provider '" + provider + "'");
+            "Unsupported pipeline.orchestrator.worker.lifecycle.provider '" + provider + "'"
+                + ("dynamo".equalsIgnoreCase(provider) ? " (add org.pipelineframework:pipelineframework-runtime-aws)" : ""));
+    }
+
+    private static <T> Optional<T> findProvider(
+        Iterable<T> providers,
+        String configured,
+        java.util.function.Function<T, String> nameFn
+    ) {
+        if (providers == null) {
+            return Optional.empty();
+        }
+        return StreamSupport.stream(providers.spliterator(), false)
+            .filter(candidate -> configured.equalsIgnoreCase(nameFn.apply(candidate)))
+            .findFirst();
     }
 
     public static Duration workerStaleAfter(PipelineOrchestratorConfig orchestratorConfig) {

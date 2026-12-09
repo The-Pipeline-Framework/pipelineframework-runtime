@@ -2,6 +2,7 @@ package org.pipelineframework.orchestrator;
 
 import jakarta.annotation.PostConstruct;
 import jakarta.enterprise.context.ApplicationScoped;
+import jakarta.enterprise.inject.Instance;
 import jakarta.inject.Inject;
 import java.util.Optional;
 
@@ -21,7 +22,9 @@ public class PipelineTransitionWorkerSelector {
     GrpcPipelineTransitionWorker grpcWorker;
 
     @Inject
-    SqsPipelineTransitionWorker sqsWorker;
+    Instance<PipelineTransitionWorker> transitionWorkers;
+
+    PipelineTransitionWorker sqsWorker;
 
     @Inject
     RegisteredRestWorkerTargets registeredTargets;
@@ -59,7 +62,24 @@ public class PipelineTransitionWorkerSelector {
         if (grpcEnabled) {
             return grpcWorker;
         }
-        return sqsWorker;
+        return requireSqsWorker();
+    }
+
+    private PipelineTransitionWorker requireSqsWorker() {
+        if (sqsWorker != null) {
+            return sqsWorker;
+        }
+        if (transitionWorkers != null) {
+            Optional<PipelineTransitionWorker> resolved = transitionWorkers.stream()
+                .filter(worker -> "sqs".equalsIgnoreCase(worker.providerName()))
+                .findFirst();
+            if (resolved.isPresent()) {
+                return resolved.orElseThrow();
+            }
+        }
+        throw new IllegalStateException(
+            "pipeline.orchestrator.worker.sqs.request-queue-url requires "
+                + "org.pipelineframework:pipelineframework-runtime-aws on the classpath");
     }
 
     private int remoteTargetCount(boolean restEnabled, boolean grpcEnabled, boolean sqsEnabled) {
@@ -75,7 +95,9 @@ public class PipelineTransitionWorkerSelector {
     private void validateStartup(boolean restEnabled, boolean grpcEnabled, boolean sqsEnabled) {
         validateIfEnabled(restEnabled, restWorker);
         validateIfEnabled(grpcEnabled, grpcWorker);
-        validateIfEnabled(sqsEnabled, sqsWorker);
+        if (sqsEnabled) {
+            validateIfEnabled(true, requireSqsWorker());
+        }
     }
 
     private void validateRemoteWorkerRequirement(int remoteTargets) {

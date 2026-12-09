@@ -7,6 +7,8 @@ export const expectedDeployability = new Map([
   ['pipelineframework-runtime-parent', true],
   ['pipelineframework', true],
   ['pipelineframework-deployment', true],
+  ['pipelineframework-runtime-aws', true],
+  ['pipelineframework-runtime-aws-deployment', true],
   ['pipelineframework-spring-host-starter', true],
   ['pipelineframework-release-maven-plugin', true],
   ['pipelineframework-release-producer', true],

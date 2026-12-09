@@ -37,8 +37,8 @@ import org.pipelineframework.orchestrator.CanonicalFunctionHostOneToManyStep;
 import org.pipelineframework.orchestrator.CanonicalFunctionHostStep;
 import org.pipelineframework.orchestrator.CanonicalInlineExpressionStep;
 import org.pipelineframework.orchestrator.CanonicalParallelJoinStep;
-import org.pipelineframework.orchestrator.DynamoForeignDispatchIntentStore;
 import org.pipelineframework.orchestrator.ForeignDispatchIntentStore;
+import org.pipelineframework.orchestrator.ForeignDispatchIntentStoreProvider;
 import org.pipelineframework.orchestrator.InMemoryForeignDispatchIntentStore;
 import org.pipelineframework.orchestrator.PipelineBundleCapabilities;
 import org.pipelineframework.orchestrator.PipelineBundleStepDescriptor;
@@ -46,7 +46,6 @@ import org.pipelineframework.orchestrator.PipelineReleaseIdentityResolver;
 import org.pipelineframework.orchestrator.PolyglotRuntimeConfig;
 import org.pipelineframework.orchestrator.PolyglotRuntimeProducers;
 import org.pipelineframework.orchestrator.release.PipelineContractDescriptor;
-import software.amazon.awssdk.services.dynamodb.DynamoDbClient;
 
 class PolyglotStepAutoWirerTest {
 
@@ -97,33 +96,37 @@ class PolyglotStepAutoWirerTest {
     }
 
     @Test
-    @SuppressWarnings("unchecked")
     void producersWireIntentStoresAndConnectionResolverWithSecretMergingAndHttpsGuard() {
         PolyglotRuntimeProducers producers = new PolyglotRuntimeProducers();
-        Instance<DynamoDbClient> emptyDynamo = mock(Instance.class);
-        when(emptyDynamo.isUnsatisfied()).thenReturn(true);
 
         PolyglotRuntimeConfig memCfg = config(true, Optional.of("https://fn.example.com"), Map.of(),
             Optional.of("sec"), false, "memory", Optional.of("https://conn.example.com"),
             Map.of("fx-key", "fx-secret"));
         assertInstanceOf(InMemoryForeignDispatchIntentStore.class,
-            producers.createIntentStore(memCfg, emptyDynamo));
+            producers.createIntentStore(memCfg, List.of()));
 
         PolyglotRuntimeConfig noopCfg = config(true, Optional.of("https://fn.example.com"), Map.of(),
             Optional.of("sec"), false, "noop", Optional.empty(), Map.of());
         assertEquals(ForeignDispatchIntentStore.noop().getClass(),
-            producers.createIntentStore(noopCfg, emptyDynamo).getClass());
+            producers.createIntentStore(noopCfg, List.of()).getClass());
 
         PolyglotRuntimeConfig dynamoCfg = config(true, Optional.of("https://fn.example.com"), Map.of(),
             Optional.of("sec"), false, "dynamo", Optional.empty(), Map.of());
-        assertThrows(IllegalStateException.class, () -> producers.createIntentStore(dynamoCfg, emptyDynamo));
+        assertThrows(IllegalStateException.class, () -> producers.createIntentStore(dynamoCfg, List.of()));
 
-        Instance<DynamoDbClient> presentDynamo = mock(Instance.class);
-        when(presentDynamo.isUnsatisfied()).thenReturn(false);
-        when(presentDynamo.isAmbiguous()).thenReturn(false);
-        when(presentDynamo.get()).thenReturn(mock(DynamoDbClient.class));
-        assertInstanceOf(DynamoForeignDispatchIntentStore.class,
-            producers.createIntentStore(dynamoCfg, presentDynamo));
+        ForeignDispatchIntentStore customStore = mock(ForeignDispatchIntentStore.class);
+        ForeignDispatchIntentStoreProvider dynamoProvider = new ForeignDispatchIntentStoreProvider() {
+            @Override
+            public String providerName() {
+                return "dynamo";
+            }
+
+            @Override
+            public ForeignDispatchIntentStore create(PolyglotRuntimeConfig runtimeConfig) {
+                return customStore;
+            }
+        };
+        assertEquals(customStore, producers.createIntentStore(dynamoCfg, List.of(dynamoProvider)));
 
         // ConnectionResolver delivers scoped secrets over HTTPS and rejects plain HTTP when allowLoopbackHttp=false
         var resolver = producers.createConnectionResolver(memCfg);
