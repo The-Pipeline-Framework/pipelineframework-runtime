@@ -38,6 +38,7 @@ for pom in poms:
         if coordinate not in reactor or coordinate[0] != "org.pipelineframework" or coordinate[1] not in {
             "pipelineframework", "pipelineframework-deployment",
             "pipelineframework-runtime-aws", "pipelineframework-runtime-aws-deployment",
+            "pipelineframework-runtime-kafka",
             "pipelineframework-spring-host-starter",
             "cache-plugin", "persistence-plugin", "repository-plugin",
         }:

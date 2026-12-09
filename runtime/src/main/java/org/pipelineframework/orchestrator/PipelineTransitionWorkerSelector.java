@@ -70,11 +70,15 @@ public class PipelineTransitionWorkerSelector {
             return sqsWorker;
         }
         if (transitionWorkers != null) {
-            Optional<PipelineTransitionWorker> resolved = transitionWorkers.stream()
+            java.util.List<PipelineTransitionWorker> resolved = transitionWorkers.stream()
                 .filter(worker -> "sqs".equalsIgnoreCase(worker.providerName()))
-                .findFirst();
-            if (resolved.isPresent()) {
-                return resolved.orElseThrow();
+                .toList();
+            if (resolved.size() > 1) {
+                throw new IllegalStateException(
+                    "Multiple SQS PipelineTransitionWorker beans registered for pipeline.orchestrator.worker.sqs");
+            }
+            if (resolved.size() == 1) {
+                return resolved.getFirst();
             }
         }
         throw new IllegalStateException(

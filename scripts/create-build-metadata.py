@@ -32,6 +32,7 @@ coordinates = [
     ("org.pipelineframework", "pipelineframework-deployment", "jar"),
     ("org.pipelineframework", "pipelineframework-runtime-aws", "jar"),
     ("org.pipelineframework", "pipelineframework-runtime-aws-deployment", "jar"),
+    ("org.pipelineframework", "pipelineframework-runtime-kafka", "jar"),
     ("org.pipelineframework", "pipelineframework-spring-host-starter", "jar"),
     ("org.pipelineframework", "pipelineframework-release-maven-plugin", "jar"),
     ("org.pipelineframework", "pipelineframework-release-producer", "jar"),

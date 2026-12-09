@@ -117,9 +117,13 @@ public class PipelineReleaseRuntimeBeans {
         if (providers == null) {
             return Optional.empty();
         }
-        return StreamSupport.stream(providers.spliterator(), false)
+        java.util.List<T> matches = StreamSupport.stream(providers.spliterator(), false)
             .filter(candidate -> configured.equalsIgnoreCase(nameFn.apply(candidate)))
-            .findFirst();
+            .toList();
+        if (matches.size() > 1) {
+            throw new IllegalStateException("Multiple providers registered for '" + configured + "'");
+        }
+        return matches.isEmpty() ? Optional.empty() : Optional.of(matches.getFirst());
     }
 
     public static Duration workerStaleAfter(PipelineOrchestratorConfig orchestratorConfig) {

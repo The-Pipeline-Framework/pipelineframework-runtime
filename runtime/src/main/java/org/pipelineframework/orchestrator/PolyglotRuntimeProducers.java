@@ -68,11 +68,15 @@ public class PolyglotRuntimeProducers {
             return ForeignDispatchIntentStore.noop();
         }
         if (providers != null) {
-            Optional<ForeignDispatchIntentStoreProvider> match = StreamSupport.stream(providers.spliterator(), false)
+            List<ForeignDispatchIntentStoreProvider> matches = StreamSupport.stream(providers.spliterator(), false)
                 .filter(candidate -> provider.equalsIgnoreCase(candidate.providerName()))
-                .findFirst();
-            if (match.isPresent()) {
-                return match.orElseThrow().create(runtimeConfig);
+                .toList();
+            if (matches.size() > 1) {
+                throw new IllegalStateException(
+                    "Multiple ForeignDispatchIntentStoreProvider beans registered for '" + provider + "'");
+            }
+            if (matches.size() == 1) {
+                return matches.getFirst().create(runtimeConfig);
             }
         }
         if ("dynamo".equals(provider)) {

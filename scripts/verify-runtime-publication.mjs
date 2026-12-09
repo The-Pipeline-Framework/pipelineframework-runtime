@@ -9,6 +9,7 @@ export const expectedDeployability = new Map([
   ['pipelineframework-deployment', true],
   ['pipelineframework-runtime-aws', true],
   ['pipelineframework-runtime-aws-deployment', true],
+  ['pipelineframework-runtime-kafka', true],
   ['pipelineframework-spring-host-starter', true],
   ['pipelineframework-release-maven-plugin', true],
   ['pipelineframework-release-producer', true],

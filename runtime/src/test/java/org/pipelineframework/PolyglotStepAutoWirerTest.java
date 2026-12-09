@@ -127,6 +127,8 @@ class PolyglotStepAutoWirerTest {
             }
         };
         assertEquals(customStore, producers.createIntentStore(dynamoCfg, List.of(dynamoProvider)));
+        assertThrows(IllegalStateException.class,
+            () -> producers.createIntentStore(dynamoCfg, List.of(dynamoProvider, dynamoProvider)));
 
         // ConnectionResolver delivers scoped secrets over HTTPS and rejects plain HTTP when allowLoopbackHttp=false
         var resolver = producers.createConnectionResolver(memCfg);
