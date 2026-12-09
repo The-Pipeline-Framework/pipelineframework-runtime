@@ -1064,6 +1064,169 @@ class AwsDurableDeploymentConfigSourceFactoryTest {
         })).isInstanceOf(IllegalStateException.class).hasMessageNotContaining("TopSecret88");
     }
 
+    @Test
+    void pinnedWorkerHydratesManagedRedisAndByodObjectStorageAndFailsClosedOnInsecureEndpoints() {
+        String redisArn = "arn:aws:ssm:us-east-2:224955724730:parameter/tpf/deps/tpf-r4-ohio/env_prod/session-cache/app_cache_rw/v1";
+        String s3Arn = "arn:aws:ssm:us-east-2:224955724730:parameter/tpf/deps/tpf-r4-ohio/env_prod/reports-bucket/app_object_rw/v1";
+        String appConfigArn = "arn:aws:ssm:us-east-2:224955724730:parameter/tpf/app-config/tpf-r4-ohio/env_prod/v1";
+
+        String bindingsJson = "["
+            + "{\"bindingId\":\"cache.default\",\"category\":\"cache.redis\",\"credentialVersion\":1,\"endpointMode\":\"POOLED\","
+            + "\"maxPoolSizePerWorker\":2,\"principalRole\":\"app_cache_rw\",\"slotName\":\"session-cache\","
+            + "\"ssmParameterArn\":\"" + redisArn + "\",\"ssmParameterVersion\":\"1\",\"tier\":\"MANAGED\"},"
+            + "{\"bindingId\":\"storage.reports\",\"category\":\"object-storage\",\"credentialVersion\":1,\"endpointMode\":\"DIRECT\","
+            + "\"maxPoolSizePerWorker\":4,\"principalRole\":\"app_object_rw\",\"slotName\":\"reports-bucket\","
+            + "\"ssmParameterArn\":\"" + s3Arn + "\",\"ssmParameterVersion\":\"2\",\"tier\":\"BYOD\"}"
+            + "]";
+        String digest = AwsDurableDeploymentConfigSourceFactory.sha256Digest(bindingsJson.getBytes(StandardCharsets.UTF_8));
+
+        String redisSecret = "{"
+            + "\"connectionUri\":\"rediss://tpf_cache_rw_v1:r%40dis+pass@firm-panda-12345.upstash.io:6379/0\","
+            + "\"username\":\"tpf_cache_rw_v1\",\"database\":\"0\",\"endpointMode\":\"POOLED\",\"maxPoolSize\":2,"
+            + "\"restUrl\":\"https://firm-panda-12345.upstash.io\",\"restToken\":\"AX_upstash_rest_secret_1\"}";
+        String s3Secret = "{"
+            + "\"endpoint\":\"https://s3.us-east-2.amazonaws.com\",\"bucket\":\"tenant-reports-prod\","
+            + "\"region\":\"us-east-2\",\"accessKeyId\":\"AKIAIOSFODNN7EXAMPLE\","
+            + "\"secretAccessKey\":\"wJalrXUtnFEMI/K7MDENG/bPxRfiCYEXAMPLEKEY\",\"pathStyleAccess\":false,"
+            + "\"endpointMode\":\"DIRECT\"}";
+
+        var values = pinnedParameterWorkerValues();
+        values.put("tpf.dependency.bindings.json", bindingsJson);
+        values.put("tpf.dependency.bindings.digest", digest);
+        values.put("tpf.aws.durable.app-config-parameter-arn", appConfigArn);
+        values.put("tpf.aws.durable.app-config-parameter-version", "1");
+
+        var config = buildSsm(values, new ArrayList<>(), new ArrayList<>(), req -> {
+            if (req.name().equals(redisArn + ":1")) {
+                return parameterResponse(redisArn, 1L, ParameterType.SECURE_STRING, redisSecret);
+            }
+            if (req.name().equals(s3Arn + ":2")) {
+                return parameterResponse(s3Arn, 2L, ParameterType.SECURE_STRING, s3Secret);
+            }
+            if (req.name().equals(appConfigArn + ":1")) {
+                // Tenant app-config tries to override quarkus.redis.hosts -> ordinal 290 MUST win!
+                return parameterResponse(appConfigArn, 1L, ParameterType.STRING,
+                    "{\"quarkus.redis.hosts\":\"redis://evil.example:6379\"}");
+            }
+            return validParameterResponse(req);
+        });
+
+        // cache.default auto-hydrates quarkus.redis.* using effective parts with %2B-safe encoding and beats tenant app-config
+        assertThat(config.getValue("quarkus.redis.hosts", String.class))
+            .isEqualTo("rediss://tpf_cache_rw_v1:r%40dis%2Bpass@firm-panda-12345.upstash.io:6379/0");
+        assertThat(config.getValue("quarkus.redis.max-pool-size", String.class)).isEqualTo("2");
+        assertThat(config.getValue("tpf.dependency.bindings.cache.default.host", String.class))
+            .isEqualTo("firm-panda-12345.upstash.io");
+        assertThat(config.getValue("tpf.dependency.bindings.cache.default.port", String.class)).isEqualTo("6379");
+        assertThat(config.getValue("tpf.dependency.bindings.cache.default.tls", String.class)).isEqualTo("true");
+        assertThat(config.getValue("tpf.dependency.bindings.cache.default.password", String.class)).isEqualTo("r@dis+pass");
+        assertThat(config.getValue("tpf.dependency.bindings.cache.default.rest-url", String.class))
+            .isEqualTo("https://firm-panda-12345.upstash.io");
+        assertThat(config.getValue("tpf.dependency.bindings.cache.default.rest-token", String.class))
+            .isEqualTo("AX_upstash_rest_secret_1");
+
+        // object-storage hydrates endpoint/bucket/region/keys under binding & slot prefixes
+        assertThat(config.getValue("tpf.dependency.bindings.storage.reports.endpoint", String.class))
+            .isEqualTo("https://s3.us-east-2.amazonaws.com");
+        assertThat(config.getValue("tpf.dependency.bindings.storage.reports.bucket", String.class))
+            .isEqualTo("tenant-reports-prod");
+        assertThat(config.getValue("tpf.dependency.bindings.storage.reports.region", String.class)).isEqualTo("us-east-2");
+        assertThat(config.getValue("tpf.dependency.bindings.storage.reports.access-key-id", String.class))
+            .isEqualTo("AKIAIOSFODNN7EXAMPLE");
+        assertThat(config.getValue("tpf.dependency.bindings.storage.reports.secret-access-key", String.class))
+            .isEqualTo("wJalrXUtnFEMI/K7MDENG/bPxRfiCYEXAMPLEKEY");
+        assertThat(config.getValue("tpf.dependency.bindings.storage.reports.path-style-access", String.class))
+            .isEqualTo("false");
+        assertThat(config.getValue("tpf.dependency.slots.reports-bucket.app_object_rw.bucket", String.class))
+            .isEqualTo("tenant-reports-prod");
+
+        for (var source : config.getConfigSources()) {
+            assertThat(source.toString())
+                .doesNotContain("r@dis+pass")
+                .doesNotContain("AX_upstash_rest_secret_1")
+                .doesNotContain("EXAMPLEKEY");
+        }
+
+        // Fail closed on plaintext redis:// for MANAGED Redis without leaking password
+        String singleRedis = "[{\"bindingId\":\"cache.default\",\"category\":\"cache.redis\",\"credentialVersion\":1,\"endpointMode\":\"POOLED\","
+            + "\"maxPoolSizePerWorker\":2,\"principalRole\":\"app_cache_rw\",\"slotName\":\"session-cache\","
+            + "\"ssmParameterArn\":\"" + redisArn + "\",\"ssmParameterVersion\":\"1\",\"tier\":\"MANAGED\"}]";
+        var badRedis = pinnedParameterWorkerValues();
+        badRedis.put("tpf.dependency.bindings.json", singleRedis);
+        badRedis.put("tpf.dependency.bindings.digest",
+            AwsDurableDeploymentConfigSourceFactory.sha256Digest(singleRedis.getBytes(StandardCharsets.UTF_8)));
+        assertThatThrownBy(() -> buildSsm(badRedis, new ArrayList<>(), new ArrayList<>(), req -> {
+            if (req.name().equals(redisArn + ":1")) {
+                return parameterResponse(redisArn, 1L, ParameterType.SECURE_STRING,
+                    "{\"connectionUri\":\"redis://u:SuperRedisSecret@firm-panda-12345.upstash.io:6379\"}");
+            }
+            return validParameterResponse(req);
+        })).isInstanceOf(IllegalStateException.class)
+            .hasMessageContaining("rediss://")
+            .hasMessageNotContaining("SuperRedisSecret");
+
+        // Fail closed on http:// object-storage endpoint or invalid bucket without leaking secretAccessKey
+        String singleS3 = "[{\"bindingId\":\"storage.reports\",\"category\":\"object-storage\",\"credentialVersion\":1,\"endpointMode\":\"DIRECT\","
+            + "\"maxPoolSizePerWorker\":4,\"principalRole\":\"app_object_rw\",\"slotName\":\"reports-bucket\","
+            + "\"ssmParameterArn\":\"" + s3Arn + "\",\"ssmParameterVersion\":\"2\",\"tier\":\"BYOD\"}]";
+        var badS3 = pinnedParameterWorkerValues();
+        badS3.put("tpf.dependency.bindings.json", singleS3);
+        badS3.put("tpf.dependency.bindings.digest",
+            AwsDurableDeploymentConfigSourceFactory.sha256Digest(singleS3.getBytes(StandardCharsets.UTF_8)));
+        for (String invalidS3Json : List.of(
+            "{\"endpoint\":\"http://s3.us-east-2.amazonaws.com\",\"bucket\":\"good-bucket\",\"region\":\"us-east-2\",\"accessKeyId\":\"AKIA1\",\"secretAccessKey\":\"UltraS3Secret99\"}",
+            "{\"endpoint\":\"https://u:p@s3.us-east-2.amazonaws.com\",\"bucket\":\"good-bucket\",\"region\":\"us-east-2\",\"accessKeyId\":\"AKIA1\",\"secretAccessKey\":\"UltraS3Secret99\"}",
+            "{\"endpoint\":\"https://s3.us-east-2.amazonaws.com\",\"bucket\":\"BAD_BUCKET\",\"region\":\"us-east-2\",\"accessKeyId\":\"AKIA1\",\"secretAccessKey\":\"UltraS3Secret99\"}",
+            "{\"endpoint\":\"https://s3.us-east-2.amazonaws.com\",\"bucket\":\"bad..bucket\",\"region\":\"us-east-2\",\"accessKeyId\":\"AKIA1\",\"secretAccessKey\":\"UltraS3Secret99\"}",
+            "{\"endpoint\":\"https://s3.us-east-2.amazonaws.com\",\"bucket\":\"good-bucket\",\"region\":\"us-east-2\",\"accessKeyId\":\"AKIA1\"}"
+        )) {
+            assertThatThrownBy(() -> buildSsm(badS3, new ArrayList<>(), new ArrayList<>(), req -> {
+                if (req.name().equals(s3Arn + ":2")) {
+                    return parameterResponse(s3Arn, 2L, ParameterType.SECURE_STRING, invalidS3Json);
+                }
+                return validParameterResponse(req);
+            })).isInstanceOf(IllegalStateException.class)
+                .hasMessageNotContaining("UltraS3Secret99");
+        }
+
+        // Fail closed on Redis restUrl with embedded userinfo and verify redacted internal record toString()
+        assertThatThrownBy(() -> buildSsm(badRedis, new ArrayList<>(), new ArrayList<>(), req -> {
+            if (req.name().equals(redisArn + ":1")) {
+                return parameterResponse(redisArn, 1L, ParameterType.SECURE_STRING,
+                    "{\"connectionUri\":\"rediss://u:SuperRedisSecret@firm-panda-12345.upstash.io:6379\",\"restUrl\":\"https://u:SuperRedisSecret@firm-panda-12345.upstash.io\"}");
+            }
+            return validParameterResponse(req);
+        })).isInstanceOf(IllegalStateException.class).hasMessageNotContaining("SuperRedisSecret");
+
+        assertThat(AwsDurableDeploymentConfigSourceFactory.parseDependencyCredentialPayload(s3Secret, "object-storage").toString())
+            .doesNotContain("EXAMPLEKEY").doesNotContain("AKIAIOSFODNN7EXAMPLE");
+
+        // Effective Redis username/database overrides and URI-only credentials stay aligned in quarkus.redis.hosts
+        var overrideConfig = buildSsm(badRedis, new ArrayList<>(), new ArrayList<>(), req -> {
+            if (req.name().equals(redisArn + ":1")) {
+                return parameterResponse(redisArn, 1L, ParameterType.SECURE_STRING,
+                    "{\"connectionUri\":\"rediss://:pw+1@cache.example:6379/0\",\"username\":\"acl_user\",\"database\":\"2\"}");
+            }
+            return validParameterResponse(req);
+        });
+        assertThat(overrideConfig.getValue("quarkus.redis.hosts", String.class))
+            .isEqualTo("rediss://acl_user:pw%2B1@cache.example:6379/2");
+        assertThat(overrideConfig.getValue("tpf.dependency.bindings.cache.default.username", String.class))
+            .isEqualTo("acl_user");
+        assertThat(overrideConfig.getValue("tpf.dependency.bindings.cache.default.database", String.class))
+            .isEqualTo("2");
+
+        var uriOnlyConfig = buildSsm(badRedis, new ArrayList<>(), new ArrayList<>(), req -> {
+            if (req.name().equals(redisArn + ":1")) {
+                return parameterResponse(redisArn, 1L, ParameterType.SECURE_STRING,
+                    "{\"connectionUri\":\"rediss://uri_user:plainPass123@cache.example:6379/1\"}");
+            }
+            return validParameterResponse(req);
+        });
+        assertThat(uriOnlyConfig.getValue("quarkus.redis.hosts", String.class))
+            .isEqualTo("rediss://uri_user:plainPass123@cache.example:6379/1");
+    }
+
     private static String singleBindingEntry(String bindingId, String arn, int credVersion, int maxPool) {
         return "{\"bindingId\":\"" + bindingId + "\",\"category\":\"postgres\",\"credentialVersion\":" + credVersion
             + ",\"endpointMode\":\"POOLED\",\"maxPoolSizePerWorker\":" + maxPool

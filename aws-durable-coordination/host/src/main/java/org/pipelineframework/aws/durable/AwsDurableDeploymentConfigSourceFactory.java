@@ -635,7 +635,7 @@ public final class AwsDurableDeploymentConfigSourceFactory implements ConfigSour
             String key = binding.parameter().arn() + ":" + binding.parameter().version();
             if (!resolvedPayloadsByParamKey.containsKey(key)) {
                 String rawSecret = resolveDependencyParameter(binding.parameter());
-                resolvedPayloadsByParamKey.put(key, parseDependencyCredentialPayload(rawSecret));
+                resolvedPayloadsByParamKey.put(key, parseDependencyCredentialPayload(rawSecret, binding.category()));
             }
         }
         var slotRoleCounts = new java.util.HashMap<String, Integer>();
@@ -656,14 +656,20 @@ public final class AwsDurableDeploymentConfigSourceFactory implements ConfigSour
             PostgresUriParts pgParts = "postgres".equals(binding.category())
                 ? parsePostgresUri(payload.connectionUri(), binding.tier(), binding.endpointMode(), payload)
                 : null;
+            RedisUriParts redisParts = "cache.redis".equals(binding.category())
+                ? parseRedisUri(payload.connectionUri(), binding.tier(), payload)
+                : null;
+            ObjectStorageParts objectParts = "object-storage".equals(binding.category())
+                ? parseObjectStoragePayload(payload)
+                : null;
 
             String bindingPrefix = DEPENDENCY_PREFIX + "bindings." + binding.bindingId() + ".";
-            putDependencyProperties(properties, bindingPrefix, binding, payload, effectiveMaxPool, pgParts);
+            putDependencyProperties(properties, bindingPrefix, binding, payload, effectiveMaxPool, pgParts, redisParts, objectParts);
 
             String slotRoleKey = binding.slotName() + "." + binding.principalRole();
             if (slotRoleCounts.getOrDefault(slotRoleKey, 0) == 1) {
                 String slotPrefix = DEPENDENCY_PREFIX + "slots." + slotRoleKey + ".";
-                putDependencyProperties(properties, slotPrefix, binding, payload, effectiveMaxPool, pgParts);
+                putDependencyProperties(properties, slotPrefix, binding, payload, effectiveMaxPool, pgParts, redisParts, objectParts);
             }
 
             if ("persistence.default".equals(binding.bindingId()) && pgParts != null) {
@@ -680,6 +686,10 @@ public final class AwsDurableDeploymentConfigSourceFactory implements ConfigSour
                     properties.put("quarkus.datasource.password", pgParts.password());
                 }
             }
+            if ("cache.default".equals(binding.bindingId()) && redisParts != null) {
+                properties.put("quarkus.redis.hosts", redisParts.clientUri());
+                properties.put("quarkus.redis.max-pool-size", Integer.toString(effectiveMaxPool));
+            }
         }
         return Map.copyOf(properties);
     }
@@ -690,7 +700,9 @@ public final class AwsDurableDeploymentConfigSourceFactory implements ConfigSour
         ParsedDependencyBinding binding,
         DependencyCredentialPayload payload,
         int effectiveMaxPool,
-        PostgresUriParts pgParts) {
+        PostgresUriParts pgParts,
+        RedisUriParts redisParts,
+        ObjectStorageParts objectParts) {
         target.put(prefix + "slot", binding.slotName());
         target.put(prefix + "category", binding.category());
         target.put(prefix + "tier", binding.tier());
@@ -698,7 +710,9 @@ public final class AwsDurableDeploymentConfigSourceFactory implements ConfigSour
         target.put(prefix + "credential-version", Integer.toString(binding.credentialVersion()));
         target.put(prefix + "endpoint-mode", binding.endpointMode());
         target.put(prefix + "max-pool-size", Integer.toString(effectiveMaxPool));
-        target.put(prefix + "connection-uri", payload.connectionUri());
+        if (payload.connectionUri() != null && !payload.connectionUri().isBlank()) {
+            target.put(prefix + "connection-uri", payload.connectionUri());
+        }
         if (payload.schema() != null && !payload.schema().isBlank()) {
             target.put(prefix + "schema", payload.schema());
         }
@@ -714,6 +728,32 @@ public final class AwsDurableDeploymentConfigSourceFactory implements ConfigSour
             if (pgParts.database() != null && !pgParts.database().isBlank()) {
                 target.put(prefix + "database", pgParts.database());
             }
+        } else if (redisParts != null) {
+            target.put(prefix + "host", redisParts.host());
+            target.put(prefix + "port", Integer.toString(redisParts.port()));
+            target.put(prefix + "tls", Boolean.toString(redisParts.tls()));
+            if (redisParts.username() != null && !redisParts.username().isBlank()) {
+                target.put(prefix + "username", redisParts.username());
+            }
+            if (redisParts.password() != null) {
+                target.put(prefix + "password", redisParts.password());
+            }
+            if (redisParts.database() != null && !redisParts.database().isBlank()) {
+                target.put(prefix + "database", redisParts.database());
+            }
+            if (redisParts.restUrl() != null && !redisParts.restUrl().isBlank()) {
+                target.put(prefix + "rest-url", redisParts.restUrl());
+            }
+            if (redisParts.restToken() != null && !redisParts.restToken().isBlank()) {
+                target.put(prefix + "rest-token", redisParts.restToken());
+            }
+        } else if (objectParts != null) {
+            target.put(prefix + "endpoint", objectParts.endpoint());
+            target.put(prefix + "bucket", objectParts.bucket());
+            target.put(prefix + "region", objectParts.region());
+            target.put(prefix + "access-key-id", objectParts.accessKeyId());
+            target.put(prefix + "secret-access-key", objectParts.secretAccessKey());
+            target.put(prefix + "path-style-access", Boolean.toString(objectParts.pathStyleAccess()));
         } else {
             if (payload.username() != null && !payload.username().isBlank()) {
                 target.put(prefix + "username", payload.username());
@@ -746,6 +786,10 @@ public final class AwsDurableDeploymentConfigSourceFactory implements ConfigSour
     }
 
     static DependencyCredentialPayload parseDependencyCredentialPayload(String rawJson) {
+        return parseDependencyCredentialPayload(rawJson, null);
+    }
+
+    static DependencyCredentialPayload parseDependencyCredentialPayload(String rawJson, String category) {
         try {
             var mapper = JsonMapper.builder(JsonFactory.builder()
                 .enable(StreamReadFeature.STRICT_DUPLICATE_DETECTION)
@@ -754,8 +798,8 @@ public final class AwsDurableDeploymentConfigSourceFactory implements ConfigSour
             if (node == null || !node.isObject()) {
                 throw new IllegalStateException("Pinned dependency credential payload must be a JSON object");
             }
-            JsonNode uriNode = node.get("connectionUri");
-            if (uriNode == null || !uriNode.isString() || uriNode.stringValue().isBlank()) {
+            String connectionUri = optionalJsonText(node, "connectionUri");
+            if (!"object-storage".equals(category) && (connectionUri == null || connectionUri.isBlank())) {
                 throw new IllegalStateException("Pinned dependency credential payload is missing connectionUri");
             }
             String username = optionalJsonText(node, "username");
@@ -774,14 +818,122 @@ public final class AwsDurableDeploymentConfigSourceFactory implements ConfigSour
                 }
                 maxPoolSize = poolNode.intValue();
             }
+            String restUrl = optionalJsonText(node, "restUrl");
+            String restToken = optionalJsonText(node, "restToken");
+            String endpoint = optionalJsonText(node, "endpoint");
+            String bucket = optionalJsonText(node, "bucket");
+            String region = optionalJsonText(node, "region");
+            String accessKeyId = optionalJsonText(node, "accessKeyId");
+            String secretAccessKey = optionalJsonText(node, "secretAccessKey");
+            Boolean pathStyleAccess = optionalJsonBoolean(node, "pathStyleAccess");
             return new DependencyCredentialPayload(
-                uriNode.stringValue().trim(), username, database, schema, endpointMode, maxPoolSize);
+                connectionUri, username, database, schema, endpointMode, maxPoolSize,
+                restUrl, restToken, endpoint, bucket, region, accessKeyId, secretAccessKey, pathStyleAccess);
         } catch (IllegalStateException invalid) {
             throw invalid;
         } catch (Exception invalid) {
             // Never attach Jackson exception details that could quote secret URIs/passwords.
             throw new IllegalStateException("Pinned dependency credential payload is not valid JSON");
         }
+    }
+
+    static RedisUriParts parseRedisUri(String rawUri, String tier, DependencyCredentialPayload payload) {
+        final URI parsed;
+        try {
+            parsed = new URI(rawUri);
+        } catch (URISyntaxException invalid) {
+            throw new IllegalStateException("Pinned Redis dependency URI is malformed");
+        }
+        String scheme = parsed.getScheme() == null ? "" : parsed.getScheme().toLowerCase(java.util.Locale.ROOT);
+        if (!"rediss".equals(scheme) && !"redis".equals(scheme)) {
+            throw new IllegalStateException("Pinned Redis dependency URI must use rediss:// or redis://");
+        }
+        boolean tls = "rediss".equals(scheme);
+        if ("MANAGED".equals(tier) && !tls) {
+            throw new IllegalStateException("Managed Redis binding requires TLS (rediss://)");
+        }
+        String host = parsed.getHost();
+        if (host == null || host.isBlank()) {
+            throw new IllegalStateException("Pinned Redis dependency URI is missing host");
+        }
+        int port = parsed.getPort();
+        String rawAuthority = parsed.getRawAuthority();
+        boolean explicitPort = rawAuthority != null && hasExplicitPort(rawAuthority);
+        if (explicitPort && (port < 1 || port > 65535)) {
+            throw new IllegalStateException("Pinned Redis dependency URI has invalid port");
+        }
+        int effectivePort = port > 0 ? port : 6379;
+        String username = payload.username();
+        String password = null;
+        String rawUserInfo = parsed.getRawUserInfo();
+        if (rawUserInfo != null && !rawUserInfo.isEmpty()) {
+            int sep = rawUserInfo.indexOf(':');
+            if (sep >= 0) {
+                if (sep > 0) {
+                    username = percentDecodeUriComponent(rawUserInfo.substring(0, sep));
+                }
+                password = percentDecodeUriComponent(rawUserInfo.substring(sep + 1));
+            } else {
+                password = percentDecodeUriComponent(rawUserInfo);
+            }
+        }
+        String database = payload.database();
+        if ((database == null || database.isBlank()) && parsed.getRawPath() != null && parsed.getRawPath().length() > 1) {
+            database = percentDecodeUriComponent(parsed.getRawPath().substring(1));
+        }
+        String restUrl = payload.restUrl();
+        if (restUrl != null && !restUrl.isBlank()) {
+            final URI parsedRest;
+            try {
+                parsedRest = new URI(restUrl);
+            } catch (URISyntaxException invalid) {
+                throw new IllegalStateException("Pinned Redis REST URL is malformed");
+            }
+            if (!"https".equalsIgnoreCase(parsedRest.getScheme())
+                || parsedRest.getHost() == null || parsedRest.getHost().isBlank()
+                || parsedRest.getRawUserInfo() != null) {
+                throw new IllegalStateException("Pinned Redis REST URL must use https:// with a valid host and no embedded credentials");
+            }
+        }
+        return new RedisUriParts(host, effectivePort, tls, username, password, database, restUrl, payload.restToken());
+    }
+
+    static ObjectStorageParts parseObjectStoragePayload(DependencyCredentialPayload payload) {
+        if (payload.endpoint() == null || payload.endpoint().isBlank()) {
+            throw new IllegalStateException("Pinned object-storage binding is missing endpoint");
+        }
+        final URI parsedEndpoint;
+        try {
+            parsedEndpoint = new URI(payload.endpoint());
+        } catch (URISyntaxException invalid) {
+            throw new IllegalStateException("Pinned object-storage endpoint URI is malformed");
+        }
+        if (!"https".equalsIgnoreCase(parsedEndpoint.getScheme())
+            || parsedEndpoint.getHost() == null || parsedEndpoint.getHost().isBlank()) {
+            throw new IllegalStateException("Pinned object-storage endpoint must use https:// with a valid host");
+        }
+        if (parsedEndpoint.getRawUserInfo() != null) {
+            throw new IllegalStateException("Pinned object-storage endpoint must not embed credentials in URI");
+        }
+        if (payload.bucket() == null
+            || payload.bucket().contains("..")
+            || !payload.bucket().matches("^[a-z0-9][a-z0-9.-]{1,61}[a-z0-9]$")) {
+            throw new IllegalStateException("Pinned object-storage binding has invalid bucket name");
+        }
+        if (payload.region() == null || !payload.region().matches("^[A-Za-z0-9._-]{2,64}$")) {
+            throw new IllegalStateException("Pinned object-storage binding has invalid region");
+        }
+        if (payload.accessKeyId() == null || payload.accessKeyId().isBlank()
+            || payload.secretAccessKey() == null || payload.secretAccessKey().isBlank()) {
+            throw new IllegalStateException("Pinned object-storage binding requires accessKeyId and secretAccessKey");
+        }
+        return new ObjectStorageParts(
+            payload.endpoint(),
+            payload.bucket(),
+            payload.region(),
+            payload.accessKeyId(),
+            payload.secretAccessKey(),
+            Boolean.TRUE.equals(payload.pathStyleAccess()));
     }
 
     static PostgresUriParts parsePostgresUri(
@@ -890,6 +1042,28 @@ public final class AwsDurableDeploymentConfigSourceFactory implements ConfigSour
         return decoded.toString();
     }
 
+    static String percentEncodeUriComponent(String value) {
+        if (value == null || value.isEmpty()) {
+            return "";
+        }
+        byte[] utf8 = value.getBytes(StandardCharsets.UTF_8);
+        var encoded = new StringBuilder(utf8.length);
+        for (byte rawByte : utf8) {
+            int b = rawByte & 0xFF;
+            if ((b >= 'A' && b <= 'Z')
+                || (b >= 'a' && b <= 'z')
+                || (b >= '0' && b <= '9')
+                || b == '-' || b == '.' || b == '_' || b == '~') {
+                encoded.append((char) b);
+            } else {
+                encoded.append('%');
+                encoded.append(Character.toUpperCase(Character.forDigit((b >>> 4) & 0xF, 16)));
+                encoded.append(Character.toUpperCase(Character.forDigit(b & 0xF, 16)));
+            }
+        }
+        return encoded.toString();
+    }
+
     private static String requiredJsonText(JsonNode node, String field, String regex) {
         JsonNode child = node.get(field);
         if (child == null || !child.isString() || !child.stringValue().matches(regex)) {
@@ -907,6 +1081,17 @@ public final class AwsDurableDeploymentConfigSourceFactory implements ConfigSour
             throw new IllegalStateException("Pinned dependency credential payload field must be a string: " + field);
         }
         return child.stringValue().trim();
+    }
+
+    private static Boolean optionalJsonBoolean(JsonNode node, String field) {
+        JsonNode child = node.get(field);
+        if (child == null || child.isNull()) {
+            return null;
+        }
+        if (!child.isBoolean()) {
+            throw new IllegalStateException("Pinned dependency credential payload field must be a boolean: " + field);
+        }
+        return child.booleanValue();
     }
 
     private static int requiredJsonInt(JsonNode node, String field, int min, int max) {
@@ -947,14 +1132,68 @@ public final class AwsDurableDeploymentConfigSourceFactory implements ConfigSour
         String database,
         String schema,
         String endpointMode,
-        Integer maxPoolSize) {}
+        Integer maxPoolSize,
+        String restUrl,
+        String restToken,
+        String endpoint,
+        String bucket,
+        String region,
+        String accessKeyId,
+        String secretAccessKey,
+        Boolean pathStyleAccess) {
+        @Override public String toString() { return "DependencyCredentialPayload[REDACTED]"; }
+    }
 
     record PostgresUriParts(
         String reactiveUrl,
         String jdbcUrl,
         String username,
         String password,
-        String database) {}
+        String database) {
+        @Override public String toString() { return "PostgresUriParts[REDACTED]"; }
+    }
+
+    record RedisUriParts(
+        String host,
+        int port,
+        boolean tls,
+        String username,
+        String password,
+        String database,
+        String restUrl,
+        String restToken) {
+        String clientUri() {
+            var uri = new StringBuilder(tls ? "rediss://" : "redis://");
+            boolean hasUser = username != null && !username.isBlank();
+            boolean hasPassword = password != null;
+            if (hasUser) {
+                uri.append(percentEncodeUriComponent(username));
+                if (hasPassword) {
+                    uri.append(':').append(percentEncodeUriComponent(password));
+                }
+                uri.append('@');
+            } else if (hasPassword) {
+                uri.append(':').append(percentEncodeUriComponent(password)).append('@');
+            }
+            String hostPart = host.contains(":") && !host.startsWith("[") ? "[" + host + "]" : host;
+            uri.append(hostPart).append(':').append(port);
+            if (database != null && !database.isBlank()) {
+                uri.append('/').append(percentEncodeUriComponent(database));
+            }
+            return uri.toString();
+        }
+        @Override public String toString() { return "RedisUriParts[REDACTED]"; }
+    }
+
+    record ObjectStorageParts(
+        String endpoint,
+        String bucket,
+        String region,
+        String accessKeyId,
+        String secretAccessKey,
+        boolean pathStyleAccess) {
+        @Override public String toString() { return "ObjectStorageParts[REDACTED]"; }
+    }
 
     private PinnedParameter parameterRequest(ConfigSourceContext context, String purpose) {
         return parameterRequest(required(context, PREFIX + purpose + "-parameter-arn"),
