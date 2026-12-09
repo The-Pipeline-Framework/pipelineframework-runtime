@@ -687,7 +687,7 @@ public final class AwsDurableDeploymentConfigSourceFactory implements ConfigSour
                 }
             }
             if ("cache.default".equals(binding.bindingId()) && redisParts != null) {
-                properties.put("quarkus.redis.hosts", payload.connectionUri());
+                properties.put("quarkus.redis.hosts", redisParts.clientUri());
                 properties.put("quarkus.redis.max-pool-size", Integer.toString(effectiveMaxPool));
             }
         }
@@ -1042,6 +1042,28 @@ public final class AwsDurableDeploymentConfigSourceFactory implements ConfigSour
         return decoded.toString();
     }
 
+    static String percentEncodeUriComponent(String value) {
+        if (value == null || value.isEmpty()) {
+            return "";
+        }
+        byte[] utf8 = value.getBytes(StandardCharsets.UTF_8);
+        var encoded = new StringBuilder(utf8.length);
+        for (byte rawByte : utf8) {
+            int b = rawByte & 0xFF;
+            if ((b >= 'A' && b <= 'Z')
+                || (b >= 'a' && b <= 'z')
+                || (b >= '0' && b <= '9')
+                || b == '-' || b == '.' || b == '_' || b == '~') {
+                encoded.append((char) b);
+            } else {
+                encoded.append('%');
+                encoded.append(Character.toUpperCase(Character.forDigit((b >>> 4) & 0xF, 16)));
+                encoded.append(Character.toUpperCase(Character.forDigit(b & 0xF, 16)));
+            }
+        }
+        return encoded.toString();
+    }
+
     private static String requiredJsonText(JsonNode node, String field, String regex) {
         JsonNode child = node.get(field);
         if (child == null || !child.isString() || !child.stringValue().matches(regex)) {
@@ -1140,6 +1162,26 @@ public final class AwsDurableDeploymentConfigSourceFactory implements ConfigSour
         String database,
         String restUrl,
         String restToken) {
+        String clientUri() {
+            var uri = new StringBuilder(tls ? "rediss://" : "redis://");
+            boolean hasUser = username != null && !username.isBlank();
+            boolean hasPassword = password != null;
+            if (hasUser) {
+                uri.append(percentEncodeUriComponent(username));
+                if (hasPassword) {
+                    uri.append(':').append(percentEncodeUriComponent(password));
+                }
+                uri.append('@');
+            } else if (hasPassword) {
+                uri.append(':').append(percentEncodeUriComponent(password)).append('@');
+            }
+            String hostPart = host.contains(":") && !host.startsWith("[") ? "[" + host + "]" : host;
+            uri.append(hostPart).append(':').append(port);
+            if (database != null && !database.isBlank()) {
+                uri.append('/').append(percentEncodeUriComponent(database));
+            }
+            return uri.toString();
+        }
         @Override public String toString() { return "RedisUriParts[REDACTED]"; }
     }
 

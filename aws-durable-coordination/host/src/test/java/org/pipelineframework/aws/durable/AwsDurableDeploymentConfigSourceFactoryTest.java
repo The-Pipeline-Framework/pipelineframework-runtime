@@ -1111,9 +1111,9 @@ class AwsDurableDeploymentConfigSourceFactoryTest {
             return validParameterResponse(req);
         });
 
-        // cache.default auto-hydrates quarkus.redis.* and beats tenant app-config
+        // cache.default auto-hydrates quarkus.redis.* using effective parts with %2B-safe encoding and beats tenant app-config
         assertThat(config.getValue("quarkus.redis.hosts", String.class))
-            .isEqualTo("rediss://tpf_cache_rw_v1:r%40dis+pass@firm-panda-12345.upstash.io:6379/0");
+            .isEqualTo("rediss://tpf_cache_rw_v1:r%40dis%2Bpass@firm-panda-12345.upstash.io:6379/0");
         assertThat(config.getValue("quarkus.redis.max-pool-size", String.class)).isEqualTo("2");
         assertThat(config.getValue("tpf.dependency.bindings.cache.default.host", String.class))
             .isEqualTo("firm-panda-12345.upstash.io");
@@ -1200,6 +1200,31 @@ class AwsDurableDeploymentConfigSourceFactoryTest {
 
         assertThat(AwsDurableDeploymentConfigSourceFactory.parseDependencyCredentialPayload(s3Secret, "object-storage").toString())
             .doesNotContain("EXAMPLEKEY").doesNotContain("AKIAIOSFODNN7EXAMPLE");
+
+        // Effective Redis username/database overrides and URI-only credentials stay aligned in quarkus.redis.hosts
+        var overrideConfig = buildSsm(badRedis, new ArrayList<>(), new ArrayList<>(), req -> {
+            if (req.name().equals(redisArn + ":1")) {
+                return parameterResponse(redisArn, 1L, ParameterType.SECURE_STRING,
+                    "{\"connectionUri\":\"rediss://:pw+1@cache.example:6379/0\",\"username\":\"acl_user\",\"database\":\"2\"}");
+            }
+            return validParameterResponse(req);
+        });
+        assertThat(overrideConfig.getValue("quarkus.redis.hosts", String.class))
+            .isEqualTo("rediss://acl_user:pw%2B1@cache.example:6379/2");
+        assertThat(overrideConfig.getValue("tpf.dependency.bindings.cache.default.username", String.class))
+            .isEqualTo("acl_user");
+        assertThat(overrideConfig.getValue("tpf.dependency.bindings.cache.default.database", String.class))
+            .isEqualTo("2");
+
+        var uriOnlyConfig = buildSsm(badRedis, new ArrayList<>(), new ArrayList<>(), req -> {
+            if (req.name().equals(redisArn + ":1")) {
+                return parameterResponse(redisArn, 1L, ParameterType.SECURE_STRING,
+                    "{\"connectionUri\":\"rediss://uri_user:plainPass123@cache.example:6379/1\"}");
+            }
+            return validParameterResponse(req);
+        });
+        assertThat(uriOnlyConfig.getValue("quarkus.redis.hosts", String.class))
+            .isEqualTo("rediss://uri_user:plainPass123@cache.example:6379/1");
     }
 
     private static String singleBindingEntry(String bindingId, String arn, int credVersion, int maxPool) {
