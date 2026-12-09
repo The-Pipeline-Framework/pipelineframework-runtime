@@ -889,8 +889,10 @@ public final class AwsDurableDeploymentConfigSourceFactory implements ConfigSour
             } catch (URISyntaxException invalid) {
                 throw new IllegalStateException("Pinned Redis REST URL is malformed");
             }
-            if (!"https".equalsIgnoreCase(parsedRest.getScheme()) || parsedRest.getHost() == null || parsedRest.getHost().isBlank()) {
-                throw new IllegalStateException("Pinned Redis REST URL must use https:// with a valid host");
+            if (!"https".equalsIgnoreCase(parsedRest.getScheme())
+                || parsedRest.getHost() == null || parsedRest.getHost().isBlank()
+                || parsedRest.getRawUserInfo() != null) {
+                throw new IllegalStateException("Pinned Redis REST URL must use https:// with a valid host and no embedded credentials");
             }
         }
         return new RedisUriParts(host, effectivePort, tls, username, password, database, restUrl, payload.restToken());
@@ -913,7 +915,9 @@ public final class AwsDurableDeploymentConfigSourceFactory implements ConfigSour
         if (parsedEndpoint.getRawUserInfo() != null) {
             throw new IllegalStateException("Pinned object-storage endpoint must not embed credentials in URI");
         }
-        if (payload.bucket() == null || !payload.bucket().matches("^[a-z0-9][a-z0-9.-]{1,61}[a-z0-9]$")) {
+        if (payload.bucket() == null
+            || payload.bucket().contains("..")
+            || !payload.bucket().matches("^[a-z0-9][a-z0-9.-]{1,61}[a-z0-9]$")) {
             throw new IllegalStateException("Pinned object-storage binding has invalid bucket name");
         }
         if (payload.region() == null || !payload.region().matches("^[A-Za-z0-9._-]{2,64}$")) {
@@ -1114,14 +1118,18 @@ public final class AwsDurableDeploymentConfigSourceFactory implements ConfigSour
         String region,
         String accessKeyId,
         String secretAccessKey,
-        Boolean pathStyleAccess) {}
+        Boolean pathStyleAccess) {
+        @Override public String toString() { return "DependencyCredentialPayload[REDACTED]"; }
+    }
 
     record PostgresUriParts(
         String reactiveUrl,
         String jdbcUrl,
         String username,
         String password,
-        String database) {}
+        String database) {
+        @Override public String toString() { return "PostgresUriParts[REDACTED]"; }
+    }
 
     record RedisUriParts(
         String host,
@@ -1131,7 +1139,9 @@ public final class AwsDurableDeploymentConfigSourceFactory implements ConfigSour
         String password,
         String database,
         String restUrl,
-        String restToken) {}
+        String restToken) {
+        @Override public String toString() { return "RedisUriParts[REDACTED]"; }
+    }
 
     record ObjectStorageParts(
         String endpoint,
@@ -1139,7 +1149,9 @@ public final class AwsDurableDeploymentConfigSourceFactory implements ConfigSour
         String region,
         String accessKeyId,
         String secretAccessKey,
-        boolean pathStyleAccess) {}
+        boolean pathStyleAccess) {
+        @Override public String toString() { return "ObjectStorageParts[REDACTED]"; }
+    }
 
     private PinnedParameter parameterRequest(ConfigSourceContext context, String purpose) {
         return parameterRequest(required(context, PREFIX + purpose + "-parameter-arn"),

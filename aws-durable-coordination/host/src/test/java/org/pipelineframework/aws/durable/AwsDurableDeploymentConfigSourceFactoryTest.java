@@ -1177,6 +1177,7 @@ class AwsDurableDeploymentConfigSourceFactoryTest {
             "{\"endpoint\":\"http://s3.us-east-2.amazonaws.com\",\"bucket\":\"good-bucket\",\"region\":\"us-east-2\",\"accessKeyId\":\"AKIA1\",\"secretAccessKey\":\"UltraS3Secret99\"}",
             "{\"endpoint\":\"https://u:p@s3.us-east-2.amazonaws.com\",\"bucket\":\"good-bucket\",\"region\":\"us-east-2\",\"accessKeyId\":\"AKIA1\",\"secretAccessKey\":\"UltraS3Secret99\"}",
             "{\"endpoint\":\"https://s3.us-east-2.amazonaws.com\",\"bucket\":\"BAD_BUCKET\",\"region\":\"us-east-2\",\"accessKeyId\":\"AKIA1\",\"secretAccessKey\":\"UltraS3Secret99\"}",
+            "{\"endpoint\":\"https://s3.us-east-2.amazonaws.com\",\"bucket\":\"bad..bucket\",\"region\":\"us-east-2\",\"accessKeyId\":\"AKIA1\",\"secretAccessKey\":\"UltraS3Secret99\"}",
             "{\"endpoint\":\"https://s3.us-east-2.amazonaws.com\",\"bucket\":\"good-bucket\",\"region\":\"us-east-2\",\"accessKeyId\":\"AKIA1\"}"
         )) {
             assertThatThrownBy(() -> buildSsm(badS3, new ArrayList<>(), new ArrayList<>(), req -> {
@@ -1187,6 +1188,18 @@ class AwsDurableDeploymentConfigSourceFactoryTest {
             })).isInstanceOf(IllegalStateException.class)
                 .hasMessageNotContaining("UltraS3Secret99");
         }
+
+        // Fail closed on Redis restUrl with embedded userinfo and verify redacted internal record toString()
+        assertThatThrownBy(() -> buildSsm(badRedis, new ArrayList<>(), new ArrayList<>(), req -> {
+            if (req.name().equals(redisArn + ":1")) {
+                return parameterResponse(redisArn, 1L, ParameterType.SECURE_STRING,
+                    "{\"connectionUri\":\"rediss://u:SuperRedisSecret@firm-panda-12345.upstash.io:6379\",\"restUrl\":\"https://u:SuperRedisSecret@firm-panda-12345.upstash.io\"}");
+            }
+            return validParameterResponse(req);
+        })).isInstanceOf(IllegalStateException.class).hasMessageNotContaining("SuperRedisSecret");
+
+        assertThat(AwsDurableDeploymentConfigSourceFactory.parseDependencyCredentialPayload(s3Secret, "object-storage").toString())
+            .doesNotContain("EXAMPLEKEY").doesNotContain("AKIAIOSFODNN7EXAMPLE");
     }
 
     private static String singleBindingEntry(String bindingId, String arn, int credVersion, int maxPool) {
