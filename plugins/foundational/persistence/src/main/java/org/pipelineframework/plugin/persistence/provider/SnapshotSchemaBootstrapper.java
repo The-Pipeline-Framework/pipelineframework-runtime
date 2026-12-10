@@ -29,6 +29,8 @@ import jakarta.enterprise.inject.Instance;
 import jakarta.inject.Inject;
 import jakarta.interceptor.Interceptor;
 
+import io.quarkus.arc.ClientProxy;
+import io.quarkus.arc.InactiveBeanException;
 import io.quarkus.arc.Unremovable;
 import io.quarkus.runtime.StartupEvent;
 import io.vertx.mutiny.sqlclient.Pool;
@@ -78,16 +80,53 @@ public class SnapshotSchemaBootstrapper {
         }
         SqlDialect dialect = SqlDialects.forName(config.sqlDialect());
         boolean preferJdbc = isJdbcProviderConfigured();
-        if (preferJdbc && dataSourceInstance != null && dataSourceInstance.isResolvable()) {
-            applyWithJdbc(dataSourceInstance.get(), adapters, dialect);
+        if (preferJdbc) {
+            DataSource ds = resolveActiveDataSource();
+            if (ds != null) {
+                applyWithJdbc(ds, adapters, dialect);
+                return;
+            }
+        }
+        Pool pool = resolveActivePool();
+        if (pool != null) {
+            applyWithPool(pool, adapters, dialect);
             return;
         }
-        if (poolInstance != null && poolInstance.isResolvable()) {
-            applyWithPool(poolInstance.get(), adapters, dialect);
-            return;
+        DataSource ds = resolveActiveDataSource();
+        if (ds != null) {
+            applyWithJdbc(ds, adapters, dialect);
         }
-        if (dataSourceInstance != null && dataSourceInstance.isResolvable()) {
-            applyWithJdbc(dataSourceInstance.get(), adapters, dialect);
+    }
+
+    private Pool resolveActivePool() {
+        if (poolInstance == null || !poolInstance.isResolvable()) {
+            return null;
+        }
+        try {
+            Pool pool = poolInstance.get();
+            if (pool == null) {
+                return null;
+            }
+            ClientProxy.unwrap(pool);
+            return pool;
+        } catch (InactiveBeanException | IllegalStateException e) {
+            return null;
+        }
+    }
+
+    private DataSource resolveActiveDataSource() {
+        if (dataSourceInstance == null || !dataSourceInstance.isResolvable()) {
+            return null;
+        }
+        try {
+            DataSource ds = dataSourceInstance.get();
+            if (ds == null) {
+                return null;
+            }
+            ClientProxy.unwrap(ds);
+            return ds;
+        } catch (InactiveBeanException | IllegalStateException e) {
+            return null;
         }
     }
 

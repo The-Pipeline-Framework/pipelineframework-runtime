@@ -228,8 +228,9 @@ public class PersistenceService<T> implements ReactiveStreamSideEffectService<T>
         PersistenceDuplicateKeyPolicy duplicateKeyPolicy =
             PersistenceDuplicateKeyPolicy.fromConfig(config != null ? config.duplicateKey() : null);
         Supplier<Uni<List<Object>>> batchOp = selectBatchOperation(immutableReps, duplicateKeyPolicy);
+        Object sampleRep = immutableReps.getFirst();
         Uni<List<Object>> batchWrite = withStreamRetry(
-            () -> executeWithProviderContext(batchOp),
+            () -> executeWithProviderContext(sampleRep, batchOp),
             retryPolicy,
             true);
         return batchWrite
@@ -278,7 +279,7 @@ public class PersistenceService<T> implements ReactiveStreamSideEffectService<T>
             logger.debugf("Duplicate key detected in persistence batch of %d items; retrying batch with UPSERT",
                 items.size());
             Uni<List<Object>> upsertWrite = withStreamRetry(
-                () -> executeWithProviderContext(() -> persistenceManager.persistOrUpdateBatch(representations)),
+                () -> executeWithProviderContext(representations.getFirst(), () -> persistenceManager.persistOrUpdateBatch(representations)),
                 retryPolicy,
                 true);
             return upsertWrite
@@ -374,15 +375,15 @@ public class PersistenceService<T> implements ReactiveStreamSideEffectService<T>
             .atMost(stepConfig.retryLimit());
     }
 
-    private <R> Uni<R> executeWithProviderContext(Supplier<Uni<R>> operationSupplier) {
+    private <R> Uni<R> executeWithProviderContext(Object sampleRepresentation, Supplier<Uni<R>> operationSupplier) {
         return Uni.createFrom().deferred(() -> {
-            boolean useVertx = shouldUseVertxContext();
+            boolean useVertx = shouldUseVertxContext(sampleRepresentation);
             boolean providerSafe = persistenceManager.threadSafety() == ThreadSafety.SAFE;
             if (!useVertx) {
                 return runOnBlockingContext(operationSupplier);
             }
             if (providerSafe) {
-                return operationSupplier.get();
+                return runDirectlyWithTimeout(operationSupplier);
             }
             return runOnVertxContext(operationSupplier);
         });
@@ -409,14 +410,14 @@ public class PersistenceService<T> implements ReactiveStreamSideEffectService<T>
         }
         Uni<R> persistUni;
         try {
-            boolean useVertx = shouldUseVertxContext();
+            boolean useVertx = shouldUseVertxContext(representation);
             boolean providerSafe = persistenceManager.threadSafety() == ThreadSafety.SAFE;
             PersistenceDuplicateKeyPolicy policy =
                 PersistenceDuplicateKeyPolicy.fromConfig(config != null ? config.duplicateKey() : null);
             Supplier<Uni<R>> singleOp = selectSingleOperation(representation, policy);
             persistUni = !useVertx
                 ? runOnBlockingContext(singleOp)
-                : (providerSafe ? singleOp.get() : runOnVertxContext(singleOp));
+                : (providerSafe ? runDirectlyWithTimeout(singleOp) : runOnVertxContext(singleOp));
         } catch (IllegalStateException failure) {
             persistUni = Uni.createFrom().failure(failure);
         }
@@ -453,12 +454,16 @@ public class PersistenceService<T> implements ReactiveStreamSideEffectService<T>
      *         or default providers
      */
     private boolean shouldUseVertxContext() {
+        return shouldUseVertxContext(null);
+    }
+
+    private boolean shouldUseVertxContext(Object sampleRepresentation) {
         if (config == null || config.providerClass().isEmpty()) {
-            return true;
+            return persistenceManager == null || !persistenceManager.usesBlockingProvider(sampleRepresentation);
         }
         String configured = config.providerClass().orElse("").trim();
         if (configured.isBlank()) {
-            return true;
+            return persistenceManager == null || !persistenceManager.usesBlockingProvider(sampleRepresentation);
         }
         if (configured.equals(PersistenceConstants.JDBC_SQL_PROVIDER_CLASS)
             || configured.equals(PersistenceConstants.JDBC_SQL_PROVIDER_SIMPLE)) {
@@ -473,6 +478,20 @@ public class PersistenceService<T> implements ReactiveStreamSideEffectService<T>
                 + "Supported built-in values are "
                 + PersistenceConstants.REACTIVE_SQL_PROVIDER_CLASS + " and "
                 + PersistenceConstants.JDBC_SQL_PROVIDER_CLASS + ".");
+    }
+
+    private <R> Uni<R> runDirectlyWithTimeout(Supplier<Uni<R>> operationSupplier) {
+        int timeoutSeconds = config != null ? config.vertxContextTimeoutSeconds() : 30;
+        if (timeoutSeconds < 1) {
+            return Uni.createFrom().failure(new IllegalStateException(
+                "Invalid persistence.vertx-context-timeout-seconds=" + timeoutSeconds
+                    + ". Value must be >= 1."));
+        }
+        Uni<R> result = operationSupplier.get();
+        if (result == null) {
+            return Uni.createFrom().failure(new NullPointerException("Persistence operation returned null Uni"));
+        }
+        return result.ifNoItem().after(Duration.ofSeconds(timeoutSeconds)).fail();
     }
 
     private <R> Uni<R> runOnVertxContext(Supplier<Uni<R>> operationSupplier) {

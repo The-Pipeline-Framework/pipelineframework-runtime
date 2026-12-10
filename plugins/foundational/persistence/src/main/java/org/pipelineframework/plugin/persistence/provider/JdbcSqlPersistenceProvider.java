@@ -37,8 +37,13 @@ import jakarta.enterprise.context.ApplicationScoped;
 import jakarta.enterprise.inject.Instance;
 import jakarta.inject.Inject;
 
+import io.quarkus.arc.ClientProxy;
+import io.quarkus.arc.InactiveBeanException;
 import io.quarkus.arc.Unremovable;
 import io.smallrye.mutiny.Uni;
+import io.smallrye.mutiny.infrastructure.Infrastructure;
+import io.vertx.core.Context;
+import org.jboss.logging.Logger;
 import org.pipelineframework.annotation.ParallelismHint;
 import org.pipelineframework.parallelism.OrderingRequirement;
 import org.pipelineframework.parallelism.ThreadSafety;
@@ -62,6 +67,8 @@ import org.pipelineframework.plugin.persistence.PersistenceConfig;
 @Unremovable
 @ParallelismHint(ordering = OrderingRequirement.RELAXED, threadSafety = ThreadSafety.SAFE)
 public class JdbcSqlPersistenceProvider implements PersistenceProvider<Object> {
+
+    private static final Logger LOG = Logger.getLogger(JdbcSqlPersistenceProvider.class);
 
     private record CompiledStatements(
         String insertSql,
@@ -114,13 +121,12 @@ public class JdbcSqlPersistenceProvider implements PersistenceProvider<Object> {
 
     @Override
     public boolean supportsNativeIgnore() {
-        SqlDialect dialect = resolveDialect();
-        return dialect == SqlDialects.POSTGRESQL || dialect == SqlDialects.MYSQL;
+        return resolveDialect().supportsPrimaryKeyTargetedIgnore();
     }
 
     @Override
     public boolean supportsNativeUpsert() {
-        return true;
+        return resolveDialect().supportsPrimaryKeyTargetedUpsert();
     }
 
     @Override
@@ -133,7 +139,7 @@ public class JdbcSqlPersistenceProvider implements PersistenceProvider<Object> {
         if (entity == null) {
             return Uni.createFrom().failure(new IllegalArgumentException("Cannot persist a null entity"));
         }
-        return Uni.createFrom().item(() -> executeJdbcBatch(List.of(entity), WriteMode.INSERT).getFirst());
+        return runJdbc(() -> executeJdbcBatch(List.of(entity), WriteMode.INSERT).getFirst());
     }
 
     @Override
@@ -141,7 +147,7 @@ public class JdbcSqlPersistenceProvider implements PersistenceProvider<Object> {
         if (entity == null) {
             return Uni.createFrom().failure(new IllegalArgumentException("Cannot persist a null entity"));
         }
-        return Uni.createFrom().item(() -> executeJdbcBatch(List.of(entity), WriteMode.IGNORE).getFirst());
+        return runJdbc(() -> executeJdbcBatch(List.of(entity), WriteMode.IGNORE).getFirst());
     }
 
     @Override
@@ -149,7 +155,7 @@ public class JdbcSqlPersistenceProvider implements PersistenceProvider<Object> {
         if (entity == null) {
             return Uni.createFrom().failure(new IllegalArgumentException("Cannot persist or update a null entity"));
         }
-        return Uni.createFrom().item(() -> executeJdbcBatch(List.of(entity), WriteMode.UPSERT).getFirst());
+        return runJdbc(() -> executeJdbcBatch(List.of(entity), WriteMode.UPSERT).getFirst());
     }
 
     @Override
@@ -187,7 +193,16 @@ public class JdbcSqlPersistenceProvider implements PersistenceProvider<Object> {
             return Uni.createFrom().failure(
                 new IllegalArgumentException("Cannot persist a batch containing null entities", e));
         }
-        return Uni.createFrom().item(() -> executeJdbcBatch(batch, mode));
+        return runJdbc(() -> executeJdbcBatch(batch, mode));
+    }
+
+    private <R> Uni<R> runJdbc(java.util.function.Supplier<R> work) {
+        return Uni.createFrom().deferred(() -> {
+            Uni<R> uni = Uni.createFrom().item(work);
+            return Context.isOnEventLoopThread()
+                ? uni.runSubscriptionOn(Infrastructure.getDefaultWorkerPool())
+                : uni;
+        });
     }
 
     private List<Object> executeJdbcBatch(List<Object> batch, WriteMode mode) {
@@ -202,27 +217,33 @@ public class JdbcSqlPersistenceProvider implements PersistenceProvider<Object> {
             }
         }
         String sql = selectSql(adapter.tableSpec(), mode);
+        boolean committed = false;
         try (Connection connection = ds.getConnection()) {
             boolean previousAutoCommit = connection.getAutoCommit();
             connection.setAutoCommit(false);
-            try (PreparedStatement stmt = connection.prepareStatement(sql)) {
-                if (batch.size() == 1) {
-                    bindStatement(stmt, adapter, batch.getFirst());
-                    stmt.executeUpdate();
-                } else {
-                    for (Object item : batch) {
-                        bindStatement(stmt, adapter, item);
-                        stmt.addBatch();
+            try {
+                try (PreparedStatement stmt = connection.prepareStatement(sql)) {
+                    if (batch.size() == 1) {
+                        bindStatement(stmt, adapter, batch.getFirst());
+                        stmt.executeUpdate();
+                    } else {
+                        for (Object item : batch) {
+                            bindStatement(stmt, adapter, item);
+                            stmt.addBatch();
+                        }
+                        stmt.executeBatch();
                     }
-                    stmt.executeBatch();
                 }
                 connection.commit();
+                committed = true;
                 return batch;
             } catch (Throwable failure) {
-                try {
-                    connection.rollback();
-                } catch (SQLException suppressed) {
-                    failure.addSuppressed(suppressed);
+                if (!committed) {
+                    try {
+                        connection.rollback();
+                    } catch (SQLException suppressed) {
+                        failure.addSuppressed(suppressed);
+                    }
                 }
                 if (failure instanceof RuntimeException runtime) {
                     throw runtime;
@@ -236,6 +257,10 @@ public class JdbcSqlPersistenceProvider implements PersistenceProvider<Object> {
                 }
             }
         } catch (SQLException e) {
+            if (committed) {
+                LOG.warn("JDBC connection close failed after transaction commit; returning committed batch", e);
+                return batch;
+            }
             throw new IllegalStateException("Failed to execute JDBC persistence batch", e);
         }
     }
@@ -263,7 +288,19 @@ public class JdbcSqlPersistenceProvider implements PersistenceProvider<Object> {
     }
 
     private boolean isDataSourceAvailable() {
-        return dataSourceInstance != null && dataSourceInstance.isResolvable();
+        if (dataSourceInstance == null || !dataSourceInstance.isResolvable()) {
+            return false;
+        }
+        try {
+            DataSource ds = dataSourceInstance.get();
+            if (ds == null) {
+                return false;
+            }
+            ClientProxy.unwrap(ds);
+            return true;
+        } catch (InactiveBeanException | IllegalStateException e) {
+            return false;
+        }
     }
 
     private DataSource requireDataSource() {

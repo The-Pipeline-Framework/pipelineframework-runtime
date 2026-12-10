@@ -26,6 +26,8 @@ import jakarta.enterprise.context.ApplicationScoped;
 import jakarta.enterprise.inject.Instance;
 import jakarta.inject.Inject;
 
+import io.quarkus.arc.ClientProxy;
+import io.quarkus.arc.InactiveBeanException;
 import io.quarkus.arc.Unremovable;
 import io.smallrye.mutiny.Uni;
 import io.vertx.mutiny.sqlclient.Pool;
@@ -102,14 +104,12 @@ public class ReactiveSqlPersistenceProvider implements PersistenceProvider<Objec
 
     @Override
     public boolean supportsNativeIgnore() {
-        SqlDialect dialect = resolveDialect();
-        // PostgreSQL and MySQL provide safe primary-key-targeted ignore semantics; H2 returns empty.
-        return dialect == SqlDialects.POSTGRESQL || dialect == SqlDialects.MYSQL;
+        return resolveDialect().supportsPrimaryKeyTargetedIgnore();
     }
 
     @Override
     public boolean supportsNativeUpsert() {
-        return true;
+        return resolveDialect().supportsPrimaryKeyTargetedUpsert();
     }
 
     @Override
@@ -233,7 +233,20 @@ public class ReactiveSqlPersistenceProvider implements PersistenceProvider<Objec
     }
 
     private boolean isPoolAvailable() {
-        return poolInstance != null && poolInstance.isResolvable();
+        if (poolInstance == null || !poolInstance.isResolvable()) {
+            return false;
+        }
+        try {
+            Pool pool = poolInstance.get();
+            if (pool == null) {
+                return false;
+            }
+            // Trigger active-bean resolution on Quarkus ClientProxy without issuing database I/O.
+            ClientProxy.unwrap(pool);
+            return true;
+        } catch (InactiveBeanException | IllegalStateException e) {
+            return false;
+        }
     }
 
     private Pool requirePool() {

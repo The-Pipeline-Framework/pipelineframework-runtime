@@ -161,6 +161,31 @@ public class PersistenceManager {
         return providers != null && !providers.isEmpty();
     }
 
+    /**
+     * Reports whether the resolved provider for {@code entity} (or the configured provider) is the
+     * blocking JDBC provider, so callers can offload execution off the Vert.x event loop even when
+     * {@code persistence.provider.class} is not explicitly set.
+     *
+     * @param entity sample persistence representation (may be {@code null})
+     * @return {@code true} when the blocking JDBC SQL provider handles persistence
+     */
+    boolean usesBlockingProvider(Object entity) {
+        if (providers == null || providers.isEmpty()) {
+            return false;
+        }
+        PersistenceProvider<?> resolved = entity != null
+            ? resolveProvider(entity)
+            : (hasConfiguredProvider()
+                ? resolveConfiguredProvider(configuredProviderClass().get().trim())
+                : defaultEligibleProviders().stream().findFirst().orElse(null));
+        if (resolved == null) {
+            return false;
+        }
+        String className = providerClassName(resolved);
+        return className.equals(PersistenceConstants.JDBC_SQL_PROVIDER_CLASS)
+            || className.equals(PersistenceConstants.JDBC_SQL_PROVIDER_CLASS + "_Subclass");
+    }
+
     void validateConfiguredProvider() {
         if (hasConfiguredProvider()) {
             resolveConfiguredProvider(configuredProviderClass().get().trim());

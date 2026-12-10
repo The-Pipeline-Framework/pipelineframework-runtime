@@ -24,6 +24,7 @@ import java.util.UUID;
 import java.util.function.Function;
 import jakarta.enterprise.inject.Instance;
 
+import io.quarkus.arc.InactiveBeanException;
 import io.smallrye.mutiny.Uni;
 import io.vertx.mutiny.sqlclient.Pool;
 import io.vertx.mutiny.sqlclient.PreparedQuery;
@@ -181,13 +182,26 @@ class ReactiveSqlPersistenceProviderTest {
 
     @Test
     @SuppressWarnings("unchecked")
-    void h2DialectReportsSupportsNativeIgnoreFalse() {
+    void h2AndMysqlDialectsReflectPrimaryKeyTargetedCapabilitiesAndInactivePoolIsRejected() {
         Instance<Pool> poolInstance = mock(Instance.class);
         when(poolInstance.isResolvable()).thenReturn(true);
-        ReactiveSqlPersistenceProvider provider = new ReactiveSqlPersistenceProvider(
-            poolInstance, new SnapshotSqlAdapterRegistry(List.of(PAYMENT_ADAPTER)), config("h2"));
-        assertFalse(provider.supportsNativeIgnore());
-        assertTrue(provider.supportsNativeUpsert());
+        when(poolInstance.get()).thenReturn(mock(Pool.class));
+        SnapshotSqlAdapterRegistry registry = new SnapshotSqlAdapterRegistry(List.of(PAYMENT_ADAPTER));
+
+        ReactiveSqlPersistenceProvider h2 = new ReactiveSqlPersistenceProvider(poolInstance, registry, config("h2"));
+        assertFalse(h2.supportsNativeIgnore());
+        assertTrue(h2.supportsNativeUpsert());
+
+        ReactiveSqlPersistenceProvider mysql = new ReactiveSqlPersistenceProvider(poolInstance, registry, config("mysql"));
+        assertFalse(mysql.supportsNativeIgnore());
+        assertFalse(mysql.supportsNativeUpsert());
+
+        Instance<Pool> inactivePool = mock(Instance.class);
+        when(inactivePool.isResolvable()).thenReturn(true);
+        when(inactivePool.get()).thenThrow(new InactiveBeanException("Reactive datasource is inactive"));
+        ReactiveSqlPersistenceProvider inactiveProvider = new ReactiveSqlPersistenceProvider(
+            inactivePool, registry, config("postgresql"));
+        assertFalse(inactiveProvider.supports(new PaymentSnapshot(UUID.randomUUID(), "Alice", BigDecimal.ONE)));
     }
 
     private static PersistenceConfig config(String dialect) {
