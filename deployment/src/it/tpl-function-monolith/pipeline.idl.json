@@ -1,0 +1,434 @@
+{
+  "version" : 3,
+  "appName" : "Typed Function",
+  "basePackage" : "org.pipelineframework.it.function",
+  "messages" : { },
+  "unions" : { },
+  "types" : {
+    "PartnerRequest" : {
+      "name" : "PartnerRequest",
+      "kind" : "record",
+      "fields" : [ {
+        "number" : 1,
+        "name" : "attributes",
+        "protoName" : "attributes",
+        "type" : "map",
+        "presence" : "REQUIRED",
+        "nullability" : "NON_NULL",
+        "constraints" : {
+          "minItems" : null,
+          "maxItems" : null
+        },
+        "nullMarkerNumber" : null,
+        "nullMarkerProtoName" : null
+      }, {
+        "number" : 2,
+        "name" : "note",
+        "protoName" : "note",
+        "type" : "string",
+        "presence" : "OPTIONAL",
+        "nullability" : "NON_NULL",
+        "constraints" : {
+          "minItems" : null,
+          "maxItems" : null
+        },
+        "nullMarkerNumber" : null,
+        "nullMarkerProtoName" : null
+      } ],
+      "target" : null,
+      "variants" : [ ],
+      "reservedNumbers" : [ ],
+      "reservedNames" : [ ],
+      "constraints" : {
+        "minLength" : null,
+        "maxLength" : null,
+        "pattern" : null,
+        "format" : null,
+        "minimum" : null,
+        "minimumExclusive" : null,
+        "maximum" : null,
+        "maximumExclusive" : null,
+        "allowedValues" : [ ]
+      },
+      "contributedIdentity" : null
+    },
+    "AppConfigRequest" : {
+      "name" : "AppConfigRequest",
+      "kind" : "record",
+      "fields" : [ {
+        "number" : 1,
+        "name" : "attributes",
+        "protoName" : "attributes",
+        "type" : "map",
+        "presence" : "REQUIRED",
+        "nullability" : "NON_NULL",
+        "constraints" : {
+          "minItems" : null,
+          "maxItems" : null
+        },
+        "nullMarkerNumber" : null,
+        "nullMarkerProtoName" : null
+      }, {
+        "number" : 2,
+        "name" : "section",
+        "protoName" : "section",
+        "type" : "string",
+        "presence" : "REQUIRED",
+        "nullability" : "NON_NULL",
+        "constraints" : {
+          "minItems" : null,
+          "maxItems" : null
+        },
+        "nullMarkerNumber" : null,
+        "nullMarkerProtoName" : null
+      } ],
+      "target" : null,
+      "variants" : [ ],
+      "reservedNumbers" : [ ],
+      "reservedNames" : [ ],
+      "constraints" : {
+        "minLength" : null,
+        "maxLength" : null,
+        "pattern" : null,
+        "format" : null,
+        "minimum" : null,
+        "minimumExclusive" : null,
+        "maximum" : null,
+        "maximumExclusive" : null,
+        "allowedValues" : [ ]
+      },
+      "contributedIdentity" : null
+    },
+    "BrokerRequest" : {
+      "name" : "BrokerRequest",
+      "kind" : "union",
+      "fields" : [ ],
+      "target" : null,
+      "variants" : [ {
+        "discriminator" : "app_config",
+        "payload" : "AppConfigRequest",
+        "protoName" : "app_config",
+        "number" : 1
+      }, {
+        "discriminator" : "partnerRequest",
+        "payload" : "PartnerRequest",
+        "protoName" : "partner_request",
+        "number" : 2
+      } ],
+      "reservedNumbers" : [ ],
+      "reservedNames" : [ ],
+      "constraints" : {
+        "minLength" : null,
+        "maxLength" : null,
+        "pattern" : null,
+        "format" : null,
+        "minimum" : null,
+        "minimumExclusive" : null,
+        "maximum" : null,
+        "maximumExclusive" : null,
+        "allowedValues" : [ ]
+      },
+      "contributedIdentity" : null
+    },
+    "ByodS3Invocation" : {
+      "name" : "ByodS3Invocation",
+      "kind" : "record",
+      "fields" : [ {
+        "number" : 1,
+        "name" : "attributes",
+        "protoName" : "attributes",
+        "type" : "map",
+        "presence" : "REQUIRED",
+        "nullability" : "NON_NULL",
+        "constraints" : {
+          "minItems" : null,
+          "maxItems" : null
+        },
+        "nullMarkerNumber" : null,
+        "nullMarkerProtoName" : null
+      }, {
+        "number" : 2,
+        "name" : "summary",
+        "protoName" : "summary",
+        "type" : "string",
+        "presence" : "REQUIRED",
+        "nullability" : "NON_NULL",
+        "constraints" : {
+          "minItems" : null,
+          "maxItems" : null
+        },
+        "nullMarkerNumber" : null,
+        "nullMarkerProtoName" : null
+      } ],
+      "target" : null,
+      "variants" : [ ],
+      "reservedNumbers" : [ ],
+      "reservedNames" : [ ],
+      "constraints" : {
+        "minLength" : null,
+        "maxLength" : null,
+        "pattern" : null,
+        "format" : null,
+        "minimum" : null,
+        "minimumExclusive" : null,
+        "maximum" : null,
+        "maximumExclusive" : null,
+        "allowedValues" : [ ]
+      },
+      "contributedIdentity" : null
+    },
+    "ParsedRequest" : {
+      "name" : "ParsedRequest",
+      "kind" : "record",
+      "fields" : [ {
+        "number" : 1,
+        "name" : "attributes",
+        "protoName" : "attributes",
+        "type" : "map",
+        "presence" : "REQUIRED",
+        "nullability" : "NON_NULL",
+        "constraints" : {
+          "minItems" : null,
+          "maxItems" : null
+        },
+        "nullMarkerNumber" : null,
+        "nullMarkerProtoName" : null
+      }, {
+        "number" : 2,
+        "name" : "summary",
+        "protoName" : "summary",
+        "type" : "string",
+        "presence" : "REQUIRED",
+        "nullability" : "NON_NULL",
+        "constraints" : {
+          "minItems" : null,
+          "maxItems" : null
+        },
+        "nullMarkerNumber" : null,
+        "nullMarkerProtoName" : null
+      } ],
+      "target" : null,
+      "variants" : [ ],
+      "reservedNumbers" : [ ],
+      "reservedNames" : [ ],
+      "constraints" : {
+        "minLength" : null,
+        "maxLength" : null,
+        "pattern" : null,
+        "format" : null,
+        "minimum" : null,
+        "minimumExclusive" : null,
+        "maximum" : null,
+        "maximumExclusive" : null,
+        "allowedValues" : [ ]
+      },
+      "contributedIdentity" : null
+    },
+    "PreparedReceipt" : {
+      "name" : "PreparedReceipt",
+      "kind" : "record",
+      "fields" : [ {
+        "number" : 1,
+        "name" : "attributes",
+        "protoName" : "attributes",
+        "type" : "map",
+        "presence" : "REQUIRED",
+        "nullability" : "NON_NULL",
+        "constraints" : {
+          "minItems" : null,
+          "maxItems" : null
+        },
+        "nullMarkerNumber" : null,
+        "nullMarkerProtoName" : null
+      }, {
+        "number" : 2,
+        "name" : "summary",
+        "protoName" : "summary",
+        "type" : "string",
+        "presence" : "REQUIRED",
+        "nullability" : "NON_NULL",
+        "constraints" : {
+          "minItems" : null,
+          "maxItems" : null
+        },
+        "nullMarkerNumber" : null,
+        "nullMarkerProtoName" : null
+      } ],
+      "target" : null,
+      "variants" : [ ],
+      "reservedNumbers" : [ ],
+      "reservedNames" : [ ],
+      "constraints" : {
+        "minLength" : null,
+        "maxLength" : null,
+        "pattern" : null,
+        "format" : null,
+        "minimum" : null,
+        "minimumExclusive" : null,
+        "maximum" : null,
+        "maximumExclusive" : null,
+        "allowedValues" : [ ]
+      },
+      "contributedIdentity" : null
+    },
+    "BrokerReceipt" : {
+      "name" : "BrokerReceipt",
+      "kind" : "record",
+      "fields" : [ {
+        "number" : 1,
+        "name" : "attributes",
+        "protoName" : "attributes",
+        "type" : "map",
+        "presence" : "REQUIRED",
+        "nullability" : "NON_NULL",
+        "constraints" : {
+          "minItems" : null,
+          "maxItems" : null
+        },
+        "nullMarkerNumber" : null,
+        "nullMarkerProtoName" : null
+      }, {
+        "number" : 3,
+        "name" : "note",
+        "protoName" : "note",
+        "type" : "string",
+        "presence" : "OPTIONAL",
+        "nullability" : "NON_NULL",
+        "constraints" : {
+          "minItems" : null,
+          "maxItems" : null
+        },
+        "nullMarkerNumber" : null,
+        "nullMarkerProtoName" : null
+      }, {
+        "number" : 2,
+        "name" : "summary",
+        "protoName" : "summary",
+        "type" : "string",
+        "presence" : "REQUIRED",
+        "nullability" : "NON_NULL",
+        "constraints" : {
+          "minItems" : null,
+          "maxItems" : null
+        },
+        "nullMarkerNumber" : null,
+        "nullMarkerProtoName" : null
+      } ],
+      "target" : null,
+      "variants" : [ ],
+      "reservedNumbers" : [ ],
+      "reservedNames" : [ ],
+      "constraints" : {
+        "minLength" : null,
+        "maxLength" : null,
+        "pattern" : null,
+        "format" : null,
+        "minimum" : null,
+        "minimumExclusive" : null,
+        "maximum" : null,
+        "maximumExclusive" : null,
+        "allowedValues" : [ ]
+      },
+      "contributedIdentity" : null
+    },
+    "EmptyRequest" : {
+      "name" : "EmptyRequest",
+      "kind" : "record",
+      "fields" : [ {
+        "number" : 1,
+        "name" : "attributes",
+        "protoName" : "attributes",
+        "type" : "map",
+        "presence" : "REQUIRED",
+        "nullability" : "NON_NULL",
+        "constraints" : {
+          "minItems" : null,
+          "maxItems" : null
+        },
+        "nullMarkerNumber" : null,
+        "nullMarkerProtoName" : null
+      }, {
+        "number" : 2,
+        "name" : "summary",
+        "protoName" : "summary",
+        "type" : "string",
+        "presence" : "REQUIRED",
+        "nullability" : "NON_NULL",
+        "constraints" : {
+          "minItems" : null,
+          "maxItems" : null
+        },
+        "nullMarkerNumber" : null,
+        "nullMarkerProtoName" : null
+      } ],
+      "target" : null,
+      "variants" : [ ],
+      "reservedNumbers" : [ ],
+      "reservedNames" : [ ],
+      "constraints" : {
+        "minLength" : null,
+        "maxLength" : null,
+        "pattern" : null,
+        "format" : null,
+        "minimum" : null,
+        "minimumExclusive" : null,
+        "maximum" : null,
+        "maximumExclusive" : null,
+        "allowedValues" : [ ]
+      },
+      "contributedIdentity" : null
+    },
+    "BrokerResult" : {
+      "name" : "BrokerResult",
+      "kind" : "union",
+      "fields" : [ ],
+      "target" : null,
+      "variants" : [ {
+        "discriminator" : "accepted",
+        "payload" : "BrokerReceipt",
+        "protoName" : "accepted",
+        "number" : 1
+      }, {
+        "discriminator" : "empty_request",
+        "payload" : "EmptyRequest",
+        "protoName" : "empty_request",
+        "number" : 2
+      } ],
+      "reservedNumbers" : [ ],
+      "reservedNames" : [ ],
+      "constraints" : {
+        "minLength" : null,
+        "maxLength" : null,
+        "pattern" : null,
+        "format" : null,
+        "minimum" : null,
+        "minimumExclusive" : null,
+        "maximum" : null,
+        "maximumExclusive" : null,
+        "allowedValues" : [ ]
+      },
+      "contributedIdentity" : null
+    }
+  },
+  "steps" : [ {
+    "name" : "Unpack Broker Request",
+    "inputTypeName" : "BrokerRequest",
+    "outputTypeName" : "ByodS3Invocation"
+  }, {
+    "name" : "Parse Byod S3invocation",
+    "inputTypeName" : "ByodS3Invocation",
+    "outputTypeName" : "ParsedRequest"
+  }, {
+    "name" : "Guard Parsed Request",
+    "inputTypeName" : "ParsedRequest",
+    "outputTypeName" : "ParsedRequest"
+  }, {
+    "name" : "Project Parsed Request",
+    "inputTypeName" : "ParsedRequest",
+    "outputTypeName" : "PreparedReceipt"
+  }, {
+    "name" : "Route Prepared Receipt",
+    "inputTypeName" : "PreparedReceipt",
+    "outputTypeName" : "BrokerResult"
+  } ]
+}
