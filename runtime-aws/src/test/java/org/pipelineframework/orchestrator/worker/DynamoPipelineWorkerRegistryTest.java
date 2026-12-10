@@ -1,0 +1,153 @@
+package org.pipelineframework.orchestrator.worker;
+
+import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertFalse;
+import static org.mockito.ArgumentMatchers.any;
+import static org.mockito.Mockito.mock;
+import static org.mockito.Mockito.verify;
+import static org.mockito.Mockito.when;
+
+import java.nio.file.Files;
+import java.nio.file.Path;
+import java.time.Duration;
+import java.util.List;
+import java.util.Map;
+
+import org.junit.jupiter.api.Test;
+import org.mockito.ArgumentCaptor;
+import org.pipelineframework.orchestrator.PipelineOrchestratorConfig;
+import software.amazon.awssdk.services.dynamodb.DynamoDbClient;
+import software.amazon.awssdk.services.dynamodb.model.AttributeValue;
+import software.amazon.awssdk.services.dynamodb.model.PutItemRequest;
+import software.amazon.awssdk.services.dynamodb.model.PutItemResponse;
+import software.amazon.awssdk.services.dynamodb.model.QueryRequest;
+import software.amazon.awssdk.services.dynamodb.model.QueryResponse;
+
+class DynamoPipelineWorkerRegistryTest {
+
+    @Test
+    void dynamoRegistryAppendsRegistrationEventWithConditionalPut() {
+        DynamoDbClient client = mock(DynamoDbClient.class);
+        PipelineOrchestratorConfig config = dynamoConfig();
+        when(client.putItem(any(PutItemRequest.class))).thenReturn(PutItemResponse.builder().build());
+        when(client.query(any(QueryRequest.class))).thenReturn(QueryResponse.builder()
+            .items(List.of(eventItem("worker-1", "rest", "REGISTER", 1_000L)))
+            .build());
+        DynamoPipelineWorkerRegistry registry = new DynamoPipelineWorkerRegistry(client, config);
+
+        PipelineWorkerRecord record = registry.register(registration("worker-1", "rest", "sha256:release"), 1_000L)
+            .await().atMost(Duration.ofSeconds(2));
+
+        assertEquals("worker-1", record.workerId());
+        assertEquals(PipelineWorkerState.HEALTHY, record.state());
+        ArgumentCaptor<PutItemRequest> putCaptor = ArgumentCaptor.forClass(PutItemRequest.class);
+        verify(client).putItem(putCaptor.capture());
+        assertEquals("tpf_worker_registry", putCaptor.getValue().tableName());
+        assertEquals("attribute_not_exists(#pk) AND attribute_not_exists(#sk)", putCaptor.getValue().conditionExpression());
+    }
+
+    @Test
+    void dynamoRegistryResolvesLatestActivationStateFromEvents() {
+        DynamoDbClient client = mock(DynamoDbClient.class);
+        PipelineOrchestratorConfig config = dynamoConfig();
+        when(client.query(any(QueryRequest.class))).thenReturn(QueryResponse.builder()
+            .items(List.of(
+                eventItem("worker-1", "grpc", "REGISTER", 1_000L),
+                eventItem("worker-1", "grpc", "HEARTBEAT", 2_000L),
+                eventItem("worker-1", "grpc", "DRAIN", 3_000L)))
+            .build());
+        DynamoPipelineWorkerRegistry registry = new DynamoPipelineWorkerRegistry(client, config);
+
+        List<PipelineWorkerRecord> records = registry.list(
+                "tenant-1",
+                "org.example.restaurant",
+                4_000L,
+                Duration.ofSeconds(10))
+            .await().atMost(Duration.ofSeconds(2));
+
+        assertEquals(1, records.size());
+        assertEquals(PipelineWorkerState.DRAINING, records.get(0).state());
+        assertEquals(2_000L, records.get(0).lastHeartbeatAtEpochMs());
+        assertEquals(3_000L, records.get(0).drainingSinceEpochMs());
+    }
+
+    @Test
+    void dynamoRegistryImplementationIsAppendOnlyAndAvoidsNullReturns() throws Exception {
+        String content = Files.readString(Path.of(
+            "src/main/java/org/pipelineframework/orchestrator/worker/DynamoPipelineWorkerRegistry.java"));
+
+        assertFalse(content.contains("UpdateItemRequest"));
+        assertFalse(content.contains(".updateItem("));
+        assertFalse(content.contains("return null"));
+    }
+
+    @Test
+    void dynamoReregistrationAndHeartbeatRetainDrainLikeMemory() {
+        DynamoDbClient client = mock(DynamoDbClient.class);
+        when(client.query(any(QueryRequest.class))).thenReturn(QueryResponse.builder().items(List.of(
+            eventItem("worker-1", "rest", "REGISTER", 1_000L),
+            eventItem("worker-1", "rest", "DRAIN", 2_000L),
+            eventItem("worker-1", "rest", "REGISTER", 3_000L),
+            eventItem("worker-1", "rest", "HEARTBEAT", 4_000L))).build());
+        var record = new DynamoPipelineWorkerRegistry(client, dynamoConfig())
+            .list("tenant-1", "org.example.restaurant", 5_000L, Duration.ofSeconds(10))
+            .await().indefinitely().getFirst();
+        assertEquals(PipelineWorkerState.DRAINING, record.state());
+        assertEquals(2_000L, record.drainingSinceEpochMs());
+        assertEquals(4_000L, record.lastHeartbeatAtEpochMs());
+    }
+
+    private static PipelineWorkerRegistration registration(
+        String workerId,
+        String protocol,
+        String releaseVersion) {
+        return new PipelineWorkerRegistration(
+            "tenant-1",
+            "org.example.restaurant",
+            "sha256:contract",
+            releaseVersion,
+            workerId,
+            protocol,
+            "http://localhost",
+            "restaurant-artifact",
+            "sha256:artifact");
+    }
+
+    private static Map<String, AttributeValue> eventItem(
+        String workerId,
+        String protocol,
+        String eventType,
+        long eventAt) {
+        return Map.ofEntries(
+            Map.entry("registry_key", avS("tenant-1#org.example.restaurant")),
+            Map.entry("registry_sort", avS("worker:" + workerId + ":" + String.format("%019d", eventAt) + ":" + eventType)),
+            Map.entry("record_type", avS("worker_event")),
+            Map.entry("event_type", avS(eventType)),
+            Map.entry("tenant_id", avS("tenant-1")),
+            Map.entry("pipeline_id", avS("org.example.restaurant")),
+            Map.entry("contract_version", avS("sha256:contract")),
+            Map.entry("release_version", avS("sha256:release")),
+            Map.entry("worker_id", avS(workerId)),
+            Map.entry("protocol", avS(protocol)),
+            Map.entry("endpoint", avS("http://localhost")),
+            Map.entry("artifact_id", avS("restaurant-artifact")),
+            Map.entry("artifact_digest", avS("sha256:artifact")),
+            Map.entry("event_at_epoch_ms", avN(eventAt)));
+    }
+
+    private static AttributeValue avS(String value) {
+        return AttributeValue.builder().s(value).build();
+    }
+
+    private static AttributeValue avN(long value) {
+        return AttributeValue.builder().n(Long.toString(value)).build();
+    }
+
+    private static PipelineOrchestratorConfig dynamoConfig() {
+        PipelineOrchestratorConfig config = mock(PipelineOrchestratorConfig.class);
+        PipelineOrchestratorConfig.DynamoConfig dynamo = mock(PipelineOrchestratorConfig.DynamoConfig.class);
+        when(config.dynamo()).thenReturn(dynamo);
+        when(dynamo.workerTable()).thenReturn("tpf_worker_registry");
+        return config;
+    }
+}

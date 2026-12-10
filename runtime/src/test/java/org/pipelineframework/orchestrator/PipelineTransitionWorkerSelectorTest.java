@@ -20,7 +20,7 @@ class PipelineTransitionWorkerSelectorTest {
     private PipelineOrchestratorConfig.ControlPlaneConfig controlPlaneConfig;
     private RestPipelineTransitionWorker restWorker;
     private GrpcPipelineTransitionWorker grpcWorker;
-    private SqsPipelineTransitionWorker sqsWorker;
+    private PipelineTransitionWorker sqsWorker;
     private PipelineTransitionWorker localWorker;
 
     @BeforeEach
@@ -33,7 +33,8 @@ class PipelineTransitionWorkerSelectorTest {
         controlPlaneConfig = mock(PipelineOrchestratorConfig.ControlPlaneConfig.class);
         restWorker = mock(RestPipelineTransitionWorker.class);
         grpcWorker = mock(GrpcPipelineTransitionWorker.class);
-        sqsWorker = mock(SqsPipelineTransitionWorker.class);
+        sqsWorker = mock(PipelineTransitionWorker.class);
+        when(sqsWorker.providerName()).thenReturn("sqs");
         localWorker = command -> Uni.createFrom().item(TransitionResultEnvelope.completed(
             new JsonTransitionPayloadCodec(),
             java.util.List.of()));
@@ -124,6 +125,18 @@ class PipelineTransitionWorkerSelectorTest {
         PipelineTransitionWorker selected = selector.select(localWorker);
 
         assertSame(sqsWorker, selected);
+    }
+
+    @Test
+    void rejectsSqsWorkerTargetWhenAwsRuntimeExtensionIsAbsent() {
+        selector.sqsWorker = null;
+        when(restConfig.isEnabled()).thenReturn(false);
+        when(grpcConfig.isEnabled()).thenReturn(false);
+        when(sqsConfig.isEnabled()).thenReturn(true);
+
+        IllegalStateException error = assertThrows(IllegalStateException.class, () -> selector.select(localWorker));
+
+        assertTrue(error.getMessage().contains("pipelineframework-runtime-aws"));
     }
 
     @Test

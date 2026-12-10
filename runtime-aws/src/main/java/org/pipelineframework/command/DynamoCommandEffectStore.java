@@ -11,6 +11,7 @@ import java.util.function.Supplier;
 import jakarta.enterprise.context.ApplicationScoped;
 import jakarta.inject.Inject;
 import org.pipelineframework.connector.CommandRecoveryBinding;
+import org.pipelineframework.orchestrator.DurableStoreMetadata;
 
 import io.quarkus.arc.properties.IfBuildProperty;
 import io.smallrye.mutiny.Uni;
@@ -32,7 +33,7 @@ import software.amazon.awssdk.services.dynamodb.model.QueryRequest;
  */
 @ApplicationScoped
 @IfBuildProperty(name = "pipeline.command.effect-store.provider", stringValue = "dynamo")
-public class DynamoCommandEffectStore implements CommandEffectStore {
+public class DynamoCommandEffectStore implements CommandEffectStore, DurableStoreMetadata {
     public static final String COMMAND_KEY = "command_key";
     public static final String REVISION = "revision";
     public static final String RECORD_JSON = "record_json";
@@ -79,7 +80,13 @@ public class DynamoCommandEffectStore implements CommandEffectStore {
         return true;
     }
 
+    @Override
+    public String providerName() {
+        return "dynamo";
+    }
+
     /** Returns the table bound to this store instance. */
+    @Override
     public String tableName() {
         return tableName;
     }
