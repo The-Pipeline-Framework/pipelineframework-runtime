@@ -1,23 +1,32 @@
+/*
+ * Copyright (c) 2023-2026 Mariano Barcia
+ *
+ * Licensed under the Apache License, Version 2.0 (the "License");
+ * you may not use this file except in compliance with the License.
+ * You may obtain a copy of the License at
+ *
+ *     http://www.apache.org/licenses/LICENSE-2.0
+ *
+ * Unless required by applicable law or agreed to in writing, software
+ * distributed under the License is distributed on an "AS IS" BASIS,
+ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+ * See the License for the specific language governing permissions and
+ * limitations under the License.
+ */
+
 package org.pipelineframework.plugin.persistence;
 
 /**
- * Shared persistence plugin constants.
+ * Shared persistence plugin constants (ADR-0100 ORM-free SQL snapshot persistence).
  */
 public final class PersistenceConstants {
-    public static final String SESSION_ON_DEMAND_KEY = "hibernate.reactive.panache.sessionOnDemand";
-    public static final String VTHREAD_PROVIDER_CLASS =
-        "org.pipelineframework.plugin.persistence.provider.VThreadPersistenceProvider";
-    public static final String REACTIVE_PROVIDER_CLASS =
-        "org.pipelineframework.plugin.persistence.provider.ReactivePanachePersistenceProvider";
-    public static final String STATELESS_REACTIVE_PROVIDER_CLASS =
-        "org.pipelineframework.plugin.persistence.provider.StatelessReactivePersistenceProvider";
-    public static final String VTHREAD_PROVIDER_SIMPLE = "VThreadPersistenceProvider";
-    public static final String REACTIVE_PROVIDER_SIMPLE = "ReactivePanachePersistenceProvider";
-    public static final String STATELESS_REACTIVE_PROVIDER_SIMPLE = "StatelessReactivePersistenceProvider";
+    public static final String REACTIVE_SQL_PROVIDER_CLASS =
+        "org.pipelineframework.plugin.persistence.provider.ReactiveSqlPersistenceProvider";
+    public static final String REACTIVE_SQL_PROVIDER_SIMPLE = "ReactiveSqlPersistenceProvider";
+    public static final String JDBC_SQL_PROVIDER_CLASS =
+        "org.pipelineframework.plugin.persistence.provider.JdbcSqlPersistenceProvider";
+    public static final String JDBC_SQL_PROVIDER_SIMPLE = "JdbcSqlPersistenceProvider";
 
-    /**
-     * Prevents instantiation of this utility class.
-     */
     private PersistenceConstants() {
     }
 }

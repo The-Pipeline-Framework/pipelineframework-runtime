@@ -134,6 +134,29 @@ public class PersistenceManager {
         return Uni.createFrom().item(entity);
     }
 
+    /**
+     * Persist an entity while ignoring duplicate primary-key conflicts when supported natively by the
+     * resolved provider.
+     *
+     * @param <T> entity type
+     * @param entity entity to persist
+     * @return persisted entity
+     */
+    public <T> Uni<T> persistIgnore(T entity) {
+        if (entity == null) {
+            LOG.debug("Entity is null, returning empty Uni");
+            return Uni.createFrom().nullItem();
+        }
+        PersistenceProvider<?> provider = resolveProvider(entity);
+        if (provider != null) {
+            @SuppressWarnings("unchecked")
+            PersistenceProvider<T> p = (PersistenceProvider<T>) provider;
+            return p.persistIgnore(entity);
+        }
+        LOG.warnf("No persistence provider found for %s", entity.getClass().getName());
+        return Uni.createFrom().item(entity);
+    }
+
     boolean hasProviders() {
         return providers != null && !providers.isEmpty();
     }
@@ -142,6 +165,42 @@ public class PersistenceManager {
         if (hasConfiguredProvider()) {
             resolveConfiguredProvider(configuredProviderClass().get().trim());
         }
+    }
+
+    /**
+     * Indicates whether the active persistence provider supports native primary-key-targeted
+     * duplicate-key ignore semantics.
+     *
+     * @return {@code true} when the active provider supports native ignore
+     */
+    public boolean supportsNativeIgnore() {
+        if (providers == null || providers.isEmpty()) {
+            return false;
+        }
+        if (hasConfiguredProvider()) {
+            return resolveConfiguredProvider(configuredProviderClass().get().trim()).supportsNativeIgnore();
+        }
+        List<PersistenceProvider<?>> defaultCandidates = defaultEligibleProviders();
+        return !defaultCandidates.isEmpty()
+            && defaultCandidates.stream().allMatch(PersistenceProvider::supportsNativeIgnore);
+    }
+
+    /**
+     * Indicates whether the active persistence provider supports native single-round-trip upsert
+     * semantics.
+     *
+     * @return {@code true} when the active provider supports native upsert
+     */
+    public boolean supportsNativeUpsert() {
+        if (providers == null || providers.isEmpty()) {
+            return false;
+        }
+        if (hasConfiguredProvider()) {
+            return resolveConfiguredProvider(configuredProviderClass().get().trim()).supportsNativeUpsert();
+        }
+        List<PersistenceProvider<?>> defaultCandidates = defaultEligibleProviders();
+        return !defaultCandidates.isEmpty()
+            && defaultCandidates.stream().allMatch(PersistenceProvider::supportsNativeUpsert);
     }
 
     /**
@@ -271,6 +330,37 @@ public class PersistenceManager {
             return typed.persistOrUpdateBatch(batch);
         }
         return persistSequentiallyTrackingProgress(batch, true);
+    }
+
+    /**
+     * Persist a batch of entities while ignoring duplicate primary-key conflicts in a single
+     * transaction when supported natively by the resolved provider.
+     *
+     * @param <T> entity type
+     * @param entities non-null list of entities to persist
+     * @return unmodifiable list of entities in input order
+     */
+    public <T> Uni<List<T>> persistBatchIgnore(List<T> entities) {
+        if (entities == null) {
+            return Uni.createFrom().failure(new IllegalArgumentException("Cannot persist a null entity batch"));
+        }
+        if (entities.isEmpty()) {
+            return Uni.createFrom().item(List.of());
+        }
+        List<T> batch;
+        try {
+            batch = List.copyOf(entities);
+        } catch (NullPointerException e) {
+            return Uni.createFrom().failure(new IllegalArgumentException("Cannot persist a batch containing null entities", e));
+        }
+        Optional<PersistenceProvider<?>> resolved = resolveBatchProvider(batch);
+        if (resolved.isPresent()) {
+            PersistenceProvider<?> provider = resolved.get();
+            @SuppressWarnings("unchecked")
+            PersistenceProvider<T> typed = (PersistenceProvider<T>) provider;
+            return typed.persistBatchIgnore(batch);
+        }
+        return persistSequentiallyTrackingProgress(batch, false);
     }
 
     private <T> Uni<List<T>> persistSequentiallyTrackingProgress(List<T> batch, boolean upsert) {
@@ -435,15 +525,23 @@ public class PersistenceManager {
     }
 
     private List<PersistenceProvider<?>> defaultEligibleProviders() {
+        // Prefer ReactiveSqlPersistenceProvider over JdbcSqlPersistenceProvider when both are present.
         return providers.stream()
-            .filter(provider -> !isOptInOnlyProvider(provider))
+            .sorted((a, b) -> Integer.compare(providerPriority(a), providerPriority(b)))
             .toList();
     }
 
-    private boolean isOptInOnlyProvider(PersistenceProvider<?> provider) {
+    private int providerPriority(PersistenceProvider<?> provider) {
         String className = providerClassName(provider);
-        return className.equals(PersistenceConstants.REACTIVE_PROVIDER_CLASS)
-            || className.equals(PersistenceConstants.REACTIVE_PROVIDER_CLASS + "_Subclass");
+        if (className.equals(PersistenceConstants.REACTIVE_SQL_PROVIDER_CLASS)
+            || className.equals(PersistenceConstants.REACTIVE_SQL_PROVIDER_CLASS + "_Subclass")) {
+            return 0;
+        }
+        if (className.equals(PersistenceConstants.JDBC_SQL_PROVIDER_CLASS)
+            || className.equals(PersistenceConstants.JDBC_SQL_PROVIDER_CLASS + "_Subclass")) {
+            return 2;
+        }
+        return 1;
     }
 
     /**
