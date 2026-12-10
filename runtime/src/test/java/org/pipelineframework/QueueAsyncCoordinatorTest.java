@@ -51,7 +51,7 @@ import org.pipelineframework.orchestrator.TransitionWorkerExecutionMode;
 import org.pipelineframework.orchestrator.TransitionResultEnvelope;
 import org.pipelineframework.orchestrator.TransitionWorkerOutcome;
 import org.pipelineframework.orchestrator.WorkDispatcher;
-import org.pipelineframework.orchestrator.DynamoExecutionStateStore;
+import org.pipelineframework.orchestrator.DurableStoreMetadata;
 import org.pipelineframework.orchestrator.controlplane.BoundaryUnitStatus;
 import org.pipelineframework.orchestrator.controlplane.ControlPlaneProjection;
 import org.pipelineframework.orchestrator.controlplane.InMemoryControlPlaneJournal;
@@ -74,10 +74,8 @@ import org.pipelineframework.awaitable.AwaitUnitOccurrence;
 import org.pipelineframework.awaitable.AwaitUnitStatus;
 import org.pipelineframework.checkpoint.CheckpointPublicationService;
 import org.pipelineframework.command.CommandEffectStore;
-import org.pipelineframework.command.DynamoCommandEffectStore;
 import org.pipelineframework.invocation.PipelineInvocationRuntime;
 import org.pipelineframework.objectpublish.ObjectPublishCompletionService;
-import org.pipelineframework.query.DynamoQueryCaptureStore;
 import org.pipelineframework.query.QueryCaptureStore;
 import org.pipelineframework.telemetry.AwaitReplayLifecycleEvent;
 import org.pipelineframework.telemetry.PipelineTelemetry;
@@ -251,14 +249,15 @@ class QueueAsyncCoordinatorTest {
         when(releaseRegistry.get("other-tenant", "pipeline", "release")).thenReturn(Uni.createFrom().item(Optional.of(release)));
         coordinator.commandEffectStores = commandStores;
         coordinator.queryCaptureStores = queryStores;
-        var command = mock(DynamoCommandEffectStore.class);
-        var query = mock(DynamoQueryCaptureStore.class);
+        var command = mock(CommandEffectStore.class, org.mockito.Mockito.withSettings().extraInterfaces(DurableStoreMetadata.class));
+        var query = mock(QueryCaptureStore.class, org.mockito.Mockito.withSettings().extraInterfaces(DurableStoreMetadata.class));
         when(commandStores.iterator()).thenAnswer(call -> List.<CommandEffectStore>of(command).iterator());
         when(command.supportsRecovery()).thenReturn(true);
-        when(command.tableName()).thenReturn("effect-table");
+        when(((DurableStoreMetadata) command).providerName()).thenReturn("dynamo");
+        when(((DurableStoreMetadata) command).tableName()).thenReturn("effect-table");
         when(queryStores.iterator()).thenAnswer(call -> List.<QueryCaptureStore>of(query).iterator());
         when(query.providerName()).thenReturn("dynamo");
-        when(query.tableName()).thenReturn("capture-table");
+        when(((DurableStoreMetadata) query).tableName()).thenReturn("capture-table");
 
         var identity = coordinator.runtimeIdentity("tenant", 1).await().indefinitely();
         assertTrue(identity.ready());
@@ -558,7 +557,11 @@ class QueueAsyncCoordinatorTest {
         when(orchestratorConfig.dlqProvider()).thenReturn("log");
         when(orchestratorConfig.strictStartup()).thenReturn(true);
 
-        when(executionStateStores.stream()).thenReturn(Stream.of(new DynamoExecutionStateStore()));
+        ExecutionStateStore unconfiguredStore = mock(ExecutionStateStore.class);
+        when(unconfiguredStore.providerName()).thenReturn("dynamo");
+        when(unconfiguredStore.supportsLeaseRenewal()).thenReturn(true);
+        when(unconfiguredStore.startupValidationError()).thenReturn(Optional.of("table name is required"));
+        when(executionStateStores.stream()).thenReturn(Stream.of(unconfiguredStore));
         when(workDispatchers.stream()).thenReturn(Stream.of(new EventWorkDispatcher()));
         when(deadLetterPublishers.stream()).thenReturn(Stream.of(new LoggingDeadLetterPublisher()));
 
@@ -2412,11 +2415,15 @@ class QueueAsyncCoordinatorTest {
             assertFalse(observation.commandEffectStoreRecoverySupported());
             assertEquals("", observation.queryCaptureStoreProvider());
             assertEquals("", observation.queryCaptureStoreTable());
-            var selected = new org.pipelineframework.command.DynamoCommandEffectStore(
-                mock(software.amazon.awssdk.services.dynamodb.DynamoDbClient.class), "observed-effects");
+            var selected = mock(CommandEffectStore.class, org.mockito.Mockito.withSettings().extraInterfaces(DurableStoreMetadata.class));
+            when(selected.supportsRecovery()).thenReturn(true);
+            when(((DurableStoreMetadata) selected).providerName()).thenReturn("dynamo");
+            when(((DurableStoreMetadata) selected).tableName()).thenReturn("observed-effects");
             when(commandStores.iterator()).thenAnswer(call -> List.<CommandEffectStore>of(selected).iterator());
-            var queryStore = new org.pipelineframework.query.DynamoQueryCaptureStore(
-                mock(software.amazon.awssdk.services.dynamodb.DynamoDbClient.class), "observed-captures");
+            var queryStore = mock(QueryCaptureStore.class, org.mockito.Mockito.withSettings().extraInterfaces(DurableStoreMetadata.class));
+            when(queryStore.providerName()).thenReturn("dynamo");
+            when(((DurableStoreMetadata) queryStore).providerName()).thenReturn("dynamo");
+            when(((DurableStoreMetadata) queryStore).tableName()).thenReturn("observed-captures");
             when(queryStores.iterator()).thenAnswer(call -> List.<QueryCaptureStore>of(queryStore).iterator());
             var durable = coordinator.runtimeIdentity("tenant-1", 1).await().indefinitely();
             assertEquals("dynamo", durable.commandEffectStoreProvider());

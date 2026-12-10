@@ -40,10 +40,6 @@ import org.mockito.ArgumentCaptor;
 import org.pipelineframework.config.StepConfig;
 import org.pipelineframework.step.NonRetryableException;
 import org.pipelineframework.type.CanonicalTypeCatalogue;
-import software.amazon.awssdk.services.dynamodb.DynamoDbClient;
-import software.amazon.awssdk.services.dynamodb.model.ConditionalCheckFailedException;
-import software.amazon.awssdk.services.dynamodb.model.PutItemRequest;
-import software.amazon.awssdk.services.dynamodb.model.PutItemResponse;
 
 /**
  * Unit tests for {@link CanonicalFunctionHostStep} (1:1), {@link CanonicalFunctionHostOneToManyStep} (1:N),
@@ -334,36 +330,6 @@ class CanonicalFunctionHostStepTest {
         TransitionWorkerFailureException authErr = assertThrows(TransitionWorkerFailureException.class,
             () -> authFailStep.applyReduce(Multi.createFrom().item(invoicePayload("a", 100))).await().atMost(TIMEOUT));
         assertInstanceOf(NonRetryableException.class, authErr.getCause());
-    }
-
-    @Test
-    void dynamoDispatchIntentStoreUsesConditionalPutItemOnly() {
-        DynamoDbClient mockDynamo = mock(DynamoDbClient.class);
-        when(mockDynamo.putItem(any(PutItemRequest.class)))
-            .thenReturn(PutItemResponse.builder().build())
-            .thenThrow(ConditionalCheckFailedException.builder().message("exists").build())
-            .thenReturn(PutItemResponse.builder().build());
-
-        var store = new DynamoForeignDispatchIntentStore(mockDynamo, "tpf-dispatch-intents");
-        var intent = new ForeignDispatchIntent(
-            "tenant-1", "exec-1", 1L, 0, "exec-1:0:0", 0, "approveInvoice",
-            "https://worker.internal/tpf/functions/approveInvoice", "abc123", 1000L);
-
-        assertEquals(ForeignDispatchIntentStore.ReservationOutcome.RESERVED, store.reserve(intent));
-        assertEquals(ForeignDispatchIntentStore.ReservationOutcome.ALREADY_DISPATCHED_UNCERTAIN, store.reserve(intent));
-        store.recordSettlement(intent, ForeignDispatchIntentStore.SettlementStatus.VALIDATED_SUCCEEDED, 2000L);
-
-        ArgumentCaptor<PutItemRequest> captor = ArgumentCaptor.forClass(PutItemRequest.class);
-        verify(mockDynamo, times(3)).putItem(captor.capture());
-        List<PutItemRequest> requests = captor.getAllValues();
-        for (PutItemRequest req : requests) {
-            assertEquals("tpf-dispatch-intents", req.tableName());
-            assertEquals("attribute_not_exists(#pk) AND attribute_not_exists(#sk)", req.conditionExpression());
-        }
-        assertEquals("RESERVE", requests.get(0).item().get("sk").s());
-        assertEquals("SETTLE", requests.get(2).item().get("sk").s());
-        assertEquals("VALIDATED_SUCCEEDED", requests.get(2).item().get("settlementStatus").s());
-        assertFalse(requests.get(0).item().containsKey("sharedSecret"));
     }
 
     private CanonicalFunctionHostStep unaryStep(

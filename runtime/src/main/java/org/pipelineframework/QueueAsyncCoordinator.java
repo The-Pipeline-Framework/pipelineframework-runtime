@@ -64,9 +64,8 @@ import org.pipelineframework.orchestrator.dto.ExecutionStatusDto;
 import org.pipelineframework.orchestrator.dto.RunAsyncAcceptedDto;
 import org.pipelineframework.objectpublish.ObjectPublishCompletionService;
 import org.pipelineframework.command.CommandEffectStore;
-import org.pipelineframework.command.DynamoCommandEffectStore;
 import org.pipelineframework.command.InMemoryCommandEffectStore;
-import org.pipelineframework.query.DynamoQueryCaptureStore;
+import org.pipelineframework.orchestrator.DurableStoreMetadata;
 import org.pipelineframework.query.QueryCaptureStore;
 
 /**
@@ -161,11 +160,10 @@ class QueueAsyncCoordinator {
     if (!ensureQueueModeReady()) {
       throw queueModeDisabledException();
     }
-    if (!(executionStateStore instanceof org.pipelineframework.orchestrator.InMemoryExecutionStateStore)
-        && !(executionStateStore instanceof org.pipelineframework.orchestrator.DynamoExecutionStateStore)) {
+    if (!(executionStateStore instanceof org.pipelineframework.orchestrator.NativeExecutionAdmissionStore nativeStore)) {
       throw new UnsupportedOperationException("Strict native execution admission is unsupported by this state provider");
     }
-    return (org.pipelineframework.orchestrator.NativeExecutionAdmissionStore) executionStateStore;
+    return nativeStore;
   }
 
   Uni<org.pipelineframework.orchestrator.ExecutionAdmissionResult> admitExecution(
@@ -519,13 +517,14 @@ class QueueAsyncCoordinator {
         }
         var commandStore = observationStore(commandEffectStores, "CommandEffectStore");
         var queryStore = observationStore(queryCaptureStores, "QueryCaptureStore");
-        var commandDynamo = commandStore instanceof DynamoCommandEffectStore store ? store : null;
-        var queryDynamo = queryStore instanceof DynamoQueryCaptureStore store ? store : null;
+        var commandMetadata = commandStore instanceof DurableStoreMetadata metadata ? metadata : null;
+        var queryMetadata = queryStore instanceof DurableStoreMetadata metadata ? metadata : null;
+        String commandProvider = commandMetadata != null ? commandMetadata.providerName()
+            : commandStore instanceof InMemoryCommandEffectStore ? "memory" : "";
         return new PipelineRuntimeIdentityObservation(compiled.pipelineId(), compiled.contractVersion(),
-            expectedRelease, true, loadedStepCount, compiled,
-            commandDynamo != null ? "dynamo" : commandStore instanceof InMemoryCommandEffectStore ? "memory" : "",
-            commandStore != null && commandStore.supportsRecovery(), commandDynamo == null ? "" : commandDynamo.tableName(),
-            queryStore == null ? "" : queryStore.providerName(), queryDynamo == null ? "" : queryDynamo.tableName());
+            expectedRelease, true, loadedStepCount, compiled, commandProvider,
+            commandStore != null && commandStore.supportsRecovery(), commandMetadata == null ? "" : commandMetadata.tableName(),
+            queryStore == null ? "" : queryStore.providerName(), queryMetadata == null ? "" : queryMetadata.tableName());
       });
     });
   }

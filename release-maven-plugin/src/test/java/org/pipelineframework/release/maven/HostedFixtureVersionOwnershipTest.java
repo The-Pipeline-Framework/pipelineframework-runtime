@@ -23,6 +23,7 @@ class HostedFixtureVersionOwnershipTest {
             "pipelineframework-runtime-core", "@tpf.contracts.version@",
             "pipelineframework-compiler", "@tpf.compiler.version@",
             "pipelineframework", "@project.version@",
+            "pipelineframework-runtime-aws", "@project.version@",
             "pipelineframework-aws-durable-coordination-host", "@project.version@",
             "pipelineframework-release-maven-plugin", "@project.version@");
         var seen = new HashSet<String>();

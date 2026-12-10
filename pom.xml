@@ -92,6 +92,9 @@
         <module>spring-host-starter</module>
         <module>runtime</module>
         <module>deployment</module>
+        <module>runtime-aws</module>
+        <module>runtime-aws-deployment</module>
+        <module>runtime-kafka</module>
         <module>tpf-release-resolver</module>
         <module>release-producer</module>
         <module>release-maven-plugin</module>
