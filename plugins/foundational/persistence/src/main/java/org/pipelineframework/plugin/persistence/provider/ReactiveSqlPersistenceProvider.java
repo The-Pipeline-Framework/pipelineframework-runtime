@@ -16,9 +16,7 @@
 
 package org.pipelineframework.plugin.persistence.provider;
 
-import java.util.ArrayList;
 import java.util.List;
-import java.util.Objects;
 import java.util.Optional;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.ConcurrentMap;
@@ -26,26 +24,20 @@ import jakarta.enterprise.context.ApplicationScoped;
 import jakarta.enterprise.inject.Instance;
 import jakarta.inject.Inject;
 
-import io.quarkus.arc.ClientProxy;
-import io.quarkus.arc.InactiveBeanException;
 import io.quarkus.arc.Unremovable;
 import io.smallrye.mutiny.Uni;
-import io.vertx.mutiny.sqlclient.Pool;
-import io.vertx.mutiny.sqlclient.Tuple;
 import org.pipelineframework.annotation.ParallelismHint;
 import org.pipelineframework.parallelism.OrderingRequirement;
 import org.pipelineframework.parallelism.ThreadSafety;
 import org.pipelineframework.persistence.PersistenceProvider;
 import org.pipelineframework.persistence.sql.SnapshotSqlAdapter;
-import org.pipelineframework.persistence.sql.SqlColumnType;
 import org.pipelineframework.persistence.sql.SqlDialect;
 import org.pipelineframework.persistence.sql.SqlDialects;
-import org.pipelineframework.persistence.sql.SqlParameterSink;
 import org.pipelineframework.persistence.sql.SqlTableSpec;
 import org.pipelineframework.plugin.persistence.PersistenceConfig;
 
 /**
- * Default zero-ORM reactive SQL {@link PersistenceProvider} backed by Vert.x Mutiny {@link Pool}
+ * Default zero-ORM reactive SQL {@link PersistenceProvider} backed by Vert.x Mutiny SQL Pool
  * and compile-time-generated {@link SnapshotSqlAdapter} beans (ADR-0100).
  */
 @ApplicationScoped
@@ -60,8 +52,7 @@ public class ReactiveSqlPersistenceProvider implements PersistenceProvider<Objec
     ) {
     }
 
-    @Inject
-    Instance<Pool> poolInstance;
+    private Object poolInstanceOverride;
 
     @Inject
     SnapshotSqlAdapterRegistry adapterRegistry;
@@ -75,11 +66,11 @@ public class ReactiveSqlPersistenceProvider implements PersistenceProvider<Objec
     }
 
     ReactiveSqlPersistenceProvider(
-        Instance<Pool> poolInstance,
+        Instance<?> poolInstance,
         SnapshotSqlAdapterRegistry adapterRegistry,
         PersistenceConfig config
     ) {
-        this.poolInstance = poolInstance;
+        this.poolInstanceOverride = poolInstance;
         this.adapterRegistry = adapterRegistry;
         this.config = config;
     }
@@ -92,7 +83,7 @@ public class ReactiveSqlPersistenceProvider implements PersistenceProvider<Objec
     @Override
     public boolean supports(Object entity) {
         return entity != null
-            && isPoolAvailable()
+            && VertxSqlPoolSupport.isPoolAvailable(poolInstanceOverride)
             && adapterRegistry != null
             && adapterRegistry.findFor(entity).isPresent();
     }
@@ -164,11 +155,9 @@ public class ReactiveSqlPersistenceProvider implements PersistenceProvider<Objec
 
     private Uni<Object> executeSingle(Object entity, WriteMode mode) {
         return Uni.createFrom().deferred(() -> {
-            Pool pool = requirePool();
             SnapshotSqlAdapter<Object> adapter = requireAdapter(entity);
             String sql = selectSql(adapter.tableSpec(), mode);
-            Tuple tuple = bindTuple(adapter, entity);
-            return pool.withTransaction(conn -> conn.preparedQuery(sql).execute(tuple).replaceWith(entity));
+            return VertxSqlPoolSupport.executeSingle(poolInstanceOverride, adapter, sql, entity);
         });
     }
 
@@ -190,7 +179,6 @@ public class ReactiveSqlPersistenceProvider implements PersistenceProvider<Objec
             return executeSingle(batch.getFirst(), mode).onItem().transform(List::of);
         }
         return Uni.createFrom().deferred(() -> {
-            Pool pool = requirePool();
             SnapshotSqlAdapter<Object> firstAdapter = requireAdapter(batch.getFirst());
             for (int i = 1; i < batch.size(); i++) {
                 SnapshotSqlAdapter<Object> next = requireAdapter(batch.get(i));
@@ -201,11 +189,7 @@ public class ReactiveSqlPersistenceProvider implements PersistenceProvider<Objec
                 }
             }
             String sql = selectSql(firstAdapter.tableSpec(), mode);
-            List<Tuple> tuples = new ArrayList<>(batch.size());
-            for (Object item : batch) {
-                tuples.add(bindTuple(firstAdapter, item));
-            }
-            return pool.withTransaction(conn -> conn.preparedQuery(sql).executeBatch(tuples).replaceWith(batch));
+            return VertxSqlPoolSupport.executeBatch(poolInstanceOverride, firstAdapter, sql, batch);
         });
     }
 
@@ -232,60 +216,10 @@ public class ReactiveSqlPersistenceProvider implements PersistenceProvider<Objec
         return SqlDialects.forName(name);
     }
 
-    private boolean isPoolAvailable() {
-        if (poolInstance == null || !poolInstance.isResolvable()) {
-            return false;
-        }
-        try {
-            Pool pool = poolInstance.get();
-            if (pool == null) {
-                return false;
-            }
-            // Trigger active-bean resolution on Quarkus ClientProxy without issuing database I/O.
-            ClientProxy.unwrap(pool);
-            return true;
-        } catch (InactiveBeanException | IllegalStateException e) {
-            return false;
-        }
-    }
-
-    private Pool requirePool() {
-        if (!isPoolAvailable()) {
-            throw new IllegalStateException(
-                "No reactive Vert.x SQL Pool available for ReactiveSqlPersistenceProvider. "
-                    + "Configure quarkus.datasource.reactive.url or select JdbcSqlPersistenceProvider.");
-        }
-        return poolInstance.get();
-    }
-
     private SnapshotSqlAdapter<Object> requireAdapter(Object entity) {
         if (adapterRegistry == null) {
             throw new IllegalStateException("SnapshotSqlAdapterRegistry is not available");
         }
         return adapterRegistry.requireFor(entity);
-    }
-
-    private static Tuple bindTuple(SnapshotSqlAdapter<Object> adapter, Object entity) {
-        Tuple tuple = Tuple.tuple();
-        adapter.bind(entity, new VertxTupleParameterSink(tuple));
-        return tuple;
-    }
-
-    private static final class VertxTupleParameterSink implements SqlParameterSink {
-        private final Tuple tuple;
-
-        private VertxTupleParameterSink(Tuple tuple) {
-            this.tuple = Objects.requireNonNull(tuple, "tuple must not be null");
-        }
-
-        @Override
-        public void addValue(Object value, SqlColumnType sqlType) {
-            tuple.addValue(value);
-        }
-
-        @Override
-        public void addNull(SqlColumnType sqlType) {
-            tuple.addValue(null);
-        }
     }
 }

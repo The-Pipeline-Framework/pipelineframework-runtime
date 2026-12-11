@@ -19,7 +19,6 @@ package org.pipelineframework.plugin.persistence.provider;
 import java.sql.Connection;
 import java.sql.SQLException;
 import java.sql.Statement;
-import java.time.Duration;
 import java.util.List;
 import javax.sql.DataSource;
 import jakarta.annotation.Priority;
@@ -33,7 +32,6 @@ import io.quarkus.arc.ClientProxy;
 import io.quarkus.arc.InactiveBeanException;
 import io.quarkus.arc.Unremovable;
 import io.quarkus.runtime.StartupEvent;
-import io.vertx.mutiny.sqlclient.Pool;
 import org.jboss.logging.Logger;
 import org.pipelineframework.persistence.sql.SnapshotSqlAdapter;
 import org.pipelineframework.persistence.sql.SqlDialect;
@@ -61,9 +59,6 @@ public class SnapshotSchemaBootstrapper {
     SnapshotSqlAdapterRegistry adapterRegistry;
 
     @Inject
-    Instance<Pool> poolInstance;
-
-    @Inject
     Instance<DataSource> dataSourceInstance;
 
     void onStart(@Observes @Priority(Interceptor.Priority.APPLICATION + 550) StartupEvent event) {
@@ -87,30 +82,13 @@ public class SnapshotSchemaBootstrapper {
                 return;
             }
         }
-        Pool pool = resolveActivePool();
-        if (pool != null) {
-            applyWithPool(pool, adapters, dialect);
+        if (VertxSqlPoolSupport.applyDdlIfPoolActive(
+            null, adapters, dialect, config.vertxContextTimeoutSeconds())) {
             return;
         }
         DataSource ds = resolveActiveDataSource();
         if (ds != null) {
             applyWithJdbc(ds, adapters, dialect);
-        }
-    }
-
-    private Pool resolveActivePool() {
-        if (poolInstance == null || !poolInstance.isResolvable()) {
-            return null;
-        }
-        try {
-            Pool pool = poolInstance.get();
-            if (pool == null) {
-                return null;
-            }
-            ClientProxy.unwrap(pool);
-            return pool;
-        } catch (InactiveBeanException | IllegalStateException e) {
-            return null;
         }
     }
 
@@ -137,15 +115,6 @@ public class SnapshotSchemaBootstrapper {
         String configured = config.providerClass().get().trim();
         return configured.equals(PersistenceConstants.JDBC_SQL_PROVIDER_CLASS)
             || configured.equals(PersistenceConstants.JDBC_SQL_PROVIDER_SIMPLE);
-    }
-
-    private void applyWithPool(Pool pool, List<SnapshotSqlAdapter<?>> adapters, SqlDialect dialect) {
-        int timeoutSeconds = Math.max(config.vertxContextTimeoutSeconds(), 5);
-        for (SnapshotSqlAdapter<?> adapter : adapters) {
-            String ddl = dialect.createTableDdl(adapter.tableSpec());
-            LOG.infof("Applying auto-create DDL for table '%s' (%s)", adapter.tableSpec().tableName(), dialect.name());
-            pool.query(ddl).execute().await().atMost(Duration.ofSeconds(timeoutSeconds));
-        }
     }
 
     private void applyWithJdbc(DataSource ds, List<SnapshotSqlAdapter<?>> adapters, SqlDialect dialect) {
