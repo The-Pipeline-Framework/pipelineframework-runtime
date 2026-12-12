@@ -21,7 +21,6 @@ import java.util.List;
 import java.util.Optional;
 import java.util.stream.Stream;
 import jakarta.enterprise.inject.Instance;
-import jakarta.persistence.Entity;
 
 import io.smallrye.mutiny.Uni;
 import io.smallrye.mutiny.helpers.test.UniAssertSubscriber;
@@ -30,7 +29,7 @@ import org.junit.jupiter.api.Test;
 import org.mockito.Mock;
 import org.mockito.MockitoAnnotations;
 import org.pipelineframework.persistence.PersistenceProvider;
-import org.pipelineframework.plugin.persistence.provider.StatelessReactivePersistenceProvider;
+import org.pipelineframework.plugin.persistence.provider.ReactiveSqlPersistenceProvider;
 
 import static org.junit.jupiter.api.Assertions.*;
 import static org.mockito.Mockito.*;
@@ -98,16 +97,16 @@ class PersistenceManagerTest {
     void persist_WithSupportedProvider_ShouldUseProvider() {
         TestEntity entity = new TestEntity();
 
-        StatelessReactivePersistenceProvider statelessMockProvider = mock(StatelessReactivePersistenceProvider.class);
-        when(statelessMockProvider.supports(entity)).thenReturn(true);
-        when(statelessMockProvider.supportsThreadContext())
+        ReactiveSqlPersistenceProvider reactiveSqlProvider = mock(ReactiveSqlPersistenceProvider.class);
+        when(reactiveSqlProvider.supports(entity)).thenReturn(true);
+        when(reactiveSqlProvider.supportsThreadContext())
                 .thenReturn(true);
-        when(statelessMockProvider.persist(entity)).thenReturn(Uni.createFrom().item(entity));
-        when(statelessMockProvider.type()).thenReturn(Object.class);
+        when(reactiveSqlProvider.persist(entity)).thenReturn(Uni.createFrom().item(entity));
+        when(reactiveSqlProvider.type()).thenReturn(Object.class);
 
         // Set up the mock instance to use our specific default provider
         when(mockProviderInstance.isUnsatisfied()).thenReturn(false);
-        when(mockProviderInstance.stream()).thenReturn(java.util.stream.Stream.of(statelessMockProvider));
+        when(mockProviderInstance.stream()).thenReturn(java.util.stream.Stream.of(reactiveSqlProvider));
 
         // Re-initialize the provider list in the PersistenceManager
         reinitializeProviders();
@@ -118,9 +117,9 @@ class PersistenceManagerTest {
         subscriber.awaitItem();
 
         assertSame(entity, subscriber.getItem());
-        verify(statelessMockProvider).supports(entity);
-        verify(statelessMockProvider).supportsThreadContext();
-        verify(statelessMockProvider).persist(entity);
+        verify(reactiveSqlProvider).supports(entity);
+        verify(reactiveSqlProvider).supportsThreadContext();
+        verify(reactiveSqlProvider).persist(entity);
     }
 
     @Test
@@ -164,7 +163,6 @@ class PersistenceManagerTest {
         providersField.set(persistenceManager, providers);
     }
 
-    @Entity
     static class TestEntity {
     }
 

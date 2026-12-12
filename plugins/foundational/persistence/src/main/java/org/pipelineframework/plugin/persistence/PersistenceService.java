@@ -31,7 +31,6 @@ import jakarta.enterprise.inject.Instance;
 import jakarta.inject.Inject;
 
 import io.quarkus.vertx.core.runtime.context.VertxContextSafetyToggle;
-import io.smallrye.common.vertx.ContextLocals;
 import io.smallrye.common.vertx.VertxContext;
 import io.smallrye.mutiny.Multi;
 import io.smallrye.mutiny.Uni;
@@ -226,13 +225,30 @@ public class PersistenceService<T> implements ReactiveStreamSideEffectService<T>
         if (!persistenceManager.supportsBatchForAll(immutableReps)) {
             return persistItemsIndividually(items, List.of(), retryPolicy);
         }
+        PersistenceDuplicateKeyPolicy duplicateKeyPolicy =
+            PersistenceDuplicateKeyPolicy.fromConfig(config != null ? config.duplicateKey() : null);
+        Supplier<Uni<List<Object>>> batchOp = selectBatchOperation(immutableReps, duplicateKeyPolicy);
+        Object sampleRep = immutableReps.getFirst();
         Uni<List<Object>> batchWrite = withStreamRetry(
-            () -> executeWithProviderContext(() -> persistenceManager.persistBatch(immutableReps)),
+            () -> executeWithProviderContext(sampleRep, batchOp),
             retryPolicy,
             true);
         return batchWrite
             .onItem().transform(ignored -> DemandDrivenBatchOperator.BatchOutcome.success(items))
             .onFailure().recoverWithUni(failure -> handleBatchFailure(items, immutableReps, failure, retryPolicy));
+    }
+
+    private Supplier<Uni<List<Object>>> selectBatchOperation(
+        List<Object> immutableReps,
+        PersistenceDuplicateKeyPolicy policy
+    ) {
+        if (policy == PersistenceDuplicateKeyPolicy.IGNORE && persistenceManager.supportsNativeIgnore()) {
+            return () -> persistenceManager.persistBatchIgnore(immutableReps);
+        }
+        if (policy == PersistenceDuplicateKeyPolicy.UPSERT && persistenceManager.supportsNativeUpsert()) {
+            return () -> persistenceManager.persistOrUpdateBatch(immutableReps);
+        }
+        return () -> persistenceManager.persistBatch(immutableReps);
     }
 
     private Uni<DemandDrivenBatchOperator.BatchOutcome<T>> handleBatchFailure(
@@ -257,34 +273,11 @@ public class PersistenceService<T> implements ReactiveStreamSideEffectService<T>
             logger.error("Transient database error while persisting batch", failure);
             return Uni.createFrom().failure(failure);
         }
-        PersistenceDuplicateKeyPolicy policy =
-            PersistenceDuplicateKeyPolicy.fromConfig(config != null ? config.duplicateKey() : null);
-        if (isDuplicateKeyError(failure) && policy == PersistenceDuplicateKeyPolicy.UPSERT) {
-            logger.debugf("Duplicate key detected in persistence batch of %d items; retrying batch with UPSERT",
-                items.size());
-            Uni<List<Object>> upsertWrite = withStreamRetry(
-                () -> executeWithProviderContext(() -> persistenceManager.persistOrUpdateBatch(representations)),
-                retryPolicy,
-                true);
-            return upsertWrite
-                .onItem().transform(ignored -> DemandDrivenBatchOperator.BatchOutcome.success(items))
-                .onFailure().recoverWithUni(upsertFailure -> {
-                    if (upsertFailure instanceof PartialBatchPersistenceException partial) {
-                        int committedCount = Math.min(partial.committedEntities().size(), items.size());
-                        List<T> alreadyCommitted = items.subList(0, committedCount);
-                        Throwable cause = partial.getCause() != null ? partial.getCause() : partial;
-                        if (isTransientDbError(cause)) {
-                            return Uni.createFrom().item(
-                                DemandDrivenBatchOperator.BatchOutcome.partialFailure(alreadyCommitted, cause));
-                        }
-                        return persistItemsIndividually(
-                            items.subList(committedCount, items.size()), alreadyCommitted, retryPolicy);
-                    }
-                    return isTransientDbError(upsertFailure)
-                        ? Uni.createFrom().failure(upsertFailure)
-                        : persistItemsIndividually(items, List.of(), retryPolicy);
-                });
-        }
+        // Dialects with primary-key-targeted upsert (PostgreSQL, H2) already ran persistOrUpdateBatch
+        // on the first round-trip. Dialects without PK-only upsert (MySQL) must NOT retry the entire
+        // batch through ON DUPLICATE KEY UPDATE, which can overwrite rows on secondary UNIQUE conflicts;
+        // instead fall back per item so only verified primary-key conflicts upsert while secondary
+        // unique violations fail cleanly without touching existing rows.
         logger.debugf("Persistence batch of %d items failed non-transiently; falling back to per-item persistence",
             items.size());
         return persistItemsIndividually(items, List.of(), retryPolicy);
@@ -359,16 +352,17 @@ public class PersistenceService<T> implements ReactiveStreamSideEffectService<T>
             .atMost(stepConfig.retryLimit());
     }
 
-    private <R> Uni<R> executeWithProviderContext(Supplier<Uni<R>> operationSupplier) {
+    private <R> Uni<R> executeWithProviderContext(Object sampleRepresentation, Supplier<Uni<R>> operationSupplier) {
         return Uni.createFrom().deferred(() -> {
-            boolean useVertx = shouldUseVertxContext();
+            boolean useVertx = shouldUseVertxContext(sampleRepresentation);
             boolean providerSafe = persistenceManager.threadSafety() == ThreadSafety.SAFE;
             if (!useVertx) {
                 return runOnBlockingContext(operationSupplier);
             }
-            return providerSafe && hasManagedReactiveContext()
-                ? operationSupplier.get()
-                : runOnVertxContext(operationSupplier);
+            if (providerSafe) {
+                return runDirectlyWithTimeout(operationSupplier);
+            }
+            return runOnVertxContext(operationSupplier);
         });
     }
 
@@ -391,21 +385,44 @@ public class PersistenceService<T> implements ReactiveStreamSideEffectService<T>
         if (persistenceManager == null) {
             return Uni.createFrom().failure(new IllegalStateException("PersistenceManager is not available"));
         }
+        boolean usedNativeConflictHandling = false;
+        boolean useVertx = false;
+        boolean providerSafe = false;
+        boolean applyDeadline = false;
+        int timeoutSeconds = 30;
         Uni<R> persistUni;
         try {
-            boolean useVertx = shouldUseVertxContext();
-            boolean providerSafe = persistenceManager.threadSafety() == ThreadSafety.SAFE;
-            persistUni = !useVertx
-                ? persistOnBlockingContext(representation)
-                : (providerSafe && hasManagedReactiveContext()
-                    ? persistenceManager.persist(representation)
-                    : persistOnVertxContext(representation));
+            useVertx = shouldUseVertxContext(representation);
+            providerSafe = persistenceManager.threadSafety() == ThreadSafety.SAFE;
+            applyDeadline = useVertx && (providerSafe || vertx != null);
+            if (applyDeadline) {
+                timeoutSeconds = resolveVertxTimeoutSeconds();
+            }
+            PersistenceDuplicateKeyPolicy policy =
+                PersistenceDuplicateKeyPolicy.fromConfig(config != null ? config.duplicateKey() : null);
+            usedNativeConflictHandling =
+                (policy == PersistenceDuplicateKeyPolicy.IGNORE && persistenceManager.supportsNativeIgnore())
+                || (policy == PersistenceDuplicateKeyPolicy.UPSERT && persistenceManager.supportsNativeUpsert());
+            Supplier<Uni<R>> singleOp = selectSingleOperation(representation, policy);
+            persistUni = executeSingleAttempt(singleOp, useVertx, providerSafe);
         } catch (IllegalStateException failure) {
             persistUni = Uni.createFrom().failure(failure);
         }
-        return persistUni
-            .onFailure(this::isDuplicateKeyError)
-            .recoverWithUni(failure -> handleDuplicateKey(representation, failure))
+        // When native PK-targeted SQL (for example PostgreSQL ON CONFLICT (<pk>) DO NOTHING/UPDATE
+        // or H2 MERGE INTO ... KEY (<pk>)) already handled primary-key conflicts at the database,
+        // any remaining unique violation (SQLSTATE 23505) is a secondary unique constraint violation
+        // and must fail rather than be ignored or retried.
+        final boolean recoveryUseVertx = useVertx;
+        final boolean recoveryProviderSafe = providerSafe;
+        Uni<R> recoveredUni = usedNativeConflictHandling
+            ? persistUni
+            : persistUni
+                .onFailure(this::isRecoverablePrimaryKeyDuplicate)
+                .recoverWithUni(failure -> handleDuplicateKey(representation, failure, recoveryUseVertx, recoveryProviderSafe));
+        if (applyDeadline) {
+            recoveredUni = recoveredUni.ifNoItem().after(Duration.ofSeconds(timeoutSeconds)).fail();
+        }
+        return recoveredUni
             .onItem().invoke(result -> logger.debugf("Successfully persisted entity: %s", result != null ? result.getClass().getName() : "null"))
             .onFailure().invoke(failure -> logger.error("Failed to persist entity", failure))
             .onFailure().transform(failure -> isTransientDbError(failure)
@@ -413,9 +430,14 @@ public class PersistenceService<T> implements ReactiveStreamSideEffectService<T>
                 : new NonRetryableException("Non-transient persistence error", failure));
     }
 
-    /** Invoke blocking persistence providers away from a caller's Vert.x event-loop context. */
-    private <R> Uni<R> persistOnBlockingContext(R representation) {
-        return runOnBlockingContext(() -> persistenceManager.persist(representation));
+    private <R> Supplier<Uni<R>> selectSingleOperation(R representation, PersistenceDuplicateKeyPolicy policy) {
+        if (policy == PersistenceDuplicateKeyPolicy.IGNORE && persistenceManager.supportsNativeIgnore()) {
+            return () -> persistenceManager.persistIgnore(representation);
+        }
+        if (policy == PersistenceDuplicateKeyPolicy.UPSERT && persistenceManager.supportsNativeUpsert()) {
+            return () -> persistenceManager.persistOrUpdate(representation);
+        }
+        return () -> persistenceManager.persist(representation);
     }
 
     private <R> Uni<R> runOnBlockingContext(Supplier<Uni<R>> operationSupplier) {
@@ -424,74 +446,98 @@ public class PersistenceService<T> implements ReactiveStreamSideEffectService<T>
     }
 
     /**
-     * Determine whether the current Vert.x context is a managed reactive context suitable for direct persistence.
-     * <p>
-     * `@return` {`@code` true} if a duplicated Vert.x context exists and has the session-on-demand flag set,
-     *         {`@code` false} otherwise.
-     */
-    private boolean hasManagedReactiveContext() {
-        Context context = Vertx.currentContext();
-        return context != null
-            && VertxContext.isDuplicatedContext(context)
-            && Boolean.TRUE.equals(ContextLocals.get(context, PersistenceConstants.SESSION_ON_DEMAND_KEY, null));
-    }
-
-    /**
-     * Determine whether persistence operations should run inside a Vert.x context based on configuration.
+     * Determine whether persistence operations should run reactively or be offloaded to a blocking
+     * context based on {@code persistence.provider.class}.
      *
-     * If no provider class is configured or the configured value is blank, this defaults to using a Vert.x context.
-     * Returns `false` when the provider is configured as the vthread provider, and `true` when configured as the reactive provider.
-     *
-     * @return true if persistence should use a Vert.x context, false otherwise
-     * @throws IllegalStateException if the configured provider class is not recognized (supported values are
-     *                               PersistenceConstants.REACTIVE_PROVIDER_CLASS and PersistenceConstants.VTHREAD_PROVIDER_CLASS)
+     * @return {@code false} for {@code JdbcSqlPersistenceProvider}, {@code true} for reactive SQL
+     *         or default providers
      */
     private boolean shouldUseVertxContext() {
+        return shouldUseVertxContext(null);
+    }
+
+    private boolean shouldUseVertxContext(Object sampleRepresentation) {
         if (config == null || config.providerClass().isEmpty()) {
-            return true;
+            return persistenceManager == null || !persistenceManager.usesBlockingProvider(sampleRepresentation);
         }
         String configured = config.providerClass().orElse("").trim();
         if (configured.isBlank()) {
-            return true;
+            return persistenceManager == null || !persistenceManager.usesBlockingProvider(sampleRepresentation);
         }
-        if (configured.equals(PersistenceConstants.VTHREAD_PROVIDER_CLASS)
-            || configured.equals(PersistenceConstants.VTHREAD_PROVIDER_SIMPLE)) {
+        if (configured.equals(PersistenceConstants.JDBC_SQL_PROVIDER_CLASS)
+            || configured.equals(PersistenceConstants.JDBC_SQL_PROVIDER_SIMPLE)) {
             return false;
         }
-        if (configured.equals(PersistenceConstants.REACTIVE_PROVIDER_CLASS)
-            || configured.equals(PersistenceConstants.REACTIVE_PROVIDER_SIMPLE)
-            || configured.equals(PersistenceConstants.STATELESS_REACTIVE_PROVIDER_CLASS)
-            || configured.equals(PersistenceConstants.STATELESS_REACTIVE_PROVIDER_SIMPLE)) {
+        if (configured.equals(PersistenceConstants.REACTIVE_SQL_PROVIDER_CLASS)
+            || configured.equals(PersistenceConstants.REACTIVE_SQL_PROVIDER_SIMPLE)) {
             return true;
         }
         throw new IllegalStateException(
             "Unknown persistence.provider.class value '" + configured + "'. "
-                + "Supported values are "
-                + PersistenceConstants.REACTIVE_PROVIDER_CLASS + ", "
-                + PersistenceConstants.STATELESS_REACTIVE_PROVIDER_CLASS + ", and "
-                + PersistenceConstants.VTHREAD_PROVIDER_CLASS + ".");
+                + "Supported built-in values are "
+                + PersistenceConstants.REACTIVE_SQL_PROVIDER_CLASS + " and "
+                + PersistenceConstants.JDBC_SQL_PROVIDER_CLASS + ".");
     }
 
-    /**
-     * Persist the given item inside a duplicated Vert.x context when Vert.x is available; otherwise delegate to the persistence manager.
-     *
-     * The duplicated context is marked as safe and a session-local flag is set for the duration of the operation. If the persistence does not emit an item within the configured Vert.x context timeout, the returned Uni fails.
-     *
-     * @return a Uni that emits the persisted item on success, or fails with the underlying error or a timeout error if no item is emitted within the configured timeout
-     */
-    private <R> Uni<R> persistOnVertxContext(R item) {
-        return runOnVertxContext(() -> persistenceManager.persist(item));
+    private <R> Uni<R> executeSingleAttempt(
+        Supplier<Uni<R>> operationSupplier,
+        boolean useVertx,
+        boolean providerSafe
+    ) {
+        if (!useVertx) {
+            return runOnBlockingContext(operationSupplier);
+        }
+        if (providerSafe) {
+            Uni<R> result = operationSupplier.get();
+            if (result == null) {
+                return Uni.createFrom().failure(new NullPointerException("Persistence operation returned null Uni"));
+            }
+            return result;
+        }
+        return runOnVertxContextWithoutDeadline(operationSupplier);
+    }
+
+    private int resolveVertxTimeoutSeconds() {
+        int timeoutSeconds = config != null ? config.vertxContextTimeoutSeconds() : 30;
+        if (timeoutSeconds < 1) {
+            throw new IllegalStateException(
+                "Invalid persistence.vertx-context-timeout-seconds=" + timeoutSeconds
+                    + ". Value must be >= 1.");
+        }
+        return timeoutSeconds;
+    }
+
+    private <R> Uni<R> runDirectlyWithTimeout(Supplier<Uni<R>> operationSupplier) {
+        int timeoutSeconds;
+        try {
+            timeoutSeconds = resolveVertxTimeoutSeconds();
+        } catch (IllegalStateException failure) {
+            return Uni.createFrom().failure(failure);
+        }
+        Uni<R> result = operationSupplier.get();
+        if (result == null) {
+            return Uni.createFrom().failure(new NullPointerException("Persistence operation returned null Uni"));
+        }
+        return result.ifNoItem().after(Duration.ofSeconds(timeoutSeconds)).fail();
     }
 
     private <R> Uni<R> runOnVertxContext(Supplier<Uni<R>> operationSupplier) {
         if (vertx == null) {
             return operationSupplier.get();
         }
-        int timeoutSeconds = config != null ? config.vertxContextTimeoutSeconds() : 30;
-        if (timeoutSeconds < 1) {
-            return Uni.createFrom().failure(new IllegalStateException(
-                "Invalid persistence.vertx-context-timeout-seconds=" + timeoutSeconds
-                    + ". Value must be >= 1."));
+        int timeoutSeconds;
+        try {
+            timeoutSeconds = resolveVertxTimeoutSeconds();
+        } catch (IllegalStateException failure) {
+            return Uni.createFrom().failure(failure);
+        }
+        return runOnVertxContextWithoutDeadline(operationSupplier)
+            .ifNoItem().after(Duration.ofSeconds(timeoutSeconds)).fail();
+    }
+
+    private <R> Uni<R> runOnVertxContextWithoutDeadline(Supplier<Uni<R>> operationSupplier) {
+        if (vertx == null) {
+            return operationSupplier.get();
         }
         Context baseContext = vertx.getOrCreateContext();
         Context context = VertxContext.createNewDuplicatedContext(baseContext);
@@ -506,7 +552,6 @@ public class PersistenceService<T> implements ReactiveStreamSideEffectService<T>
                         return;
                     }
                     terminated[0] = true;
-                    ContextLocals.remove(context, PersistenceConstants.SESSION_ON_DEMAND_KEY);
                     Cancellable subscription = subscriptionRef.getAndSet(null);
                     if (subscription != null) {
                         subscription.cancel();
@@ -518,46 +563,41 @@ public class PersistenceService<T> implements ReactiveStreamSideEffectService<T>
                     if (terminated[0]) {
                         return;
                     }
-                    ContextLocals.put(context, PersistenceConstants.SESSION_ON_DEMAND_KEY, Boolean.TRUE);
                     try {
                         Cancellable subscription = operationSupplier.get()
-                            .subscribe().with(result -> {
-                                ContextLocals.remove(context, PersistenceConstants.SESSION_ON_DEMAND_KEY);
-                                emitter.complete(result);
-                            }, failure -> {
-                                ContextLocals.remove(context, PersistenceConstants.SESSION_ON_DEMAND_KEY);
-                                emitter.fail(failure);
-                            });
+                            .subscribe().with(emitter::complete, emitter::fail);
                         if (terminated[0]) {
                             subscription.cancel();
                         } else {
                             subscriptionRef.set(subscription);
                         }
                     } catch (Throwable t) {
-                        ContextLocals.remove(context, PersistenceConstants.SESSION_ON_DEMAND_KEY);
                         emitter.fail(t);
                     }
                 }
             });
-        }).ifNoItem().after(Duration.ofSeconds(timeoutSeconds)).fail();
+        });
     }
 
     /**
      * Handle a duplicate-key persistence error according to the configured duplicate-key policy.
      *
-     * @param item    the original entity that was being persisted
-     * @param failure the original failure that indicates a duplicate-key condition
+     * @param item         the original entity that was being persisted
+     * @param failure      the original failure that indicates a duplicate-key condition
+     * @param useVertx     whether the provider runs on a reactive Vert.x path
+     * @param providerSafe whether the provider is thread-safe without a duplicated Vert.x context
      * @return a Uni that:
      *         - emits the original `item` when the policy is IGNORE,
      *         - performs an upsert and then emits the original `item` when the policy is UPSERT,
      *         - fails with the original `failure` when the policy is FAIL
      */
-    private <R> Uni<R> handleDuplicateKey(R item, Throwable failure) {
+    private <R> Uni<R> handleDuplicateKey(R item, Throwable failure, boolean useVertx, boolean providerSafe) {
         String policyValue = config != null ? config.duplicateKey() : null;
         PersistenceDuplicateKeyPolicy policy = PersistenceDuplicateKeyPolicy.fromConfig(policyValue);
         return switch (policy) {
             case IGNORE -> Uni.createFrom().item(item);
-            case UPSERT -> persistenceManager.persistOrUpdate(item).replaceWith(item);
+            case UPSERT -> executeSingleAttempt(
+                () -> persistenceManager.persistOrUpdate(item), useVertx, providerSafe).replaceWith(item);
             case FAIL -> Uni.createFrom().failure(failure);
         };
     }
@@ -610,8 +650,10 @@ public class PersistenceService<T> implements ReactiveStreamSideEffectService<T>
      * @return true if the exception type is known to indicate transient database errors
      */
     private boolean isKnownTransientExceptionType(Throwable throwable) {
-        // SQL transient exceptions
-        if (throwable instanceof java.sql.SQLTransientException) {
+        // SQL transient exceptions and Mutiny/JDK deadline timeouts
+        if (throwable instanceof java.sql.SQLTransientException
+            || throwable instanceof io.smallrye.mutiny.TimeoutException
+            || throwable instanceof java.util.concurrent.TimeoutException) {
             return true;
         }
 
@@ -723,7 +765,101 @@ public class PersistenceService<T> implements ReactiveStreamSideEffectService<T>
         return false;
     }
 
+    private boolean isRecoverablePrimaryKeyDuplicate(Throwable failure) {
+        if (failure == null) {
+            return false;
+        }
+        ArrayDeque<Throwable> pending = new ArrayDeque<>();
+        Set<Throwable> seen = Collections.newSetFromMap(new IdentityHashMap<>());
+        pending.add(failure);
+        boolean matchedMysqlDuplicate = false;
+        boolean matchedPositiveMysqlPrimary = false;
+        boolean matchedStandardDuplicate = false;
+        while (!pending.isEmpty()) {
+            Throwable current = pending.removeFirst();
+            if (!seen.add(current)) {
+                continue;
+            }
+            if (isMysqlDuplicateThrowable(current)) {
+                matchedMysqlDuplicate = true;
+                if (identifiesMysqlPrimaryKey(current.getMessage())
+                    || identifiesMysqlPrimaryKey(invokeStringGetter(current, "getErrorMessage"))) {
+                    matchedPositiveMysqlPrimary = true;
+                }
+            } else if (isStandardDuplicateKeyThrowable(current)) {
+                matchedStandardDuplicate = true;
+            }
+            Throwable cause = current.getCause();
+            if (cause != null) {
+                pending.add(cause);
+            }
+            for (Throwable suppressed : current.getSuppressed()) {
+                if (suppressed != null) {
+                    pending.add(suppressed);
+                }
+            }
+        }
+        if (matchedMysqlDuplicate) {
+            // Fail closed on MySQL 1062 / Duplicate entry errors unless PRIMARY is positively identified
+            // in the quoted key token (locale-independent: MySQL keeps the index name 'PRIMARY' unlocalised).
+            return matchedPositiveMysqlPrimary;
+        }
+        return matchedStandardDuplicate;
+    }
+
+    /**
+     * Checks whether a MySQL error 1062 message positively identifies the {@code PRIMARY} key index.
+     * MySQL formats {@code ER_DUP_ENTRY} in every locale with two single-quoted tokens (the duplicate
+     * value followed by the index name, e.g. {@code 'orders.PRIMARY'} or {@code 'PRIMARY'}). Requiring
+     * at least two single-quoted tokens prevents a data value equal to {@code 'PRIMARY'} from being
+     * mistaken for the key name, and avoids English-only phrase matching so localised messages
+     * (for example {@code lc_messages=de_DE}) fail closed on secondary unique keys.
+     */
+    private static boolean identifiesMysqlPrimaryKey(String value) {
+        if (value == null || value.isBlank()) {
+            return false;
+        }
+        int quotedTokenCount = 0;
+        String lastToken = null;
+        int i = 0;
+        int len = value.length();
+        while (i < len) {
+            if (value.charAt(i) == '\'') {
+                int end = value.indexOf('\'', i + 1);
+                if (end < 0) {
+                    break;
+                }
+                quotedTokenCount++;
+                lastToken = value.substring(i + 1, end).trim();
+                i = end + 1;
+            } else {
+                i++;
+            }
+        }
+        if (quotedTokenCount < 2 || lastToken == null || lastToken.isEmpty()) {
+            return false;
+        }
+        String lowerKey = lastToken.toLowerCase(java.util.Locale.ROOT);
+        return lowerKey.equals("primary") || lowerKey.endsWith(".primary");
+    }
+
     private boolean isDuplicateKeyThrowable(Throwable throwable) {
+        return isMysqlDuplicateThrowable(throwable) || isStandardDuplicateKeyThrowable(throwable);
+    }
+
+    private boolean isMysqlDuplicateThrowable(Throwable throwable) {
+        if (throwable instanceof java.sql.SQLException sqlException
+            && sqlException.getErrorCode() == 1062) {
+            return true;
+        }
+        if (isMysqlDuplicateErrorCode(throwable)) {
+            return true;
+        }
+        return hasMysqlDuplicateEntryText(throwable.getMessage())
+            || hasMysqlDuplicateEntryText(invokeStringGetter(throwable, "getErrorMessage"));
+    }
+
+    private boolean isStandardDuplicateKeyThrowable(Throwable throwable) {
         if (throwable instanceof java.sql.SQLException sqlException
             && isDuplicateKeySqlState(sqlException.getSQLState())) {
             return true;
@@ -736,6 +872,17 @@ public class PersistenceService<T> implements ReactiveStreamSideEffectService<T>
         return hasDuplicateKeyText(throwable.getMessage())
             || hasDuplicateKeyText(invokeStringGetter(throwable, "getErrorMessage"))
             || hasDuplicateKeyText(invokeStringGetter(throwable, "getConstraint"));
+    }
+
+    private boolean isMysqlDuplicateErrorCode(Throwable throwable) {
+        return "1062".equals(invokeStringGetter(throwable, "getErrorCode"));
+    }
+
+    private static boolean hasMysqlDuplicateEntryText(String value) {
+        if (value == null || value.isBlank()) {
+            return false;
+        }
+        return value.toLowerCase(java.util.Locale.ROOT).contains("duplicate entry");
     }
 
     private boolean hasDuplicateKeySqlState(Throwable throwable, String methodName) {
@@ -761,7 +908,7 @@ public class PersistenceService<T> implements ReactiveStreamSideEffectService<T>
         if (value == null || value.isBlank()) {
             return false;
         }
-        String lowerValue = value.toLowerCase();
+        String lowerValue = value.toLowerCase(java.util.Locale.ROOT);
         return lowerValue.contains("duplicate key") || lowerValue.contains("unique constraint");
     }
 
