@@ -224,6 +224,55 @@ class PersistenceServiceDuplicateKeyTest {
         verify(manager).persistIgnore(entity);
     }
 
+    @Test
+    void mysqlLocalizedSecondaryKey1062FailsClosedWhileLocalizedPrimaryKeyRecovers() {
+        PersistenceManager manager = mock(PersistenceManager.class);
+        TestEntity entity = new TestEntity();
+
+        // German lc_messages=de_DE secondary unique violation must fail closed
+        SQLException germanSecondary = new SQLException(
+            "Doppelter Eintrag 'a@example.com' für Schlüssel 'orders.uk_email'", "23000", 1062);
+        when(manager.persist(entity)).thenReturn(Uni.createFrom().failure(germanSecondary));
+
+        PersistenceService<TestEntity> ignoreService = service(manager, ignorePolicyConfig());
+        UniAssertSubscriber<TestEntity> secSub = ignoreService.process(entity)
+            .subscribe().withSubscriber(UniAssertSubscriber.create());
+        secSub.awaitFailure();
+        assertTrue(secSub.getFailure() instanceof NonRetryableException);
+
+        // German lc_messages=de_DE PRIMARY key conflict positively identifies PRIMARY and recovers
+        SQLException germanPrimary = new SQLException(
+            "Doppelter Eintrag '42' für Schlüssel 'orders.PRIMARY'", "23000", 1062);
+        when(manager.persist(entity)).thenReturn(Uni.createFrom().failure(germanPrimary));
+
+        UniAssertSubscriber<TestEntity> pkSub = ignoreService.process(entity)
+            .subscribe().withSubscriber(UniAssertSubscriber.create());
+        pkSub.awaitItem();
+        assertSame(entity, pkSub.getItem());
+    }
+
+    @Test
+    void upsertRecoveryRemainsBoundedByConfiguredTimeoutAndFailsAsTransient() {
+        PersistenceManager manager = mock(PersistenceManager.class);
+        when(manager.threadSafety()).thenReturn(org.pipelineframework.parallelism.ThreadSafety.SAFE);
+        PersistenceConfig cfg = config("upsert");
+        when(cfg.vertxContextTimeoutSeconds()).thenReturn(1);
+
+        TestEntity entity = new TestEntity();
+        SQLException mysqlPkDup = new SQLException(
+            "Duplicate entry '42' for key 'orders.PRIMARY'", "23000", 1062);
+        when(manager.persist(entity)).thenReturn(Uni.createFrom().failure(mysqlPkDup));
+        when(manager.persistOrUpdate(entity)).thenReturn(Uni.createFrom().nothing());
+
+        PersistenceService<TestEntity> upsertService = service(manager, cfg);
+        UniAssertSubscriber<TestEntity> sub = upsertService.process(entity)
+            .subscribe().withSubscriber(UniAssertSubscriber.create());
+        sub.awaitFailure(java.time.Duration.ofSeconds(5));
+
+        assertTrue(sub.getFailure() instanceof io.smallrye.mutiny.TimeoutException,
+            "Expected transient Mutiny TimeoutException when upsert recovery stalls, got: " + sub.getFailure());
+    }
+
     private static PersistenceService<TestEntity> service(PersistenceManager manager, PersistenceConfig config) {
         PersistenceService<TestEntity> service = new PersistenceService<>();
         service.persistenceManager = manager;
