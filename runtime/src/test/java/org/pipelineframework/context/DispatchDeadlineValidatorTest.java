@@ -18,13 +18,12 @@ package org.pipelineframework.context;
 
 import java.util.Optional;
 
-import io.grpc.Status;
-import io.grpc.StatusRuntimeException;
 import org.junit.jupiter.api.Test;
 
 import static org.junit.jupiter.api.Assertions.assertDoesNotThrow;
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertThrows;
+import static org.junit.jupiter.api.Assertions.assertTrue;
 
 class DispatchDeadlineValidatorTest {
 
@@ -50,16 +49,20 @@ class DispatchDeadlineValidatorTest {
 
     @Test
     void rejectsExpiredDeadline() {
-        StatusRuntimeException ex = assertThrows(StatusRuntimeException.class,
-            () -> DispatchDeadlineValidator.ensureNotExpired(System.currentTimeMillis() - 1_000L, "unit"));
-        assertEquals(Status.Code.DEADLINE_EXCEEDED, ex.getStatus().getCode());
+        long expired = System.currentTimeMillis() - 1_000L;
+        DispatchDeadlineExceededException ex = assertThrows(DispatchDeadlineExceededException.class,
+            () -> DispatchDeadlineValidator.ensureNotExpired(expired, "unit"));
+        assertEquals("unit", ex.boundary());
+        assertEquals(expired, ex.deadlineEpochMs());
+        assertTrue(ex.getMessage().contains("Dispatch deadline exceeded before invocation at unit"));
     }
 
     @Test
     void rejectsDeadlineAtExactCurrentTime() {
         long now = System.currentTimeMillis();
-        StatusRuntimeException ex = assertThrows(StatusRuntimeException.class,
+        DispatchDeadlineExceededException ex = assertThrows(DispatchDeadlineExceededException.class,
             () -> DispatchDeadlineValidator.ensureNotExpired(now, "unit"));
-        assertEquals(Status.Code.DEADLINE_EXCEEDED, ex.getStatus().getCode());
+        assertEquals("unit", ex.boundary());
+        assertEquals(now, ex.deadlineEpochMs());
     }
 }

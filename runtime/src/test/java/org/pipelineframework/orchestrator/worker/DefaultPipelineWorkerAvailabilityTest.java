@@ -12,10 +12,10 @@ import java.util.Optional;
 import io.smallrye.mutiny.Uni;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
-import org.pipelineframework.orchestrator.GrpcPipelineTransitionWorker;
 import org.pipelineframework.orchestrator.PipelineBundleCapabilities;
 import org.pipelineframework.orchestrator.PipelineReleaseIdentityResolver;
 import org.pipelineframework.orchestrator.PipelineOrchestratorConfig;
+import org.pipelineframework.orchestrator.PipelineTransitionWorker;
 import org.pipelineframework.orchestrator.RestPipelineTransitionWorker;
 import org.pipelineframework.orchestrator.TransitionPayloadEncoding;
 
@@ -28,7 +28,7 @@ class DefaultPipelineWorkerAvailabilityTest {
     private PipelineOrchestratorConfig.SqsWorkerConfig sqsConfig;
     private PipelineReleaseIdentityResolver identityResolver;
     private RestPipelineTransitionWorker restWorker;
-    private GrpcPipelineTransitionWorker grpcWorker;
+    private PipelineTransitionWorker grpcWorker;
     private InMemoryPipelineWorkerRegistry workerRegistry;
 
     @BeforeEach
@@ -40,7 +40,8 @@ class DefaultPipelineWorkerAvailabilityTest {
         sqsConfig = mock(PipelineOrchestratorConfig.SqsWorkerConfig.class);
         identityResolver = mock(PipelineReleaseIdentityResolver.class);
         restWorker = mock(RestPipelineTransitionWorker.class);
-        grpcWorker = mock(GrpcPipelineTransitionWorker.class);
+        grpcWorker = mock(PipelineTransitionWorker.class);
+        when(grpcWorker.providerName()).thenReturn("grpc");
         workerRegistry = new InMemoryPipelineWorkerRegistry();
         availability.orchestratorConfig = config;
         availability.identityResolver = identityResolver;
@@ -217,6 +218,23 @@ class DefaultPipelineWorkerAvailabilityTest {
             "")).await().atMost(Duration.ofSeconds(2));
 
         assertFalse(result.available());
+    }
+
+    @Test
+    void grpcWorkerAvailabilityReportsUnavailableWhenGrpcRuntimeExtensionIsAbsent() {
+        availability.grpcWorker = null;
+        when(grpcConfig.isEnabled()).thenReturn(true);
+
+        PipelineWorkerAvailabilityResult result = availability.check(new PipelineWorkerAvailabilityRequest(
+            "tenant-1",
+            "org.example.restaurant",
+            "sha256:contract",
+            "sha256:release",
+            "",
+            "")).await().atMost(Duration.ofSeconds(2));
+
+        assertFalse(result.available());
+        assertTrue(result.message().contains("pipelineframework-runtime-grpc"));
     }
 
     @Test

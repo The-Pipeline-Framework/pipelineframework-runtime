@@ -13,7 +13,6 @@ import jakarta.annotation.PreDestroy;
 import jakarta.enterprise.context.ApplicationScoped;
 import jakarta.inject.Inject;
 
-import io.grpc.Status;
 import io.smallrye.mutiny.CompositeException;
 import io.smallrye.mutiny.Multi;
 import io.smallrye.mutiny.Uni;
@@ -23,6 +22,7 @@ import io.smallrye.mutiny.subscription.Cancellable;
 import io.smallrye.mutiny.subscription.MultiSubscriber;
 import org.apache.commons.lang3.time.StopWatch;
 import org.jboss.logging.Logger;
+import org.pipelineframework.invocation.TransportStatusExtractors;
 import org.pipelineframework.runtime.PipelineShutdownCoordinator;
 import org.pipelineframework.step.PipelineControlFlowException;
 import org.pipelineframework.telemetry.ApmCompatibilityMetrics;
@@ -31,7 +31,7 @@ import org.pipelineframework.telemetry.PipelineRunTelemetry;
 import org.pipelineframework.telemetry.RetryAmplificationTelemetry;
 import org.pipelineframework.telemetry.RetryAmplificationGuard;
 import org.pipelineframework.telemetry.RetryAmplificationGuardMode;
-import org.pipelineframework.telemetry.RpcMetrics;
+import org.pipelineframework.telemetry.RpcMetricsRecorder;
 
 /**
  * Lifecycle hooks and retry-amplification guards for sync pipeline executions.
@@ -108,7 +108,8 @@ class ExecutionHooks {
         .onCompletion().invoke(() -> {
           watch.stop();
           long durationNanos = System.nanoTime() - startTime[0];
-          RpcMetrics.recordGrpcServer(ORCHESTRATOR_SERVICE, ORCHESTRATOR_METHOD, Status.OK, durationNanos);
+          RpcMetricsRecorder.recordServerCode(ORCHESTRATOR_SERVICE, ORCHESTRATOR_METHOD,
+              TransportStatusExtractors.CODE_OK, durationNanos);
           ApmCompatibilityMetrics.recordOrchestratorSuccess(durationNanos / 1_000_000d);
           LOG.infof("✅ PIPELINE FINISHED processing in %s seconds", watch.getTime(TimeUnit.SECONDS));
         })
@@ -116,12 +117,13 @@ class ExecutionHooks {
           watch.stop();
           long durationNanos = System.nanoTime() - startTime[0];
           if (isControlFlow(failure)) {
-            RpcMetrics.recordGrpcServer(ORCHESTRATOR_SERVICE, ORCHESTRATOR_METHOD, Status.OK, durationNanos);
+            RpcMetricsRecorder.recordServerCode(ORCHESTRATOR_SERVICE, ORCHESTRATOR_METHOD,
+                TransportStatusExtractors.CODE_OK, durationNanos);
             LOG.infof("PIPELINE WAITING_EXTERNAL after %s seconds", watch.getTime(TimeUnit.SECONDS));
             return;
           }
-          RpcMetrics.recordGrpcServer(ORCHESTRATOR_SERVICE, ORCHESTRATOR_METHOD, Status.fromThrowable(failure),
-              durationNanos);
+          RpcMetricsRecorder.recordServerCode(ORCHESTRATOR_SERVICE, ORCHESTRATOR_METHOD,
+              TransportStatusExtractors.statusCodeForThrowable(failure), durationNanos);
           ApmCompatibilityMetrics.recordOrchestratorFailure(durationNanos / 1_000_000d);
           LOG.errorf(failure, "❌ PIPELINE FAILED after %s seconds", watch.getTime(TimeUnit.SECONDS));
         })
@@ -161,15 +163,17 @@ class ExecutionHooks {
           watch.stop();
           long durationNanos = System.nanoTime() - startTime[0];
           if (failure == null) {
-            RpcMetrics.recordGrpcServer(ORCHESTRATOR_SERVICE, ORCHESTRATOR_METHOD, Status.OK, durationNanos);
+            RpcMetricsRecorder.recordServerCode(ORCHESTRATOR_SERVICE, ORCHESTRATOR_METHOD,
+                TransportStatusExtractors.CODE_OK, durationNanos);
             ApmCompatibilityMetrics.recordOrchestratorSuccess(durationNanos / 1_000_000d);
             LOG.infof("✅ PIPELINE FINISHED processing in %s seconds", watch.getTime(TimeUnit.SECONDS));
           } else if (isControlFlow(failure)) {
-            RpcMetrics.recordGrpcServer(ORCHESTRATOR_SERVICE, ORCHESTRATOR_METHOD, Status.OK, durationNanos);
+            RpcMetricsRecorder.recordServerCode(ORCHESTRATOR_SERVICE, ORCHESTRATOR_METHOD,
+                TransportStatusExtractors.CODE_OK, durationNanos);
             LOG.infof("PIPELINE WAITING_EXTERNAL after %s seconds", watch.getTime(TimeUnit.SECONDS));
           } else {
-            RpcMetrics.recordGrpcServer(ORCHESTRATOR_SERVICE, ORCHESTRATOR_METHOD, Status.fromThrowable(failure),
-                durationNanos);
+            RpcMetricsRecorder.recordServerCode(ORCHESTRATOR_SERVICE, ORCHESTRATOR_METHOD,
+                TransportStatusExtractors.statusCodeForThrowable(failure), durationNanos);
             ApmCompatibilityMetrics.recordOrchestratorFailure(durationNanos / 1_000_000d);
             LOG.errorf(failure, "❌ PIPELINE FAILED after %s seconds", watch.getTime(TimeUnit.SECONDS));
           }

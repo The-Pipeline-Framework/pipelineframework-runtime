@@ -7,11 +7,9 @@ import java.util.concurrent.Flow;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.function.Function;
-import io.grpc.Status;
-import io.grpc.StatusException;
-import io.grpc.StatusRuntimeException;
 import jakarta.ws.rs.WebApplicationException;
 import org.jboss.logging.Logger;
+import org.pipelineframework.invocation.TransportStatusExtractors;
 import org.pipelineframework.step.NonRetryableException;
 
 /** One remote subscription with at most one outstanding transport credit and one buffered item. */
@@ -293,10 +291,11 @@ final class RemotePagedSourceClient<F, T> {
 
   private Throwable compatibilityFailure(Throwable error) {
     for (Throwable cause = error; cause != null; cause = cause.getCause()) {
-      Status.Code code = cause instanceof StatusRuntimeException runtime
-          ? runtime.getStatus().getCode()
-          : cause instanceof StatusException checked ? checked.getStatus().getCode() : Status.Code.OK;
-      if (code == Status.Code.UNIMPLEMENTED || code == Status.Code.FAILED_PRECONDITION) {
+      int code = TransportStatusExtractors.extractDirect(cause)
+          .map(status -> status.code())
+          .orElse(TransportStatusExtractors.CODE_OK);
+      if (code == TransportStatusExtractors.CODE_UNIMPLEMENTED
+          || code == TransportStatusExtractors.CODE_FAILED_PRECONDITION) {
         return new NonRetryableException("remote paged source capability or release is incompatible", error);
       }
       if (cause instanceof WebApplicationException http && http.getResponse() != null

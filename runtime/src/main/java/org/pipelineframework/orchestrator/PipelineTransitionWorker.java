@@ -3,6 +3,7 @@ package org.pipelineframework.orchestrator;
 import java.util.Optional;
 
 import io.smallrye.mutiny.Uni;
+import org.pipelineframework.orchestrator.worker.PipelineWorkerCapability;
 
 /**
  * Executes one claimed queue-async pipeline transition.
@@ -39,6 +40,16 @@ public interface PipelineTransitionWorker {
      */
     default Optional<String> startupValidationError(PipelineOrchestratorConfig config) {
         return Optional.empty();
+    }
+
+    /**
+     * Fetches remote worker release capabilities when supported by this worker transport.
+     *
+     * @return remote worker capabilities
+     */
+    default Uni<PipelineWorkerCapability> capabilities() {
+        return Uni.createFrom().failure(new UnsupportedOperationException(
+            "Worker provider '" + providerName() + "' does not support remote capability probes"));
     }
 
     /**

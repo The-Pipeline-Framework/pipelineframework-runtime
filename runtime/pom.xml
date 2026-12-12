@@ -31,7 +31,7 @@
     <!-- version is not needed as it is automatically inherited from the parent-->
 
     <properties>
-        <quarkus.generate-code.grpc.scan-for-proto>org.pipelineframework:pipelineframework-runtime-protocol</quarkus.generate-code.grpc.scan-for-proto>
+        <protobuf.protoc.version>4.35.1</protobuf.protoc.version>
     </properties>
 
     <name>The Pipeline Framework Extension (Runtime)</name>
@@ -162,10 +162,14 @@
             <version>1.18.36</version>
             <scope>provided</scope>
         </dependency>
-        <!-- gRPC -->
+        <!-- Protobuf wire types (transport-neutral; gRPC transport lives in pipelineframework-runtime-grpc) -->
         <dependency>
-            <groupId>io.quarkus</groupId>
-            <artifactId>quarkus-grpc</artifactId>
+            <groupId>com.google.protobuf</groupId>
+            <artifactId>protobuf-java</artifactId>
+        </dependency>
+        <dependency>
+            <groupId>com.google.protobuf</groupId>
+            <artifactId>protobuf-java-util</artifactId>
         </dependency>
         <dependency>
             <groupId>com.google.api.grpc</groupId>
@@ -221,8 +225,8 @@
             <artifactId>quarkus-micrometer</artifactId>
         </dependency>
         <dependency>
-            <groupId>io.quarkus</groupId>
-            <artifactId>quarkus-opentelemetry</artifactId>
+            <groupId>io.opentelemetry</groupId>
+            <artifactId>opentelemetry-api</artifactId>
         </dependency>
         <dependency>
             <groupId>org.junit.jupiter</groupId>
@@ -277,6 +281,18 @@
                                     <exclude>org.apache.maven:maven-resolver-provider:*:*:runtime</exclude>
                                     <exclude>org.apache.maven.resolver:*:*:*:compile</exclude>
                                     <exclude>org.apache.maven.resolver:*:*:*:runtime</exclude>
+                                    <exclude>io.quarkus:quarkus-grpc*:*:*:compile</exclude>
+                                    <exclude>io.quarkus:quarkus-grpc*:*:*:runtime</exclude>
+                                    <exclude>io.grpc:*:*:*:compile</exclude>
+                                    <exclude>io.grpc:*:*:*:runtime</exclude>
+                                    <exclude>io.vertx:vertx-grpc*:*:*:compile</exclude>
+                                    <exclude>io.vertx:vertx-grpc*:*:*:runtime</exclude>
+                                    <exclude>com.google.guava:guava:*:*:compile</exclude>
+                                    <exclude>com.google.guava:guava:*:*:runtime</exclude>
+                                    <exclude>io.quarkus:quarkus-opentelemetry*:*:*:compile</exclude>
+                                    <exclude>io.quarkus:quarkus-opentelemetry*:*:*:runtime</exclude>
+                                    <exclude>io.opentelemetry:opentelemetry-exporter-*:*:*:compile</exclude>
+                                    <exclude>io.opentelemetry:opentelemetry-exporter-*:*:*:runtime</exclude>
                                 </excludes>
                                 <includes>
                                     <include>org.pipelineframework:pipelineframework-runtime-api</include>
@@ -330,9 +346,50 @@
                 </executions>
             </plugin>
             <plugin>
-                <groupId>io.quarkus</groupId>
-                <artifactId>quarkus-maven-plugin</artifactId>
-                <extensions>true</extensions>
+                <groupId>org.apache.maven.plugins</groupId>
+                <artifactId>maven-dependency-plugin</artifactId>
+                <version>3.8.1</version>
+                <executions>
+                    <execution>
+                        <id>unpack-core-runtime-protos</id>
+                        <phase>generate-sources</phase>
+                        <goals>
+                            <goal>unpack</goal>
+                        </goals>
+                        <configuration>
+                            <artifactItems>
+                                <artifactItem>
+                                    <groupId>org.pipelineframework</groupId>
+                                    <artifactId>pipelineframework-runtime-protocol</artifactId>
+                                    <version>${tpf.contracts.version}</version>
+                                    <includes>payload_reference_storage.proto,checkpoint_publication.proto</includes>
+                                    <outputDirectory>${project.build.directory}/proto-sources</outputDirectory>
+                                </artifactItem>
+                            </artifactItems>
+                        </configuration>
+                    </execution>
+                </executions>
+            </plugin>
+            <plugin>
+                <groupId>io.github.ascopes</groupId>
+                <artifactId>protobuf-maven-plugin</artifactId>
+                <version>3.1.1</version>
+                <executions>
+                    <execution>
+                        <id>generate-core-protobuf-messages</id>
+                        <phase>generate-sources</phase>
+                        <goals>
+                            <goal>generate</goal>
+                        </goals>
+                        <configuration>
+                            <protocVersion>${protobuf.protoc.version}</protocVersion>
+                            <sourceDirectories>
+                                <sourceDirectory>${project.build.directory}/proto-sources</sourceDirectory>
+                            </sourceDirectories>
+                            <outputDirectory>${project.build.directory}/generated-sources/protobuf</outputDirectory>
+                        </configuration>
+                    </execution>
+                </executions>
             </plugin>
             <plugin>
                 <groupId>io.smallrye</groupId>

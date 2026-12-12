@@ -14,6 +14,8 @@ COORDS = [
     ("org.pipelineframework", "pipelineframework-runtime-parent", "pom"),
     ("org.pipelineframework", "pipelineframework", "jar"),
     ("org.pipelineframework", "pipelineframework-deployment", "jar"),
+    ("org.pipelineframework", "pipelineframework-runtime-grpc", "jar"),
+    ("org.pipelineframework", "pipelineframework-runtime-grpc-deployment", "jar"),
     ("org.pipelineframework", "pipelineframework-runtime-aws", "jar"),
     ("org.pipelineframework", "pipelineframework-runtime-aws-deployment", "jar"),
     ("org.pipelineframework", "pipelineframework-runtime-kafka", "jar"),

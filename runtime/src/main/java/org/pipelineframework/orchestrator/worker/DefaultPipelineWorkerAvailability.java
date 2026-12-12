@@ -4,15 +4,16 @@ import java.util.List;
 import java.util.stream.Collectors;
 
 import jakarta.enterprise.context.ApplicationScoped;
+import jakarta.enterprise.inject.Instance;
 import jakarta.inject.Inject;
 
 import io.smallrye.mutiny.Uni;
 import org.jboss.logging.Logger;
-import org.pipelineframework.orchestrator.GrpcPipelineTransitionWorker;
 import org.pipelineframework.orchestrator.PipelineBundleCapabilities;
 import org.pipelineframework.orchestrator.PipelineOrchestratorConfig;
 import org.pipelineframework.orchestrator.PipelineReleaseRuntimeBeans;
 import org.pipelineframework.orchestrator.PipelineReleaseIdentityResolver;
+import org.pipelineframework.orchestrator.PipelineTransitionWorker;
 import org.pipelineframework.orchestrator.RestPipelineTransitionWorker;
 import org.pipelineframework.orchestrator.RegisteredRestWorkerTargets;
 import org.pipelineframework.orchestrator.TransitionPayloadEncoding;
@@ -35,7 +36,9 @@ public class DefaultPipelineWorkerAvailability implements PipelineWorkerAvailabi
     RestPipelineTransitionWorker restWorker;
 
     @Inject
-    GrpcPipelineTransitionWorker grpcWorker;
+    Instance<PipelineTransitionWorker> transitionWorkers;
+
+    PipelineTransitionWorker grpcWorker;
 
     @Inject
     PipelineWorkerRegistry workerRegistry;
@@ -57,7 +60,14 @@ public class DefaultPipelineWorkerAvailability implements PipelineWorkerAvailabi
                         "REST transition worker capability check failed: " + failure.getMessage()));
         }
         if (orchestratorConfig.workerGrpc().isEnabled()) {
-            return grpcWorker.capabilities()
+            PipelineTransitionWorker resolvedGrpcWorker;
+            try {
+                resolvedGrpcWorker = requireGrpcWorker();
+            } catch (IllegalStateException missingOrAmbiguous) {
+                return Uni.createFrom().item(PipelineWorkerAvailabilityResult.unavailable(
+                    "grpc", missingOrAmbiguous.getMessage()));
+            }
+            return resolvedGrpcWorker.capabilities()
                 .onItem().transformToUni(capability -> matchWithLifecycle("grpc", capability, request))
                 .onFailure().recoverWithItem(failure ->
                     PipelineWorkerAvailabilityResult.unavailable(
@@ -207,6 +217,27 @@ public class DefaultPipelineWorkerAvailability implements PipelineWorkerAvailabi
                     + " does not match active release artifact id " + request.artifactId());
         }
         return PipelineWorkerAvailabilityResult.available(providerName, capability);
+    }
+
+    private PipelineTransitionWorker requireGrpcWorker() {
+        if (grpcWorker != null) {
+            return grpcWorker;
+        }
+        if (transitionWorkers != null) {
+            List<PipelineTransitionWorker> resolved = transitionWorkers.stream()
+                .filter(worker -> "grpc".equalsIgnoreCase(worker.providerName()))
+                .toList();
+            if (resolved.size() > 1) {
+                throw new IllegalStateException(
+                    "Multiple gRPC PipelineTransitionWorker beans registered for pipeline.orchestrator.worker.grpc");
+            }
+            if (resolved.size() == 1) {
+                return resolved.getFirst();
+            }
+        }
+        throw new IllegalStateException(
+            "pipeline.orchestrator.worker.grpc.endpoint requires "
+                + "org.pipelineframework:pipelineframework-runtime-grpc on the classpath");
     }
 
     private PipelineWorkerRegistry workerRegistry() {

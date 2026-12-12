@@ -8,7 +8,7 @@ import java.util.concurrent.atomic.AtomicLong;
 /**
  * Bounded nonce replay guard for signed transition-worker server protocols.
  */
-final class TransitionWorkerNonceReplayGuard {
+public final class TransitionWorkerNonceReplayGuard {
 
     private static final int MAX_ACCEPTED_NONCES = 10_000;
     private static final long PURGE_INTERVAL_MS = 30_000L;
@@ -16,7 +16,10 @@ final class TransitionWorkerNonceReplayGuard {
     private final ConcurrentHashMap<String, Long> acceptedNonces = new ConcurrentHashMap<>();
     private final AtomicLong lastPurgeEpochMs = new AtomicLong();
 
-    synchronized boolean accept(String nonce, long timestampEpochMs, long nowEpochMs, long toleranceMs) {
+    public TransitionWorkerNonceReplayGuard() {
+    }
+
+    public synchronized boolean accept(String nonce, long timestampEpochMs, long nowEpochMs, long toleranceMs) {
         if (nonce == null || nonce.isBlank()) {
             return false;
         }
@@ -28,7 +31,7 @@ final class TransitionWorkerNonceReplayGuard {
         return accepted;
     }
 
-    synchronized boolean seen(String nonce, long nowEpochMs, long toleranceMs) {
+    public synchronized boolean seen(String nonce, long nowEpochMs, long toleranceMs) {
         if (nonce == null || nonce.isBlank()) {
             return false;
         }

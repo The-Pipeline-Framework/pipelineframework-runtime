@@ -8,12 +8,11 @@ import java.util.concurrent.CancellationException;
 import java.util.concurrent.CompletionException;
 import java.util.concurrent.TimeoutException;
 
-import io.grpc.Status;
-import io.grpc.StatusRuntimeException;
 import jakarta.ws.rs.ProcessingException;
 import jakarta.ws.rs.WebApplicationException;
 import jakarta.ws.rs.core.Response;
 import org.junit.jupiter.api.Test;
+import org.pipelineframework.context.DispatchDeadlineExceededException;
 import org.pipelineframework.orchestrator.TransitionWorkerFailureException;
 import org.pipelineframework.runtime.core.resilience.CircuitIdentity;
 import org.pipelineframework.runtime.core.resilience.CircuitOpen;
@@ -61,14 +60,11 @@ class TransportBoundaryFailureClassifierTest {
     }
 
     @Test
-    void classifiesGrpcFailures() {
-        assertEquals(TransportBoundaryFailureCategory.TIMEOUT, classify(grpc(Status.DEADLINE_EXCEEDED), false));
-        assertEquals(TransportBoundaryFailureCategory.AUTH, classify(grpc(Status.UNAUTHENTICATED), false));
-        assertEquals(TransportBoundaryFailureCategory.AUTH, classify(grpc(Status.PERMISSION_DENIED), false));
-        assertEquals(TransportBoundaryFailureCategory.UNAVAILABLE, classify(grpc(Status.UNAVAILABLE), false));
-        assertEquals(TransportBoundaryFailureCategory.PROTOCOL, classify(grpc(Status.INVALID_ARGUMENT), false));
-        assertEquals(TransportBoundaryFailureCategory.CANCELLED, classify(grpc(Status.CANCELLED), false));
-        assertEquals(TransportBoundaryFailureCategory.REMOTE_SERVER, classify(grpc(Status.INTERNAL), false));
+    void classifiesDispatchDeadlineExceededAsTimeout() {
+        long now = System.currentTimeMillis();
+        assertEquals(
+            TransportBoundaryFailureCategory.TIMEOUT,
+            classify(new DispatchDeadlineExceededException(now - 1_000L, now, "rest-server"), false));
     }
 
     @Test
@@ -123,9 +119,5 @@ class TransportBoundaryFailureClassifierTest {
 
     private WebApplicationException rest(int status) {
         return new WebApplicationException(Response.status(status).build());
-    }
-
-    private StatusRuntimeException grpc(Status status) {
-        return new StatusRuntimeException(status);
     }
 }

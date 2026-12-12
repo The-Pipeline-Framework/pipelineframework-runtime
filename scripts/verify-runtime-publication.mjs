@@ -7,6 +7,8 @@ export const expectedDeployability = new Map([
   ['pipelineframework-runtime-parent', true],
   ['pipelineframework', true],
   ['pipelineframework-deployment', true],
+  ['pipelineframework-runtime-grpc', true],
+  ['pipelineframework-runtime-grpc-deployment', true],
   ['pipelineframework-runtime-aws', true],
   ['pipelineframework-runtime-aws-deployment', true],
   ['pipelineframework-runtime-kafka', true],

@@ -14,23 +14,23 @@ import io.grpc.Status;
 public final class RpcMetrics {
     private RpcMetrics() { }
 
-    private static RpcMetricsRecorder delegate() {
-        return TelemetryCompatibilityAccess.adapter(RpcMetricsRecorder.class, RpcMetricsRecorder::new);
-    }
-
     public static void recordGrpcServer(String service, String method, Status.Code code, long durationNanos) {
-        delegate().recordGrpcServer(service, method, code, durationNanos);
+        Status.Code resolved = code == null ? Status.Code.UNKNOWN : code;
+        RpcMetricsRecorder.recordServerCode(service, method, resolved.value(), durationNanos);
     }
 
     public static void recordGrpcServer(String service, String method, Status status, long durationNanos) {
-        delegate().recordGrpcServer(service, method, status, durationNanos);
+        Status.Code code = status == null ? Status.Code.UNKNOWN : status.getCode();
+        recordGrpcServer(service, method, code, durationNanos);
     }
 
     public static void recordGrpcClient(String service, String method, Status.Code code, long durationNanos) {
-        delegate().recordGrpcClient(service, method, code, durationNanos);
+        Status.Code resolved = code == null ? Status.Code.UNKNOWN : code;
+        RpcMetricsRecorder.recordClientCode(service, method, resolved.value(), durationNanos);
     }
 
     public static void recordGrpcClient(String service, String method, Status status, long durationNanos) {
-        delegate().recordGrpcClient(service, method, status, durationNanos);
+        Status.Code code = status == null ? Status.Code.UNKNOWN : status.getCode();
+        recordGrpcClient(service, method, code, durationNanos);
     }
 }

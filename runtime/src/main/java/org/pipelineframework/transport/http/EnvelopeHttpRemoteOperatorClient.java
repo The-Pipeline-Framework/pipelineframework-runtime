@@ -32,7 +32,7 @@ import java.util.UUID;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.CompletionStage;
 
-import io.grpc.StatusRuntimeException;
+import org.pipelineframework.context.DispatchDeadlineExceededException;
 import org.pipelineframework.context.DispatchDeadlineValidator;
 import org.pipelineframework.context.PipelineContext;
 import org.pipelineframework.context.PipelineContextHeaders;
@@ -247,7 +247,7 @@ public class EnvelopeHttpRemoteOperatorClient {
         if (remainingDeadlineMs != null && remainingDeadlineMs <= 0) {
             try {
                 DispatchDeadlineValidator.ensureNotExpired(deadlineEpochMs.getAsLong(), "remote-operator:" + operatorId);
-            } catch (StatusRuntimeException ex) {
+            } catch (DispatchDeadlineExceededException ex) {
                 throw new NonRetryableException("Remote operator deadline exceeded before dispatch", ex);
             }
         }

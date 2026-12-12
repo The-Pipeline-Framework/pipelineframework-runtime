@@ -92,6 +92,8 @@
         <module>spring-host-starter</module>
         <module>runtime</module>
         <module>deployment</module>
+        <module>runtime-grpc</module>
+        <module>runtime-grpc-deployment</module>
         <module>runtime-aws</module>
         <module>runtime-aws-deployment</module>
         <module>runtime-kafka</module>

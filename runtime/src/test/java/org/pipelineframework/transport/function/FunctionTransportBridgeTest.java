@@ -19,12 +19,11 @@ package org.pipelineframework.transport.function;
 import java.time.Duration;
 import java.util.List;
 
-import io.grpc.Status;
-import io.grpc.StatusRuntimeException;
 import io.smallrye.mutiny.Multi;
 import io.smallrye.mutiny.Uni;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
+import org.pipelineframework.context.DispatchDeadlineExceededException;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertNull;
@@ -78,8 +77,8 @@ class FunctionTransportBridgeTest {
                 FunctionTransportContext.ATTR_DEADLINE_EPOCH_MS,
                 Long.toString(System.currentTimeMillis() - 1_000L)));
 
-        StatusRuntimeException ex = assertThrows(
-            StatusRuntimeException.class,
+        DispatchDeadlineExceededException ex = assertThrows(
+            DispatchDeadlineExceededException.class,
             () -> FunctionTransportBridge.invokeOneToOne(
                 "hello",
                 expired,
@@ -90,7 +89,7 @@ class FunctionTransportBridgeTest {
                     "v1"),
                 unarySinkAdapter()));
 
-        assertEquals(Status.Code.DEADLINE_EXCEEDED, ex.getStatus().getCode());
+        assertEquals("function-transport", ex.boundary());
     }
 
     @Test

@@ -23,13 +23,14 @@ import jakarta.ws.rs.core.HttpHeaders;
 import jakarta.ws.rs.core.Response;
 
 import com.google.rpc.Status;
-import io.grpc.StatusRuntimeException;
 import org.jboss.logging.Logger;
 import org.jboss.resteasy.reactive.server.ServerExceptionMapper;
 import org.pipelineframework.cache.CacheMissException;
 import org.pipelineframework.cache.CachePolicyViolation;
+import org.pipelineframework.context.DispatchDeadlineExceededException;
 import org.pipelineframework.context.TransportDispatchMetadata;
 import org.pipelineframework.context.TransportDispatchMetadataHolder;
+import org.pipelineframework.invocation.TransportStatusExtractors;
 import org.pipelineframework.transport.http.ProtobufHttpContentTypes;
 import org.pipelineframework.transport.http.ProtobufHttpStatusMapper;
 
@@ -94,8 +95,10 @@ public class RestExceptionMapper {
                     .build();
             }
             Throwable rootCause = rootCause(ex);
-            if (rootCause instanceof StatusRuntimeException statusRuntimeException
-                && statusRuntimeException.getStatus().getCode() == io.grpc.Status.Code.DEADLINE_EXCEEDED) {
+            if (rootCause instanceof DispatchDeadlineExceededException
+                || TransportStatusExtractors.extractDirect(rootCause)
+                    .map(status -> status.code() == TransportStatusExtractors.CODE_DEADLINE_EXCEEDED)
+                    .orElse(false)) {
                 LOG.warn("Request exceeded absolute dispatch deadline", ex);
                 return Response.status(Response.Status.GATEWAY_TIMEOUT)
                     .entity("Deadline exceeded")

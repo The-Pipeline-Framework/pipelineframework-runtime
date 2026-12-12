@@ -19,10 +19,9 @@ public class PipelineTransitionWorkerSelector {
     RestPipelineTransitionWorker restWorker;
 
     @Inject
-    GrpcPipelineTransitionWorker grpcWorker;
-
-    @Inject
     Instance<PipelineTransitionWorker> transitionWorkers;
+
+    PipelineTransitionWorker grpcWorker;
 
     PipelineTransitionWorker sqsWorker;
 
@@ -60,30 +59,50 @@ public class PipelineTransitionWorkerSelector {
             return restWorker;
         }
         if (grpcEnabled) {
-            return grpcWorker;
+            return requireGrpcWorker();
         }
         return requireSqsWorker();
     }
 
+    private PipelineTransitionWorker requireGrpcWorker() {
+        return requireOptionalWorker(
+            grpcWorker,
+            "grpc",
+            "Multiple gRPC PipelineTransitionWorker beans registered for pipeline.orchestrator.worker.grpc",
+            "pipeline.orchestrator.worker.grpc.endpoint requires "
+                + "org.pipelineframework:pipelineframework-runtime-grpc on the classpath");
+    }
+
     private PipelineTransitionWorker requireSqsWorker() {
-        if (sqsWorker != null) {
-            return sqsWorker;
+        return requireOptionalWorker(
+            sqsWorker,
+            "sqs",
+            "Multiple SQS PipelineTransitionWorker beans registered for pipeline.orchestrator.worker.sqs",
+            "pipeline.orchestrator.worker.sqs.request-queue-url requires "
+                + "org.pipelineframework:pipelineframework-runtime-aws on the classpath");
+    }
+
+    private PipelineTransitionWorker requireOptionalWorker(
+        PipelineTransitionWorker directOverride,
+        String providerName,
+        String duplicateMessage,
+        String missingMessage
+    ) {
+        if (directOverride != null) {
+            return directOverride;
         }
         if (transitionWorkers != null) {
             java.util.List<PipelineTransitionWorker> resolved = transitionWorkers.stream()
-                .filter(worker -> "sqs".equalsIgnoreCase(worker.providerName()))
+                .filter(worker -> providerName.equalsIgnoreCase(worker.providerName()))
                 .toList();
             if (resolved.size() > 1) {
-                throw new IllegalStateException(
-                    "Multiple SQS PipelineTransitionWorker beans registered for pipeline.orchestrator.worker.sqs");
+                throw new IllegalStateException(duplicateMessage);
             }
             if (resolved.size() == 1) {
                 return resolved.getFirst();
             }
         }
-        throw new IllegalStateException(
-            "pipeline.orchestrator.worker.sqs.request-queue-url requires "
-                + "org.pipelineframework:pipelineframework-runtime-aws on the classpath");
+        throw new IllegalStateException(missingMessage);
     }
 
     private int remoteTargetCount(boolean restEnabled, boolean grpcEnabled, boolean sqsEnabled) {
@@ -98,7 +117,9 @@ public class PipelineTransitionWorkerSelector {
 
     private void validateStartup(boolean restEnabled, boolean grpcEnabled, boolean sqsEnabled) {
         validateIfEnabled(restEnabled, restWorker);
-        validateIfEnabled(grpcEnabled, grpcWorker);
+        if (grpcEnabled) {
+            validateIfEnabled(true, requireGrpcWorker());
+        }
         if (sqsEnabled) {
             validateIfEnabled(true, requireSqsWorker());
         }

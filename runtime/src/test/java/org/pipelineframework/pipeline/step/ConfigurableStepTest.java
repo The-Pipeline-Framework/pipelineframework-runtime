@@ -20,8 +20,6 @@ import static org.junit.jupiter.api.Assertions.*;
 
 import java.util.concurrent.CancellationException;
 
-import io.grpc.Status;
-import io.grpc.StatusRuntimeException;
 import io.smallrye.mutiny.CompositeException;
 import io.smallrye.mutiny.Uni;
 import org.junit.jupiter.api.Test;
@@ -85,12 +83,5 @@ class ConfigurableStepTest {
         TestStepOneToOne step = new TestStepOneToOne();
 
         assertFalse(step.shouldRetry(new CancellationException("HTTP server call cancelled")));
-    }
-
-    @Test
-    void shouldRetryRejectsGrpcCancelled() {
-        TestStepOneToOne step = new TestStepOneToOne();
-
-        assertFalse(step.shouldRetry(new StatusRuntimeException(Status.CANCELLED.withDescription("stream reset"))));
     }
 }
