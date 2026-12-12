@@ -65,4 +65,6 @@ test("publishes the optional AWS and Kafka runtime extensions", () => {
   assert.equal(expectedDeployability.get("pipelineframework-runtime-aws"), true);
   assert.equal(expectedDeployability.get("pipelineframework-runtime-aws-deployment"), true);
   assert.equal(expectedDeployability.get("pipelineframework-runtime-kafka"), true);
+  assert.equal(expectedDeployability.get("pipelineframework-runtime-release-resolver"), true);
+  assert.equal(expectedDeployability.get("pipelineframework-runtime-release-resolver-deployment"), true);
 });

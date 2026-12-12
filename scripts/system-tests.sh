@@ -48,6 +48,7 @@ for pom in [root_pom, *sorted(pathlib.Path(".").glob("*/pom.xml")), *sorted(path
         "pipelineframework-runtime-parent", "pipelineframework", "pipelineframework-deployment",
         "pipelineframework-runtime-aws", "pipelineframework-runtime-aws-deployment",
         "pipelineframework-runtime-kafka",
+        "pipelineframework-runtime-release-resolver", "pipelineframework-runtime-release-resolver-deployment",
         "pipelineframework-spring-host-starter", "pipelineframework-release-maven-plugin",
         "cache-plugin", "persistence-plugin", "repository-plugin",
     }:

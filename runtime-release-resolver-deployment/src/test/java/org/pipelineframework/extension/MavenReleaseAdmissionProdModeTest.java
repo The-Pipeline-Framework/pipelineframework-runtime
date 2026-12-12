@@ -50,12 +50,25 @@ class MavenReleaseAdmissionProdModeTest {
     void packagedNativeAdminResolvesAndVerifiesCanonicalMavenClosure() throws Exception {
         Path runner = build.getBuiltArtifactPath();
         Path runtime;
+        Path releaseResolverRuntime;
         try (var libraries = Files.list(runner.getParent().resolve("lib/main"))) {
-            runtime = libraries.filter(path -> path.getFileName().toString()
+            var jars = libraries.toList();
+            runtime = jars.stream().filter(path -> path.getFileName().toString()
                 .matches("org\\.pipelineframework\\.pipelineframework-[0-9].*\\.jar"))
+                .findFirst().orElseThrow();
+            releaseResolverRuntime = jars.stream().filter(path -> path.getFileName().toString()
+                .matches("org\\.pipelineframework\\.pipelineframework-runtime-release-resolver-[0-9].*\\.jar"))
                 .findFirst().orElseThrow();
         }
         try (var jar = new java.util.jar.JarFile(runtime.toFile())) {
+            var metadata = new java.util.Properties();
+            try (var input = jar.getInputStream(jar.getJarEntry("META-INF/quarkus-extension.properties"))) {
+                metadata.load(input);
+            }
+            assertNull(metadata.getProperty("parent-first-artifacts"),
+                "core runtime must not declare maven-resolver-spi parent-first metadata");
+        }
+        try (var jar = new java.util.jar.JarFile(releaseResolverRuntime.toFile())) {
             var metadata = new java.util.Properties();
             try (var input = jar.getInputStream(jar.getJarEntry("META-INF/quarkus-extension.properties"))) {
                 metadata.load(input);
