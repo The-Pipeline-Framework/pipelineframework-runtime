@@ -612,8 +612,10 @@ public class PersistenceService<T> implements ReactiveStreamSideEffectService<T>
      * @return true if the exception type is known to indicate transient database errors
      */
     private boolean isKnownTransientExceptionType(Throwable throwable) {
-        // SQL transient exceptions
-        if (throwable instanceof java.sql.SQLTransientException) {
+        // SQL transient exceptions and Mutiny/JDK deadline timeouts
+        if (throwable instanceof java.sql.SQLTransientException
+            || throwable instanceof io.smallrye.mutiny.TimeoutException
+            || throwable instanceof java.util.concurrent.TimeoutException) {
             return true;
         }
 

@@ -130,6 +130,38 @@ class JdbcSqlPersistenceProviderH2Test {
         assertEquals("Umbrella", findCustomer(ds, id4));
     }
 
+    @Test
+    @SuppressWarnings("unchecked")
+    void doesNotRestoreAutoCommitWhenRollbackFails() throws Exception {
+        DataSource ds = mock(DataSource.class);
+        Connection conn = mock(Connection.class);
+        java.sql.PreparedStatement ps = mock(java.sql.PreparedStatement.class);
+        when(ds.getConnection()).thenReturn(conn);
+        when(conn.getAutoCommit()).thenReturn(true);
+        when(conn.prepareStatement(org.mockito.ArgumentMatchers.anyString())).thenReturn(ps);
+        when(ps.executeBatch()).thenThrow(new java.sql.SQLException("batch write failed"));
+        org.mockito.Mockito.doThrow(new java.sql.SQLException("rollback failed")).when(conn).rollback();
+
+        Instance<DataSource> dsInstance = mock(Instance.class);
+        when(dsInstance.isResolvable()).thenReturn(true);
+        when(dsInstance.get()).thenReturn(ds);
+
+        JdbcSqlPersistenceProvider provider = new JdbcSqlPersistenceProvider(
+            dsInstance,
+            new SnapshotSqlAdapterRegistry(List.of(ADAPTER)),
+            config("h2", false));
+
+        InvoiceSnapshot i1 = new InvoiceSnapshot(UUID.randomUUID(), "Alice", BigDecimal.TEN);
+        InvoiceSnapshot i2 = new InvoiceSnapshot(UUID.randomUUID(), "Bob", BigDecimal.ONE);
+        assertThrows(
+            IllegalStateException.class,
+            () -> provider.persistBatch(List.of(i1, i2)).await().indefinitely());
+
+        org.mockito.Mockito.verify(conn).setAutoCommit(false);
+        org.mockito.Mockito.verify(conn, org.mockito.Mockito.never()).setAutoCommit(true);
+        org.mockito.Mockito.verify(conn).abort(org.mockito.ArgumentMatchers.any());
+    }
+
     private static int countRows(DataSource ds) throws Exception {
         try (Connection c = ds.getConnection();
              Statement s = c.createStatement();

@@ -367,6 +367,26 @@ class PersistenceServiceBatchTest {
     }
 
     @Test
+    void mutinyTimeoutExceptionIsClassifiedAsTransientNotNonRetryable() throws Exception {
+        StubBatchProvider provider = new StubBatchProvider(
+            false,
+            false,
+            batch -> Uni.createFrom().failure(new io.smallrye.mutiny.TimeoutException()),
+            batch -> Uni.createFrom().item(batch),
+            batch -> Uni.createFrom().item(batch),
+            item -> Uni.createFrom().failure(new io.smallrye.mutiny.TimeoutException()),
+            item -> Uni.createFrom().item(item));
+
+        PersistenceConfig cfg = config("ignore", Optional.empty(), true, 10, Optional.empty());
+        PersistenceService<CanonicalPayment> service = mappedService(List.of(provider), cfg, null);
+
+        io.smallrye.mutiny.TimeoutException thrown = assertThrows(
+            io.smallrye.mutiny.TimeoutException.class,
+            () -> service.process(new CanonicalPayment("p1")).await().atMost(Duration.ofSeconds(10)));
+        assertInstanceOf(io.smallrye.mutiny.TimeoutException.class, thrown);
+    }
+
+    @Test
     void respectsBatchOptOutAndOrderingOverride() throws Exception {
         ReactiveSqlPersistenceProvider provider = new ReactiveSqlPersistenceProvider();
 

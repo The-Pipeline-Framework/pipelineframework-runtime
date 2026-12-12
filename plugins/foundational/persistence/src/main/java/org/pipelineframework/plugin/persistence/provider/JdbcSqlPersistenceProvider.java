@@ -218,6 +218,7 @@ public class JdbcSqlPersistenceProvider implements PersistenceProvider<Object> {
         }
         String sql = selectSql(adapter.tableSpec(), mode);
         boolean committed = false;
+        boolean rollbackFailed = false;
         try (Connection connection = ds.getConnection()) {
             boolean previousAutoCommit = connection.getAutoCommit();
             connection.setAutoCommit(false);
@@ -242,6 +243,7 @@ public class JdbcSqlPersistenceProvider implements PersistenceProvider<Object> {
                     try {
                         connection.rollback();
                     } catch (SQLException suppressed) {
+                        rollbackFailed = true;
                         failure.addSuppressed(suppressed);
                     }
                 }
@@ -250,10 +252,18 @@ public class JdbcSqlPersistenceProvider implements PersistenceProvider<Object> {
                 }
                 throw new IllegalStateException("JDBC batch persistence failed", failure);
             } finally {
-                try {
-                    connection.setAutoCommit(previousAutoCommit);
-                } catch (SQLException ignored) {
-                    // Best-effort autoCommit restoration before returning connection to pool.
+                if (rollbackFailed) {
+                    try {
+                        connection.abort(Runnable::run);
+                    } catch (SQLException | RuntimeException ignored) {
+                        // Do not restore autoCommit after a failed rollback; abort/close discards the connection.
+                    }
+                } else {
+                    try {
+                        connection.setAutoCommit(previousAutoCommit);
+                    } catch (SQLException ignored) {
+                        // Best-effort autoCommit restoration before returning connection to pool.
+                    }
                 }
             }
         } catch (SQLException e) {
