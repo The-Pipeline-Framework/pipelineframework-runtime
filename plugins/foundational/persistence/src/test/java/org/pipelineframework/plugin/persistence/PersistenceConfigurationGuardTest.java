@@ -31,8 +31,7 @@ import org.junit.jupiter.api.Test;
 import org.pipelineframework.config.ParallelismPolicy;
 import org.pipelineframework.config.PipelineConfig;
 import org.pipelineframework.persistence.PersistenceProvider;
-import org.pipelineframework.plugin.persistence.provider.ReactivePanachePersistenceProvider;
-import org.pipelineframework.plugin.persistence.provider.StatelessReactivePersistenceProvider;
+import org.pipelineframework.plugin.persistence.provider.ReactiveSqlPersistenceProvider;
 
 import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertNotNull;
@@ -48,7 +47,7 @@ class PersistenceConfigurationGuardTest {
         PersistenceConfig badDup = config("upsertt", Optional.empty(), true, 64, 30, Optional.empty());
         PersistenceConfigurationGuard guard = guardWith(
             badDup,
-            List.of(new StatelessReactivePersistenceProvider()),
+            List.of(new ReactiveSqlPersistenceProvider()),
             ParallelismPolicy.AUTO);
 
         IllegalStateException startupFailure = assertThrows(IllegalStateException.class, guard::validateAndAdvise);
@@ -63,7 +62,7 @@ class PersistenceConfigurationGuardTest {
         PersistenceConfig zeroBatch = config("ignore", Optional.empty(), true, 0, 30, Optional.empty());
         PersistenceConfigurationGuard zeroBatchGuard = guardWith(
             zeroBatch,
-            List.of(new StatelessReactivePersistenceProvider()),
+            List.of(new ReactiveSqlPersistenceProvider()),
             ParallelismPolicy.AUTO);
         IllegalStateException batchError = assertThrows(IllegalStateException.class, zeroBatchGuard::validateAndAdvise);
         assertTrue(batchError.getMessage().contains("persistence.batch.max-size"));
@@ -71,7 +70,7 @@ class PersistenceConfigurationGuardTest {
         PersistenceConfig zeroTimeout = config("ignore", Optional.empty(), true, 64, 0, Optional.empty());
         PersistenceConfigurationGuard zeroTimeoutGuard = guardWith(
             zeroTimeout,
-            List.of(new StatelessReactivePersistenceProvider()),
+            List.of(new ReactiveSqlPersistenceProvider()),
             ParallelismPolicy.AUTO);
         IllegalStateException timeoutError = assertThrows(IllegalStateException.class, zeroTimeoutGuard::validateAndAdvise);
         assertTrue(timeoutError.getMessage().contains("persistence.vertx-context-timeout-seconds"));
@@ -82,14 +81,14 @@ class PersistenceConfigurationGuardTest {
         PersistenceConfig badOrdering = config("ignore", Optional.empty(), true, 64, 30, Optional.of("INVALID"));
         PersistenceConfigurationGuard orderingGuard = guardWith(
             badOrdering,
-            List.of(new StatelessReactivePersistenceProvider()),
+            List.of(new ReactiveSqlPersistenceProvider()),
             ParallelismPolicy.AUTO);
         assertThrows(IllegalStateException.class, orderingGuard::validateAndAdvise);
 
         PersistenceConfig badProvider = config("ignore", Optional.of("com.example.MissingProvider"), true, 64, 30, Optional.empty());
         PersistenceConfigurationGuard providerGuard = guardWith(
             badProvider,
-            List.of(new StatelessReactivePersistenceProvider()),
+            List.of(new ReactiveSqlPersistenceProvider()),
             ParallelismPolicy.AUTO);
         IllegalStateException providerError = assertThrows(IllegalStateException.class, providerGuard::validateAndAdvise);
         assertTrue(providerError.getMessage().contains("does not match any discovered provider"));
@@ -129,7 +128,7 @@ class PersistenceConfigurationGuardTest {
         PersistenceConfig failBatch = config("fail", Optional.empty(), true, 64, 30, Optional.empty());
         PersistenceConfigurationGuard guard = guardWith(
             failBatch,
-            List.of(new StatelessReactivePersistenceProvider()),
+            List.of(new ReactiveSqlPersistenceProvider()),
             ParallelismPolicy.AUTO);
 
         List<String> advisories = guard.validateAndAdvise();
@@ -140,7 +139,7 @@ class PersistenceConfigurationGuardTest {
         PersistenceConfig ignoreBatch = config("ignore", Optional.empty(), true, 64, 30, Optional.empty());
         PersistenceConfigurationGuard cleanGuard = guardWith(
             ignoreBatch,
-            List.of(new StatelessReactivePersistenceProvider()),
+            List.of(new ReactiveSqlPersistenceProvider()),
             ParallelismPolicy.AUTO);
         assertTrue(cleanGuard.validateAndAdvise().isEmpty());
     }
@@ -150,7 +149,7 @@ class PersistenceConfigurationGuardTest {
         PersistenceConfig noBatchAuto = config("ignore", Optional.empty(), false, 64, 30, Optional.empty());
         PersistenceConfigurationGuard guard = guardWith(
             noBatchAuto,
-            List.of(new StatelessReactivePersistenceProvider()),
+            List.of(new ReactiveSqlPersistenceProvider()),
             ParallelismPolicy.AUTO);
 
         List<String> advisories = guard.validateAndAdvise();
@@ -164,30 +163,53 @@ class PersistenceConfigurationGuardTest {
         PersistenceConfig explicitOrdering = config("ignore", Optional.empty(), false, 64, 30, Optional.of("STRICT_ADVISED"));
         PersistenceConfigurationGuard strictGuard = guardWith(
             explicitOrdering,
-            List.of(new StatelessReactivePersistenceProvider()),
+            List.of(new ReactiveSqlPersistenceProvider()),
             ParallelismPolicy.AUTO);
         assertTrue(strictGuard.validateAndAdvise().isEmpty());
 
         // SEQUENTIAL pipeline policy also suppresses the ordering advisory.
         PersistenceConfigurationGuard seqGuard = guardWith(
             noBatchAuto,
-            List.of(new StatelessReactivePersistenceProvider()),
+            List.of(new ReactiveSqlPersistenceProvider()),
             ParallelismPolicy.SEQUENTIAL);
         assertTrue(seqGuard.validateAndAdvise().isEmpty());
     }
 
     @Test
-    void advisesWhenBatchingIsEnabledWithNonBatchingPanacheProvider() throws Exception {
-        PersistenceConfig panacheConfig = config(
-            "ignore",
-            Optional.of(PersistenceConstants.REACTIVE_PROVIDER_CLASS),
-            true,
-            64,
-            30,
-            Optional.empty());
+    void rejectsUnknownSqlDialectAtStartup() throws Exception {
+        PersistenceConfig badDialect = config(
+            "ignore", Optional.empty(), true, 64, 30, Optional.empty(), "oracle-unknown");
         PersistenceConfigurationGuard guard = guardWith(
-            panacheConfig,
-            List.of(new ReactivePanachePersistenceProvider()),
+            badDialect,
+            List.of(new ReactiveSqlPersistenceProvider()),
+            ParallelismPolicy.AUTO);
+
+        IllegalStateException failure = assertThrows(IllegalStateException.class, guard::validateAndAdvise);
+        assertTrue(failure.getMessage().contains("oracle-unknown"));
+    }
+
+    @Test
+    void advisesWhenBatchingIsEnabledWithNonBatchingProvider() throws Exception {
+        PersistenceProvider<Object> singleItemProvider = new PersistenceProvider<>() {
+            @Override
+            public Class<Object> type() {
+                return Object.class;
+            }
+
+            @Override
+            public io.smallrye.mutiny.Uni<Object> persist(Object entity) {
+                return io.smallrye.mutiny.Uni.createFrom().item(entity);
+            }
+
+            @Override
+            public boolean supports(Object entity) {
+                return entity != null;
+            }
+        };
+        PersistenceConfig singleItemConfig = config("ignore", Optional.empty(), true, 64, 30, Optional.empty());
+        PersistenceConfigurationGuard guard = guardWith(
+            singleItemConfig,
+            List.of(singleItemProvider),
             ParallelismPolicy.AUTO);
 
         List<String> advisories = guard.validateAndAdvise();
@@ -201,7 +223,7 @@ class PersistenceConfigurationGuardTest {
         PersistenceService<Object> service = new PersistenceService<>();
         service.config = zeroBatch;
         service.persistenceManager = managerWithProviders(
-            List.of(new StatelessReactivePersistenceProvider()), zeroBatch);
+            List.of(new ReactiveSqlPersistenceProvider()), zeroBatch);
 
         IllegalStateException failure = assertThrows(IllegalStateException.class, service::supportsStreamExecution);
         assertTrue(failure.getMessage().contains("persistence.batch.max-size"));
@@ -251,6 +273,18 @@ class PersistenceConfigurationGuardTest {
         int vertxContextTimeoutSeconds,
         Optional<String> ordering
     ) {
+        return config(duplicateKey, providerClass, batchEnabled, batchMaxSize, vertxContextTimeoutSeconds, ordering, "postgresql");
+    }
+
+    private static PersistenceConfig config(
+        String duplicateKey,
+        Optional<String> providerClass,
+        boolean batchEnabled,
+        int batchMaxSize,
+        int vertxContextTimeoutSeconds,
+        Optional<String> ordering,
+        String sqlDialect
+    ) {
         return new PersistenceConfig() {
             @Override
             public String duplicateKey() {
@@ -280,6 +314,16 @@ class PersistenceConfigurationGuardTest {
             @Override
             public Optional<String> ordering() {
                 return ordering;
+            }
+
+            @Override
+            public String sqlDialect() {
+                return sqlDialect;
+            }
+
+            @Override
+            public boolean schemaAutoCreate() {
+                return false;
             }
         };
     }

@@ -24,6 +24,10 @@ integration tests. It consumes compiler and framework-neutral contracts as relea
   and consume released artifacts. Runtime-owned unit/provider/deployment integration tests stay here.
 - Preserve equivalent cardinality, failure, lineage, replay, and generated-boundary behavior across supported
   runtime adapters unless a difference is explicit and tested.
+- Foundational `persistence-plugin` is zero-ORM (ADR-0100): `ReactiveSqlPersistenceProvider` (default, Vert.x Mutiny
+  `Pool`) and `JdbcSqlPersistenceProvider` (explicitly offloaded off Vert.x event-loop threads over `DataSource`).
+  Do not reintroduce Hibernate or JPA dependencies into `persistence-plugin`, and keep `io.vertx.mutiny.sqlclient.*`
+  isolated behind optional classpath checks so JDBC-only apps start cleanly without `quarkus-reactive-pg-client`.
 
 ## Cross-repository changes
 

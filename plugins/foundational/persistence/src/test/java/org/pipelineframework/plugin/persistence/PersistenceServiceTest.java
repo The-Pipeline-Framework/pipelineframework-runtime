@@ -206,7 +206,7 @@ class PersistenceServiceTest {
         PersistenceManager manager = mock(PersistenceManager.class);
         PersistenceService<TestEntity> service = new PersistenceService<>();
         service.persistenceManager = manager;
-        service.config = config("ignore", Optional.of(PersistenceConstants.VTHREAD_PROVIDER_CLASS));
+        service.config = config("ignore", Optional.of(PersistenceConstants.JDBC_SQL_PROVIDER_CLASS));
 
         TestEntity entity = new TestEntity();
         AtomicBoolean calledOnEventLoop = new AtomicBoolean(true);
@@ -263,6 +263,16 @@ class PersistenceServiceTest {
             @Override
             public Optional<String> ordering() {
                 return Optional.empty();
+            }
+
+            @Override
+            public String sqlDialect() {
+                return "postgresql";
+            }
+
+            @Override
+            public boolean schemaAutoCreate() {
+                return false;
             }
         };
     }

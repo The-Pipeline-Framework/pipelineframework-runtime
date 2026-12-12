@@ -2,7 +2,6 @@ package org.pipelineframework.plugin.persistence;
 
 import java.sql.SQLException;
 import java.util.Optional;
-import jakarta.persistence.PersistenceException;
 
 import io.smallrye.mutiny.Uni;
 import io.smallrye.mutiny.helpers.test.UniAssertSubscriber;
@@ -25,7 +24,7 @@ class PersistenceServiceDuplicateKeyTest {
         PersistenceService<TestEntity> service = service(manager, config);
 
         TestEntity entity = new TestEntity();
-        PersistenceException wrapper = new PersistenceException("Failed to persist entity");
+        IllegalStateException wrapper = new IllegalStateException("Failed to persist entity");
         wrapper.addSuppressed(new PgException(
             "duplicate key value violates unique constraint \"paymentrecord_pkey\"",
             "ERROR",
@@ -47,7 +46,7 @@ class PersistenceServiceDuplicateKeyTest {
         PersistenceService<TestEntity> service = service(manager, ignorePolicyConfig());
 
         TestEntity entity = new TestEntity();
-        PersistenceException wrapper = new PersistenceException("Failed to persist entity",
+        IllegalStateException wrapper = new IllegalStateException("Failed to persist entity",
             new PgException(
                 "duplicate key value violates unique constraint \"paymentrecord_pkey\"",
                 "ERROR",

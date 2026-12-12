@@ -18,14 +18,13 @@ package org.pipelineframework.plugin.persistence;
 
 import java.util.List;
 import java.util.Objects;
-import jakarta.persistence.PersistenceException;
 
 /**
  * Signals that a non-atomic sequential batch fallback committed a leading prefix of entities
  * before failing on a subsequent entity, allowing callers to emit committed progress without
  * replaying already-committed inserts.
  */
-public final class PartialBatchPersistenceException extends PersistenceException {
+public final class PartialBatchPersistenceException extends RuntimeException {
 
     private final List<?> committedEntities;
     private final int failedIndex;

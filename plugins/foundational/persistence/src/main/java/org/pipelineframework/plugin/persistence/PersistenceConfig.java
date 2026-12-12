@@ -78,4 +78,26 @@ public interface PersistenceConfig {
      * @return optional ordering requirement override
      */
     Optional<String> ordering();
+
+    /**
+     * SQL dialect used by zero-ORM SQL snapshot persistence providers ({@code postgresql},
+     * {@code mysql}, or {@code h2}). Defaults to {@code postgresql}.
+     *
+     * @return SQL dialect name
+     */
+    @WithName("sql.dialect")
+    @WithDefault("postgresql")
+    String sqlDialect();
+
+    /**
+     * Enables automatic execution of generated {@code CREATE TABLE IF NOT EXISTS} DDL at startup
+     * for registered {@code SnapshotSqlAdapter} beans. Intended for local development and tests;
+     * production deployments should manage schema migrations explicitly (for example with Flyway or
+     * Liquibase).
+     *
+     * @return {@code true} to execute DDL at startup, {@code false} by default
+     */
+    @WithName("schema.auto-create")
+    @WithDefault("false")
+    boolean schemaAutoCreate();
 }
