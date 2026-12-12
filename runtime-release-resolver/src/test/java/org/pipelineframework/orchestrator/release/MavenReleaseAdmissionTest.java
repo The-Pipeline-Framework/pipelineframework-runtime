@@ -25,6 +25,8 @@ import org.pipelineframework.orchestrator.PipelineBundleCapabilities;
 import org.pipelineframework.orchestrator.PipelineBundleStepDescriptor;
 import org.pipelineframework.orchestrator.PipelineOrchestratorConfig;
 import org.pipelineframework.orchestrator.release.dto.HostedReleaseRegisterRequest;
+import org.pipelineframework.orchestrator.release.maven.MavenPipelineReleaseRegistrar;
+import org.pipelineframework.orchestrator.release.maven.MavenReleaseClosureAdmissionResolver;
 
 /** Only the external Maven repository is a fixture; admission, storage and registry are real. */
 class MavenReleaseAdmissionTest {
@@ -274,7 +276,8 @@ class MavenReleaseAdmissionTest {
             var profile = new org.pipelineframework.deployment.release.ResolverProfile(true,
                 Optional.of(new org.pipelineframework.deployment.release.MavenResolverConfiguration(settings,
                     directory.resolve("operation-cache"), List.of(URI.create(remote)))), Optional.empty());
-            var record = registrar.validateAsync("tenant", PIPELINE, descriptor.toString(), 1000L, profile,
+            var mavenRegistrar = new MavenPipelineReleaseRegistrar(registrar, new MavenReleaseClosureAdmissionResolver());
+            var record = mavenRegistrar.validateAsync("tenant", PIPELINE, descriptor.toString(), 1000L, profile,
                 org.pipelineframework.deployment.release.CredentialResolver.NONE).await().indefinitely();
             assertTrue(authenticated.get() > 0);
             assertArrayEquals(original, Files.readAllBytes(descriptor));
@@ -292,7 +295,8 @@ class MavenReleaseAdmissionTest {
         var profile = new org.pipelineframework.deployment.release.ResolverProfile(true,
             Optional.of(new org.pipelineframework.deployment.release.MavenResolverConfiguration(null,
                 directory.resolve("operation-cache"), List.of(repository.toUri()))), Optional.empty());
-        assertThrows(IllegalArgumentException.class, () -> registrar.validate("tenant", PIPELINE, descriptor.toString(),
+        var mavenRegistrar = new MavenPipelineReleaseRegistrar(registrar, new MavenReleaseClosureAdmissionResolver());
+        assertThrows(IllegalArgumentException.class, () -> mavenRegistrar.validate("tenant", PIPELINE, descriptor.toString(),
             1000L, profile, org.pipelineframework.deployment.release.CredentialResolver.NONE));
         assertFalse(Files.exists(directory.resolve("store")), "explicit resolver must verify the entire closure before storage");
     }
@@ -303,7 +307,8 @@ class MavenReleaseAdmissionTest {
         var profile = new org.pipelineframework.deployment.release.ResolverProfile(true,
             Optional.of(new org.pipelineframework.deployment.release.MavenResolverConfiguration(null,
                 directory.resolve("operation-cache"), List.of(URI.create("https://operation-user:operation-secret@example.invalid/maven")))), Optional.empty());
-        var failure = assertThrows(IllegalArgumentException.class, () -> registrar.validate("tenant", PIPELINE,
+        var mavenRegistrar = new MavenPipelineReleaseRegistrar(registrar, new MavenReleaseClosureAdmissionResolver());
+        var failure = assertThrows(IllegalArgumentException.class, () -> mavenRegistrar.validate("tenant", PIPELINE,
             descriptor.toString(), 1000L, profile, org.pipelineframework.deployment.release.CredentialResolver.NONE));
         assertFalse(failure.getMessage().contains("operation-secret"));
         assertFalse(Files.exists(directory.resolve("store")));
@@ -315,7 +320,8 @@ class MavenReleaseAdmissionTest {
         var profile = new org.pipelineframework.deployment.release.ResolverProfile(true,
             Optional.of(new org.pipelineframework.deployment.release.MavenResolverConfiguration(directory.resolve("missing-operation-settings.xml"),
                 directory.resolve("operation-cache"), List.of(repository.toUri()))), Optional.empty());
-        assertThrows(IllegalArgumentException.class, () -> registrar.validate("tenant", PIPELINE,
+        var mavenRegistrar = new MavenPipelineReleaseRegistrar(registrar, new MavenReleaseClosureAdmissionResolver());
+        assertThrows(IllegalArgumentException.class, () -> mavenRegistrar.validate("tenant", PIPELINE,
             descriptor.toString(), 1000L, profile, org.pipelineframework.deployment.release.CredentialResolver.NONE));
         assertFalse(Files.exists(directory.resolve("store")));
     }

@@ -96,6 +96,8 @@
         <module>runtime-aws-deployment</module>
         <module>runtime-kafka</module>
         <module>tpf-release-resolver</module>
+        <module>runtime-release-resolver</module>
+        <module>runtime-release-resolver-deployment</module>
         <module>release-producer</module>
         <module>release-maven-plugin</module>
         <module>plugins</module>

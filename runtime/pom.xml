@@ -63,11 +63,6 @@
     <dependencies>
         <dependency>
             <groupId>org.pipelineframework</groupId>
-            <artifactId>pipelineframework-release-resolver</artifactId>
-            <version>${project.version}</version>
-        </dependency>
-        <dependency>
-            <groupId>org.pipelineframework</groupId>
             <artifactId>pipelineframework-runtime-api</artifactId>
             <version>${tpf.contracts.version}</version>
         </dependency>
@@ -277,6 +272,11 @@
                                     <exclude>io.quarkiverse.amazonservices:*</exclude>
                                     <exclude>org.apache.kafka:*</exclude>
                                     <exclude>io.smallrye.reactive:smallrye-reactive-messaging-kafka*</exclude>
+                                    <exclude>org.pipelineframework:pipelineframework-release-resolver</exclude>
+                                    <exclude>org.apache.maven:maven-resolver-provider:*:*:compile</exclude>
+                                    <exclude>org.apache.maven:maven-resolver-provider:*:*:runtime</exclude>
+                                    <exclude>org.apache.maven.resolver:*:*:*:compile</exclude>
+                                    <exclude>org.apache.maven.resolver:*:*:*:runtime</exclude>
                                 </excludes>
                                 <includes>
                                     <include>org.pipelineframework:pipelineframework-runtime-api</include>
@@ -284,7 +284,6 @@
                                     <include>org.pipelineframework:pipelineframework-runtime-protocol</include>
                                     <include>org.pipelineframework:pipelineframework-api</include>
                                     <include>org.pipelineframework:pipelineframework-runtime-core</include>
-                                    <include>org.pipelineframework:pipelineframework-release-resolver</include>
                                     <include>org.pipelineframework:pipelineframework-runtime-spi</include>
                                     <include>org.pipelineframework:pipelineframework-dsl</include>
                                     <include>org.pipelineframework:pipelineframework-semantic-model</include>
@@ -372,11 +371,6 @@
                 </executions>
                 <configuration>
                     <deployment>org.pipelineframework:pipelineframework-deployment:${project.version}</deployment>
-                    <!-- Quarkus already loads Resolver API/impl in the parent. Its service-role
-                         SPI must share that loader for native Maven release admission. -->
-                    <parentFirstArtifacts>
-                        <parentFirstArtifact>org.apache.maven.resolver:maven-resolver-spi</parentFirstArtifact>
-                    </parentFirstArtifacts>
                 </configuration>
             </plugin>
             <!-- Versions Maven Plugin for consistent version management across modules -->

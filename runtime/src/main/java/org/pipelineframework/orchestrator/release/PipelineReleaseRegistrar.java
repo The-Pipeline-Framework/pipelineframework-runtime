@@ -1,31 +1,40 @@
+/*
+ * Copyright (c) 2023-2026 Mariano Barcia
+ *
+ * Licensed under the Apache License, Version 2.0 (the "License");
+ * you may not use this file except in compliance with the License.
+ * You may obtain a copy of the License at
+ *
+ *     http://www.apache.org/licenses/LICENSE-2.0
+ *
+ * Unless required by applicable law or agreed to in writing, software
+ * distributed under the License is distributed on an "AS IS" BASIS,
+ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+ * See the License for the specific language governing permissions and
+ * limitations under the License.
+ */
 package org.pipelineframework.orchestrator.release;
 
-import java.io.IOException;
 import java.io.InputStream;
-import java.net.URI;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.security.MessageDigest;
 import java.security.NoSuchAlgorithmException;
-import java.util.Comparator;
+import java.util.ArrayList;
 import java.util.HexFormat;
 import java.util.List;
 import java.util.Locale;
 import java.util.Optional;
-import java.util.Objects;
-import java.util.function.Supplier;
+import java.util.ServiceLoader;
 import java.util.Set;
 import java.util.jar.JarFile;
 
 import io.smallrye.mutiny.Uni;
 import io.smallrye.mutiny.infrastructure.Infrastructure;
 import jakarta.enterprise.context.ApplicationScoped;
+import jakarta.enterprise.inject.Instance;
 import jakarta.inject.Inject;
 
-import org.pipelineframework.deployment.release.CredentialResolver;
-import org.pipelineframework.deployment.release.MavenResolverConfiguration;
-import org.pipelineframework.deployment.release.ReleaseVerifier;
-import org.pipelineframework.deployment.release.ResolverProfile;
 import org.pipelineframework.orchestrator.LocalPipelineReleaseArtifactStore;
 import org.pipelineframework.orchestrator.PipelineOrchestratorConfig;
 import org.pipelineframework.orchestrator.PipelineReleaseArtifactStore;
@@ -37,6 +46,9 @@ import org.pipelineframework.orchestrator.PipelineReleaseStoredArtifact;
  */
 @ApplicationScoped
 public class PipelineReleaseRegistrar {
+
+    static final String MISSING_MAVEN_RESOLVER_MESSAGE =
+        "Canonical maven: release admission requires org.pipelineframework:pipelineframework-runtime-release-resolver on the runtime classpath";
 
     private static final Set<String> SUPPORTED_KINDS = Set.of(
         "jar",
@@ -61,36 +73,23 @@ public class PipelineReleaseRegistrar {
     @Inject
     PipelineOrchestratorConfig orchestratorConfig;
 
+    @Inject
+    Instance<ReleaseClosureAdmissionResolver> closureResolvers;
+
     public PipelineReleaseRecord validate(
         String tenantId,
         String pipelineId,
         String releaseDescriptorPath,
         long nowEpochMs) {
-        return validateWithResolver(tenantId, pipelineId, releaseDescriptorPath, nowEpochMs,
-            this::resolverProfile, CredentialResolver.NONE);
+        return validateWithClosureResolver(tenantId, pipelineId, releaseDescriptorPath, nowEpochMs, null);
     }
 
-    /** Uses a caller-owned operation resolver; keep its credential lease open through completion. */
-    public PipelineReleaseRecord validate(
+    public PipelineReleaseRecord validateWithClosureResolver(
         String tenantId,
         String pipelineId,
         String releaseDescriptorPath,
         long nowEpochMs,
-        ResolverProfile profile,
-        CredentialResolver credentials) {
-        Objects.requireNonNull(profile, "profile");
-        Objects.requireNonNull(credentials, "credentials");
-        return validateWithResolver(tenantId, pipelineId, releaseDescriptorPath, nowEpochMs,
-            () -> profile, credentials);
-    }
-
-    private PipelineReleaseRecord validateWithResolver(
-        String tenantId,
-        String pipelineId,
-        String releaseDescriptorPath,
-        long nowEpochMs,
-        Supplier<ResolverProfile> profile,
-        CredentialResolver credentials) {
+        ReleaseClosureAdmissionResolver overrideResolver) {
         validateRequired("tenantId", tenantId);
         validateRequired("pipelineId", pipelineId);
         validateRequired("releaseDescriptorPath", releaseDescriptorPath);
@@ -101,7 +100,7 @@ public class PipelineReleaseRegistrar {
         PipelineReleaseDescriptor descriptor = loader().load(descriptorPath);
         validateDescriptorIdentity(pipelineId, descriptor);
         ValidatedArtifact primary = descriptor.artifacts().stream().anyMatch(artifact -> artifact.uri().startsWith("maven:"))
-            ? validateResolvedArtifacts(descriptorPath, descriptor, profile.get(), credentials)
+            ? validateResolvedArtifacts(descriptorPath, descriptor, overrideResolver)
             : validateArtifacts(descriptor);
         PipelineContractDescriptor contract = primary.contract()
             .orElseThrow(() -> new IllegalArgumentException(
@@ -134,16 +133,14 @@ public class PipelineReleaseRegistrar {
             .runSubscriptionOn(Infrastructure.getDefaultWorkerPool());
     }
 
-    /** Asynchronous operation-scoped validation; the caller retains the credential lease until termination. */
-    public Uni<PipelineReleaseRecord> validateAsync(
+    public Uni<PipelineReleaseRecord> validateAsyncWithClosureResolver(
         String tenantId,
         String pipelineId,
         String releaseDescriptorPath,
         long nowEpochMs,
-        ResolverProfile profile,
-        CredentialResolver credentials) {
-        return Uni.createFrom().item(() -> validate(tenantId, pipelineId, releaseDescriptorPath, nowEpochMs,
-                profile, credentials))
+        ReleaseClosureAdmissionResolver overrideResolver) {
+        return Uni.createFrom().item(() -> validateWithClosureResolver(
+                tenantId, pipelineId, releaseDescriptorPath, nowEpochMs, overrideResolver))
             .runSubscriptionOn(Infrastructure.getDefaultWorkerPool());
     }
 
@@ -163,30 +160,18 @@ public class PipelineReleaseRegistrar {
         }
     }
 
-    private ValidatedArtifact validateResolvedArtifacts(Path descriptorPath, PipelineReleaseDescriptor descriptor,
-        ResolverProfile profile, CredentialResolver credentials) {
-        // Keep legacy file/JAR admission intact. Canonical Maven closures use the shared resolver,
-        // including validation of every artifact and the embedded contract before any storage writes.
+    private ValidatedArtifact validateResolvedArtifacts(
+        Path descriptorPath,
+        PipelineReleaseDescriptor descriptor,
+        ReleaseClosureAdmissionResolver overrideResolver) {
+        // Keep legacy file/JAR admission intact. Canonical Maven closures use the optional
+        // ReleaseClosureAdmissionResolver SPI, validating every artifact and embedded contract
+        // before any storage writes.
         descriptor.artifacts().forEach(this::validateArtifactDescriptor);
-        profile.maven().ifPresent(maven -> {
-            Path settings = maven.settings();
-            if (settings != null && (!Files.isRegularFile(settings) || !Files.isReadable(settings))) {
-                throw new IllegalArgumentException("Configured Maven settings file must be readable");
-            }
-            if (maven.repositories().stream().anyMatch(uri -> uri.getUserInfo() != null)) {
-                throw new IllegalArgumentException("Maven repository credentials must be configured through settings servers");
-            }
-        });
-        Path workspace;
-        try {
-            workspace = Files.createTempDirectory("tpf-release-admission-");
-        } catch (IOException e) {
-            throw new IllegalStateException("Cannot create Release admission workspace", e);
-        }
-        try (var admission = new AdmissionWorkspace(workspace)) {
-            var verified = new ReleaseVerifier().verify(
-                descriptorPath, admission.root().resolve("closure"), profile, credentials);
-            var resolved = verified.resolved();
+        ReleaseClosureAdmissionResolver resolver = overrideResolver != null
+            ? overrideResolver
+            : resolveClosureAdmissionResolver();
+        try (var resolved = resolver.resolve(descriptorPath, descriptor, orchestratorConfig)) {
             if (!descriptor.equals(resolved.descriptor())) {
                 throw new IllegalArgumentException("Release descriptor changed during admission");
             }
@@ -195,58 +180,42 @@ public class PipelineReleaseRegistrar {
                 PipelineReleaseStoredArtifact stored = artifactStore().store(artifact.file());
                 if (artifact.descriptor().artifactId().equals(descriptor.compiledTruthArtifactId())) {
                     primary = Optional.of(new ValidatedArtifact(
-                        artifact.descriptor().artifactId(), artifact.descriptor().digest(), stored.artifactUri(),
-                        stored.artifactSizeBytes(), stored.artifactChecksum(), Optional.of(resolved.contract())));
+                        artifact.descriptor().artifactId(),
+                        artifact.descriptor().digest(),
+                        stored.artifactUri(),
+                        stored.artifactSizeBytes(),
+                        stored.artifactChecksum(),
+                        Optional.of(resolved.contract())));
                 }
             }
             return primary.orElseGet(ValidatedArtifact::empty);
-        } catch (IOException e) {
-            // Resolver causes may contain repository URLs/settings details; keep the admin response generic.
-            throw new IllegalArgumentException("Release closure could not be resolved or verified", e);
+        } catch (RuntimeException e) {
+            throw e;
+        } catch (Exception e) {
+            throw new IllegalStateException("Cannot close Release admission workspace", e);
         }
     }
 
-    private ResolverProfile resolverProfile() {
-        var config = Optional.ofNullable(orchestratorConfig)
-            .map(PipelineOrchestratorConfig::releases)
-            .map(PipelineOrchestratorConfig.ReleasesConfig::resolver);
-        Optional<Path> settings = config.flatMap(PipelineOrchestratorConfig.ReleaseResolverConfig::mavenSettings).map(Path::of);
-        settings.filter(path -> !Files.isRegularFile(path) || !Files.isReadable(path)).ifPresent(path -> {
-            throw new IllegalArgumentException("Configured Maven settings file must be readable");
-        });
-        Path localRepository = config.flatMap(PipelineOrchestratorConfig.ReleaseResolverConfig::mavenLocalRepository)
-            .map(Path::of).orElseGet(() -> PipelineReleaseRuntimeBeans.storageRoot(orchestratorConfig).resolve("maven"));
-        List<String> repositories = config.map(PipelineOrchestratorConfig.ReleaseResolverConfig::mavenRepositories)
-            .orElseGet(() -> List.of("https://repo.maven.apache.org/maven2"));
-        List<URI> locations;
-        try {
-            locations = repositories.stream().map(URI::create).toList();
-        } catch (IllegalArgumentException e) {
-            throw new IllegalArgumentException("Configured Maven repository URI is invalid", e);
-        }
-        if (locations.stream().anyMatch(uri -> uri.getUserInfo() != null)) {
-            throw new IllegalArgumentException("Maven repository credentials must be configured through settings servers");
-        }
-        // The public resolver uses a nullable settings Path to represent explicitly absent settings.
-        return new ResolverProfile(true,
-            Optional.of(new MavenResolverConfiguration(settings.orElse(null), localRepository, locations)), Optional.empty());
-    }
-
-    private record AdmissionWorkspace(Path root) implements AutoCloseable {
-        @Override
-        public void close() {
-            removeWorkspace(root);
-        }
-    }
-
-    private static void removeWorkspace(Path workspace) {
-        try (var paths = Files.walk(workspace)) {
-            for (Path path : paths.sorted(Comparator.reverseOrder()).toList()) {
-                Files.deleteIfExists(path);
+    private ReleaseClosureAdmissionResolver resolveClosureAdmissionResolver() {
+        List<ReleaseClosureAdmissionResolver> discovered = new ArrayList<>();
+        if (closureResolvers != null) {
+            for (ReleaseClosureAdmissionResolver resolver : closureResolvers) {
+                discovered.add(resolver);
             }
-        } catch (IOException e) {
-            throw new IllegalStateException("Cannot remove Release admission workspace", e);
+        } else {
+            for (ReleaseClosureAdmissionResolver resolver : ServiceLoader.load(ReleaseClosureAdmissionResolver.class)) {
+                discovered.add(resolver);
+            }
         }
+        if (discovered.isEmpty()) {
+            throw new IllegalStateException(MISSING_MAVEN_RESOLVER_MESSAGE);
+        }
+        if (discovered.size() > 1) {
+            throw new IllegalStateException(
+                "Multiple ReleaseClosureAdmissionResolver providers found on classpath: "
+                    + discovered.stream().map(p -> p.getClass().getName()).toList());
+        }
+        return discovered.getFirst();
     }
 
     private ValidatedArtifact validateArtifacts(PipelineReleaseDescriptor descriptor) {
@@ -305,7 +274,7 @@ public class PipelineReleaseRegistrar {
         Path artifactPath = readableLocalPath(artifact, "Release local artifact must point to a readable file");
         validateDigest(artifact, artifactPath);
         Optional<PipelineContractDescriptor> contract = loadContractFromJar(artifactPath);
-        contract.ifPresent(value -> validateContractCompatibility(descriptor, value));
+        contract.ifPresent(loaded -> validateContractCompatibility(descriptor, loaded));
         PipelineReleaseStoredArtifact stored = artifactStore().store(artifactPath);
         return new ValidatedArtifact(
             artifact.artifactId(),

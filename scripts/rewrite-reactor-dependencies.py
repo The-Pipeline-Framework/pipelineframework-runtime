@@ -39,6 +39,7 @@ for pom in poms:
             "pipelineframework", "pipelineframework-deployment",
             "pipelineframework-runtime-aws", "pipelineframework-runtime-aws-deployment",
             "pipelineframework-runtime-kafka",
+            "pipelineframework-runtime-release-resolver", "pipelineframework-runtime-release-resolver-deployment",
             "pipelineframework-spring-host-starter",
             "cache-plugin", "persistence-plugin", "repository-plugin",
         }:
