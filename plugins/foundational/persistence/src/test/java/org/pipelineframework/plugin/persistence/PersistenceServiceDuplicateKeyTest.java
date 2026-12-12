@@ -155,6 +155,75 @@ class PersistenceServiceDuplicateKeyTest {
         verify(manager).persist(entity);
     }
 
+    @Test
+    void mysqlPrimaryKeyDuplicate1062IsIgnoredAndUpserted() {
+        PersistenceManager manager = mock(PersistenceManager.class);
+        TestEntity entity = new TestEntity();
+        SQLException mysqlPkDup = new SQLException(
+            "Duplicate entry '42' for key 'orders.PRIMARY'", "23000", 1062);
+        when(manager.persist(entity)).thenReturn(Uni.createFrom().failure(mysqlPkDup));
+        when(manager.persistOrUpdate(entity)).thenReturn(Uni.createFrom().item(entity));
+
+        PersistenceService<TestEntity> ignoreService = service(manager, ignorePolicyConfig());
+        UniAssertSubscriber<TestEntity> ignoreSub = ignoreService.process(entity)
+            .subscribe().withSubscriber(UniAssertSubscriber.create());
+        ignoreSub.awaitItem();
+        assertSame(entity, ignoreSub.getItem());
+
+        PersistenceService<TestEntity> upsertService = service(manager, config("upsert"));
+        UniAssertSubscriber<TestEntity> upsertSub = upsertService.process(entity)
+            .subscribe().withSubscriber(UniAssertSubscriber.create());
+        upsertSub.awaitItem();
+        assertSame(entity, upsertSub.getItem());
+        verify(manager).persistOrUpdate(entity);
+    }
+
+    @Test
+    void mysqlSecondaryUniqueViolation1062IsNotIgnoredOrUpserted() {
+        PersistenceManager manager = mock(PersistenceManager.class);
+        TestEntity entity = new TestEntity();
+        SQLException mysqlSecondaryDup = new SQLException(
+            "Duplicate entry 'a@example.com' for key 'orders.uk_email'", "23000", 1062);
+        when(manager.persist(entity)).thenReturn(Uni.createFrom().failure(mysqlSecondaryDup));
+
+        PersistenceService<TestEntity> ignoreService = service(manager, ignorePolicyConfig());
+        UniAssertSubscriber<TestEntity> ignoreSub = ignoreService.process(entity)
+            .subscribe().withSubscriber(UniAssertSubscriber.create());
+        ignoreSub.awaitFailure();
+        assertTrue(ignoreSub.getFailure() instanceof NonRetryableException);
+        assertSame(mysqlSecondaryDup, ignoreSub.getFailure().getCause());
+
+        PersistenceService<TestEntity> upsertService = service(manager, config("upsert"));
+        UniAssertSubscriber<TestEntity> upsertSub = upsertService.process(entity)
+            .subscribe().withSubscriber(UniAssertSubscriber.create());
+        upsertSub.awaitFailure();
+        assertTrue(upsertSub.getFailure() instanceof NonRetryableException);
+        assertSame(mysqlSecondaryDup, upsertSub.getFailure().getCause());
+        verify(manager, org.mockito.Mockito.never()).persistOrUpdate(entity);
+    }
+
+    @Test
+    void nativeIgnoreDoesNotSwallowSecondaryUniqueViolation23505() {
+        PersistenceManager manager = mock(PersistenceManager.class);
+        when(manager.supportsNativeIgnore()).thenReturn(true);
+        TestEntity entity = new TestEntity();
+        PgException secondaryUnique = new PgException(
+            "duplicate key value violates unique constraint \"orders_email_key\"",
+            "ERROR",
+            "23505",
+            "orders_email_key");
+        when(manager.persistIgnore(entity)).thenReturn(Uni.createFrom().failure(secondaryUnique));
+
+        PersistenceService<TestEntity> ignoreService = service(manager, ignorePolicyConfig());
+        UniAssertSubscriber<TestEntity> sub = ignoreService.process(entity)
+            .subscribe().withSubscriber(UniAssertSubscriber.create());
+        sub.awaitFailure();
+
+        assertTrue(sub.getFailure() instanceof NonRetryableException);
+        assertSame(secondaryUnique, sub.getFailure().getCause());
+        verify(manager).persistIgnore(entity);
+    }
+
     private static PersistenceService<TestEntity> service(PersistenceManager manager, PersistenceConfig config) {
         PersistenceService<TestEntity> service = new PersistenceService<>();
         service.persistenceManager = manager;

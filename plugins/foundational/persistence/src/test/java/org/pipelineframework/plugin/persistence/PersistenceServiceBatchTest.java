@@ -269,19 +269,31 @@ class PersistenceServiceBatchTest {
     }
 
     @Test
-    void duplicateKeyUnderNonNativeUpsertRetriesBatchWithUpsertBatch() throws Exception {
+    void duplicateKeyUnderNonNativeUpsertFallsBackPerItemAndOnlyUpsertsPrimaryKeyConflicts() throws Exception {
         AtomicInteger upsertBatchCalls = new AtomicInteger();
+        List<String> upsertedSingle = new CopyOnWriteArrayList<>();
         StubBatchProvider provider = new StubBatchProvider(
             false,
             false,
-            batch -> Uni.createFrom().failure(new SQLException("duplicate key", "23505")),
+            batch -> Uni.createFrom().failure(
+                new SQLException("Duplicate entry 'p2' for key 'orders.PRIMARY'", "23000", 1062)),
             batch -> Uni.createFrom().item(batch),
             batch -> {
                 upsertBatchCalls.incrementAndGet();
                 return Uni.createFrom().item(batch);
             },
-            item -> Uni.createFrom().item(item).onItem().delayIt().by(Duration.ofMillis(20)),
-            item -> Uni.createFrom().item(item));
+            item -> {
+                MappedPaymentSnapshot snap = (MappedPaymentSnapshot) item;
+                if ("p2".equals(snap.id())) {
+                    return Uni.createFrom().failure(
+                        new SQLException("Duplicate entry 'p2' for key 'orders.PRIMARY'", "23000", 1062));
+                }
+                return Uni.createFrom().item(item).onItem().delayIt().by(Duration.ofMillis(20));
+            },
+            item -> {
+                upsertedSingle.add(((MappedPaymentSnapshot) item).id());
+                return Uni.createFrom().item(item);
+            });
 
         PersistenceConfig cfg = config("upsert", Optional.empty(), true, 10, Optional.empty());
         PersistenceService<CanonicalPayment> service = mappedService(List.of(provider), cfg, null);
@@ -296,7 +308,101 @@ class PersistenceServiceBatchTest {
             .await().atMost(Duration.ofSeconds(10));
 
         assertEquals(inputs, emitted);
-        assertEquals(1, upsertBatchCalls.get());
+        assertEquals(0, upsertBatchCalls.get(),
+            "Non-native upsert must not blindly retry entire batch via persistOrUpdateBatch");
+        assertEquals(List.of("p2"), upsertedSingle);
+    }
+
+    @Test
+    void secondaryUniqueConflictUnderNonNativeUpsertFailsWithoutOverwritingExistingRow() throws Exception {
+        AtomicInteger upsertBatchCalls = new AtomicInteger();
+        AtomicInteger singleUpsertCalls = new AtomicInteger();
+        List<String> insertedSingle = new CopyOnWriteArrayList<>();
+        StubBatchProvider provider = new StubBatchProvider(
+            false,
+            false,
+            batch -> Uni.createFrom().failure(
+                new SQLException("Duplicate entry 'a@example.com' for key 'orders.uk_email'", "23000", 1062)),
+            batch -> Uni.createFrom().item(batch),
+            batch -> {
+                upsertBatchCalls.incrementAndGet();
+                return Uni.createFrom().item(batch);
+            },
+            item -> {
+                MappedPaymentSnapshot snap = (MappedPaymentSnapshot) item;
+                if ("p3".equals(snap.id())) {
+                    return Uni.createFrom().failure(
+                        new SQLException("Duplicate entry 'a@example.com' for key 'orders.uk_email'", "23000", 1062));
+                }
+                insertedSingle.add(snap.id());
+                return Uni.createFrom().item(item).onItem().delayIt().by(Duration.ofMillis(20));
+            },
+            item -> {
+                singleUpsertCalls.incrementAndGet();
+                return Uni.createFrom().item(item);
+            });
+
+        PersistenceConfig cfg = config("upsert", Optional.empty(), true, 10, Optional.empty());
+        PersistenceService<CanonicalPayment> service = mappedService(List.of(provider), cfg, null);
+
+        List<CanonicalPayment> inputs = List.of(
+            new CanonicalPayment("p1"),
+            new CanonicalPayment("p2"),
+            new CanonicalPayment("p3"),
+            new CanonicalPayment("p4"));
+
+        List<CanonicalPayment> emittedBeforeFailure = new CopyOnWriteArrayList<>();
+        assertThrows(NonRetryableException.class, () -> service
+            .process(Multi.createFrom().iterable(inputs))
+            .onItem().invoke(emittedBeforeFailure::add)
+            .collect().asList()
+            .await().atMost(Duration.ofSeconds(10)));
+
+        assertEquals(0, upsertBatchCalls.get());
+        assertEquals(0, singleUpsertCalls.get());
+        assertEquals(List.of("p1", "p2"), insertedSingle);
+        assertEquals(List.of(new CanonicalPayment("p1"), new CanonicalPayment("p2")), emittedBeforeFailure);
+    }
+
+    @Test
+    void nativeIgnoreSecondaryUniqueViolationEmitsValidPrefixAndFailsAtOffendingRow() throws Exception {
+        List<String> persistedSingle = new CopyOnWriteArrayList<>();
+        StubBatchProvider provider = new StubBatchProvider(
+            true,
+            true,
+            batch -> Uni.createFrom().failure(new AssertionError("Should not call plain persistBatch")),
+            batch -> Uni.createFrom().failure(
+                new SQLException("duplicate key value violates unique constraint \"orders_email_key\"", "23505")),
+            batch -> Uni.createFrom().item(batch),
+            item -> {
+                MappedPaymentSnapshot snap = (MappedPaymentSnapshot) item;
+                if ("p3".equals(snap.id())) {
+                    return Uni.createFrom().failure(
+                        new SQLException("duplicate key value violates unique constraint \"orders_email_key\"", "23505"));
+                }
+                persistedSingle.add(snap.id());
+                return Uni.createFrom().item(item).onItem().delayIt().by(Duration.ofMillis(20));
+            },
+            item -> Uni.createFrom().item(item));
+
+        PersistenceConfig cfg = config("ignore", Optional.empty(), true, 10, Optional.empty());
+        PersistenceService<CanonicalPayment> service = mappedService(List.of(provider), cfg, null);
+
+        List<CanonicalPayment> inputs = List.of(
+            new CanonicalPayment("p1"),
+            new CanonicalPayment("p2"),
+            new CanonicalPayment("p3"),
+            new CanonicalPayment("p4"));
+
+        List<CanonicalPayment> emittedBeforeFailure = new CopyOnWriteArrayList<>();
+        assertThrows(NonRetryableException.class, () -> service
+            .process(Multi.createFrom().iterable(inputs))
+            .onItem().invoke(emittedBeforeFailure::add)
+            .collect().asList()
+            .await().atMost(Duration.ofSeconds(10)));
+
+        assertEquals(List.of("p1", "p2"), persistedSingle);
+        assertEquals(List.of(new CanonicalPayment("p1"), new CanonicalPayment("p2")), emittedBeforeFailure);
     }
 
     @Test
