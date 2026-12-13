@@ -1,8 +1,12 @@
-name: Publish Maven Central Release
+name: Publish Maven Central Release (Standalone Hotfix)
 
 on:
-  push:
-    tags: ['v*']
+  workflow_dispatch:
+    inputs:
+      release_tag:
+        description: Existing immutable release tag to publish standalone (for example v26.12.5)
+        required: true
+        type: string
 
 concurrency:
   group: runtime-central-release-publishing
@@ -11,6 +15,9 @@ concurrency:
 permissions:
   contents: write
 
+env:
+  RELEASE_TAG: ${{ inputs.release_tag }}
+
 jobs:
   publish:
     runs-on: ubuntu-latest
@@ -18,7 +25,14 @@ jobs:
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
+          ref: ${{ env.RELEASE_TAG }}
+          fetch-depth: 0
           persist-credentials: false
+      - name: Require release source merged into main
+        run: |
+          [[ "$RELEASE_TAG" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]]
+          test "$(git rev-parse HEAD)" = "$(git rev-parse "refs/tags/$RELEASE_TAG^{commit}")"
+          git merge-base --is-ancestor HEAD origin/main
       - uses: actions/setup-java@de7274f081f381c8f8158605e0321c36c376e2e6 # v6.0.1
         with:
           distribution: temurin
@@ -31,7 +45,7 @@ jobs:
       - name: Require immutable release identity
         run: |
           VERSION="$(./mvnw -q help:evaluate -Dexpression=project.version -DforceStdout -Dmaven.repo.local="$GITHUB_WORKSPACE/.m2/repository")"
-          test "${GITHUB_REF_NAME#v}" = "$VERSION"
+          test "${RELEASE_TAG#v}" = "$VERSION"
           case "$VERSION" in *-SNAPSHOT) exit 1;; esac
       - name: Verify monorepo publisher handoff
         run: node scripts/require-monorepo-runtime-publishers-stop.mjs
@@ -50,4 +64,5 @@ jobs:
       - name: Create GitHub release
         uses: softprops/action-gh-release@v2
         with:
+          tag_name: ${{ env.RELEASE_TAG }}
           generate_release_notes: true
