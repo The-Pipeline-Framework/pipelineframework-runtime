@@ -171,6 +171,13 @@
             <groupId>com.google.protobuf</groupId>
             <artifactId>protobuf-java-util</artifactId>
         </dependency>
+        <!-- protobuf-java-util brings gson at runtime scope; expose it at compile scope too so
+             downstream exec-maven-plugin (classpathScope=compile) invocations of PipelineProtoGenerator
+             do not lose gson when mediating against provided pipelineframework-compiler (0 extra bytes). -->
+        <dependency>
+            <groupId>com.google.code.gson</groupId>
+            <artifactId>gson</artifactId>
+        </dependency>
         <dependency>
             <groupId>com.google.api.grpc</groupId>
             <artifactId>proto-google-common-protos</artifactId>
