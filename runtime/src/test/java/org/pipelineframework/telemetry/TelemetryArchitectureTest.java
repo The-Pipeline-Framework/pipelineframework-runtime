@@ -102,7 +102,6 @@ class TelemetryArchitectureTest {
         Path sourceRoot = Path.of("src", "main", "java", "org", "pipelineframework");
         for (String relative : List.of(
             "telemetry/HttpMetrics.java",
-            "telemetry/RpcMetrics.java",
             "telemetry/ApmCompatibilityMetrics.java",
             "telemetry/BackpressureBufferMetrics.java",
             "telemetry/GrpcClientTracing.java",

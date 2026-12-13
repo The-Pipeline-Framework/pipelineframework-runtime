@@ -17,11 +17,9 @@ import java.util.regex.Matcher;
 import java.util.regex.Pattern;
 
 import tools.jackson.core.JacksonException;
-import io.grpc.Status;
-import io.grpc.StatusException;
-import io.grpc.StatusRuntimeException;
 import jakarta.ws.rs.ProcessingException;
 import jakarta.ws.rs.WebApplicationException;
+import org.pipelineframework.context.DispatchDeadlineExceededException;
 import org.pipelineframework.runtime.core.resilience.CircuitOpenException;
 import org.pipelineframework.orchestrator.TransitionWorkerFailureException;
 
@@ -72,14 +70,13 @@ final class TransportBoundaryFailureClassifier {
             return TransportBoundaryFailureCategory.CANCELLED;
         }
         if (failure instanceof TimeoutException || failure instanceof HttpTimeoutException
-            || failure instanceof SocketTimeoutException) {
+            || failure instanceof SocketTimeoutException
+            || failure instanceof DispatchDeadlineExceededException) {
             return TransportBoundaryFailureCategory.TIMEOUT;
         }
-        if (failure instanceof StatusRuntimeException statusFailure) {
-            return classifyGrpc(statusFailure.getStatus().getCode());
-        }
-        if (failure instanceof StatusException statusFailure) {
-            return classifyGrpc(statusFailure.getStatus().getCode());
+        var extractedStatus = TransportStatusExtractors.extractDirect(failure);
+        if (extractedStatus.isPresent()) {
+            return classifyRpcStatusCode(extractedStatus.get().code());
         }
         if (failure instanceof WebApplicationException webFailure && webFailure.getResponse() != null) {
             return classifyHttpStatus(webFailure.getResponse().getStatus());
@@ -104,14 +101,18 @@ final class TransportBoundaryFailureClassifier {
         return null;
     }
 
-    private TransportBoundaryFailureCategory classifyGrpc(Status.Code code) {
+    private TransportBoundaryFailureCategory classifyRpcStatusCode(int code) {
         return switch (code) {
-            case DEADLINE_EXCEEDED -> TransportBoundaryFailureCategory.TIMEOUT;
-            case CANCELLED -> TransportBoundaryFailureCategory.CANCELLED;
-            case UNAUTHENTICATED, PERMISSION_DENIED -> TransportBoundaryFailureCategory.AUTH;
-            case UNAVAILABLE -> TransportBoundaryFailureCategory.UNAVAILABLE;
-            case INVALID_ARGUMENT, FAILED_PRECONDITION, OUT_OF_RANGE -> TransportBoundaryFailureCategory.PROTOCOL;
-            case INTERNAL, DATA_LOSS -> TransportBoundaryFailureCategory.REMOTE_SERVER;
+            case TransportStatusExtractors.CODE_DEADLINE_EXCEEDED -> TransportBoundaryFailureCategory.TIMEOUT;
+            case TransportStatusExtractors.CODE_CANCELLED -> TransportBoundaryFailureCategory.CANCELLED;
+            case TransportStatusExtractors.CODE_UNAUTHENTICATED,
+                TransportStatusExtractors.CODE_PERMISSION_DENIED -> TransportBoundaryFailureCategory.AUTH;
+            case TransportStatusExtractors.CODE_UNAVAILABLE -> TransportBoundaryFailureCategory.UNAVAILABLE;
+            case TransportStatusExtractors.CODE_INVALID_ARGUMENT,
+                TransportStatusExtractors.CODE_FAILED_PRECONDITION,
+                TransportStatusExtractors.CODE_OUT_OF_RANGE -> TransportBoundaryFailureCategory.PROTOCOL;
+            case TransportStatusExtractors.CODE_INTERNAL,
+                TransportStatusExtractors.CODE_DATA_LOSS -> TransportBoundaryFailureCategory.REMOTE_SERVER;
             default -> TransportBoundaryFailureCategory.UNEXPECTED;
         };
     }

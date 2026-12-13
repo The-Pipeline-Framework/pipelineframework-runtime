@@ -18,8 +18,6 @@ package org.pipelineframework.context;
 
 import java.util.Optional;
 
-import io.grpc.Status;
-
 /**
  * Enforces absolute dispatch deadlines at transport boundaries.
  */
@@ -39,12 +37,7 @@ public final class DispatchDeadlineValidator {
         }
         long now = System.currentTimeMillis();
         if (deadlineEpochMs <= now) {
-            throw Status.DEADLINE_EXCEEDED
-                .withDescription(
-                    "Dispatch deadline exceeded before invocation at " + boundary
-                        + " (deadlineEpochMs=" + deadlineEpochMs
-                        + ", nowEpochMs=" + now + ")")
-                .asRuntimeException();
+            throw new DispatchDeadlineExceededException(deadlineEpochMs, now, boundary);
         }
     }
 

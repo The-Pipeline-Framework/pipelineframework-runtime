@@ -29,7 +29,6 @@ import java.util.concurrent.atomic.AtomicReference;
 import java.util.function.Function;
 import java.util.stream.Collectors;
 
-import io.grpc.Status;
 import io.opentelemetry.api.common.AttributeKey;
 import io.opentelemetry.api.trace.*;
 import io.opentelemetry.context.Context;
@@ -37,6 +36,7 @@ import io.opentelemetry.context.Scope;
 import io.smallrye.mutiny.Multi;
 import io.smallrye.mutiny.Uni;
 import org.eclipse.microprofile.config.ConfigProvider;
+import org.pipelineframework.invocation.TransportStatusExtractors;
 
 /**
  * Adds OpenTelemetry gRPC client spans around reactive calls.
@@ -209,25 +209,25 @@ final class GrpcClientTracingRecorder {
         if (span == null) {
             return;
         }
-        Status.Code statusCode = Status.Code.OK;
+        int statusCode = TransportStatusExtractors.CODE_OK;
         if (failure != null) {
             span.recordException(failure);
             span.setStatus(StatusCode.ERROR);
-            statusCode = Status.fromThrowable(failure).getCode();
+            statusCode = TransportStatusExtractors.statusCodeForThrowable(failure);
         }
-        span.setAttribute(RPC_GRPC_STATUS, (long) statusCode.value());
+        span.setAttribute(RPC_GRPC_STATUS, (long) statusCode);
         span.end();
     }
 
     private void recordClientMetrics(String service, String method, Throwable failure, long startNanos) {
-        Status.Code statusCode = Status.Code.OK;
+        int statusCode = TransportStatusExtractors.CODE_OK;
         if (failure != null) {
-            statusCode = Status.fromThrowable(failure).getCode();
+            statusCode = TransportStatusExtractors.statusCodeForThrowable(failure);
         }
         if (metrics.isPresent()) {
-            metrics.orElseThrow().recordGrpcClient(service, method, statusCode, System.nanoTime() - startNanos);
+            metrics.orElseThrow().recordClientStatusCode(service, method, statusCode, System.nanoTime() - startNanos);
         } else {
-            RpcMetrics.recordGrpcClient(service, method, statusCode, System.nanoTime() - startNanos);
+            RpcMetricsRecorder.recordClientCode(service, method, statusCode, System.nanoTime() - startNanos);
         }
     }
 
@@ -235,7 +235,7 @@ final class GrpcClientTracingRecorder {
         if (sourceFailure == null || transportFailure == null) {
             return transportFailure;
         }
-        return Status.fromThrowable(transportFailure).getCode() == Status.Code.CANCELLED
+        return TransportStatusExtractors.statusCodeForThrowable(transportFailure) == TransportStatusExtractors.CODE_CANCELLED
             ? sourceFailure
             : transportFailure;
     }

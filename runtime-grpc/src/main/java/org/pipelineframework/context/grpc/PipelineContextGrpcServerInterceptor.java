@@ -22,6 +22,7 @@ import io.grpc.*;
 import io.quarkus.arc.Unremovable;
 import io.quarkus.grpc.GlobalInterceptor;
 import org.pipelineframework.cache.CacheStatus;
+import org.pipelineframework.context.DispatchDeadlineExceededException;
 import org.pipelineframework.context.DispatchDeadlineValidator;
 import org.pipelineframework.context.PipelineCacheStatusHolder;
 import org.pipelineframework.context.PipelineContext;
@@ -103,9 +104,12 @@ public class PipelineContextGrpcServerInterceptor implements ServerInterceptor {
 
         try {
             DispatchDeadlineValidator.ensureNotExpired(transportDispatchMetadata.deadlineEpochMs(), "grpc-server");
-        } catch (StatusRuntimeException deadlineExceeded) {
-            call.close(deadlineExceeded.getStatus(),
-                deadlineExceeded.getTrailers() == null ? new Metadata() : deadlineExceeded.getTrailers());
+        } catch (DispatchDeadlineExceededException deadlineExceeded) {
+            call.close(
+                Status.DEADLINE_EXCEEDED
+                    .withDescription(deadlineExceeded.getMessage())
+                    .withCause(deadlineExceeded),
+                new Metadata());
             return new ServerCall.Listener<>() {
             };
         }

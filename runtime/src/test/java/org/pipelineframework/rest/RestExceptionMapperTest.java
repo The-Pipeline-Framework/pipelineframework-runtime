@@ -18,7 +18,6 @@ package org.pipelineframework.rest;
 
 import com.google.rpc.Code;
 import com.google.rpc.Status;
-import io.grpc.StatusRuntimeException;
 import jakarta.ws.rs.NotFoundException;
 import jakarta.ws.rs.core.HttpHeaders;
 import jakarta.ws.rs.core.Response;
@@ -27,6 +26,7 @@ import org.junit.jupiter.api.Test;
 import org.mockito.Mockito;
 import org.pipelineframework.cache.CacheMissException;
 import org.pipelineframework.cache.CachePolicyViolation;
+import org.pipelineframework.context.DispatchDeadlineExceededException;
 import org.pipelineframework.context.TransportDispatchMetadata;
 import org.pipelineframework.context.TransportDispatchMetadataHolder;
 import org.pipelineframework.transport.http.ProtobufHttpContentTypes;
@@ -250,14 +250,28 @@ class RestExceptionMapperTest {
     void mapsDeadlineExceededToGatewayTimeoutInJsonMode() {
         RestExceptionMapper mapper = new RestExceptionMapper();
         HttpHeaders headers = createNonProtobufHeaders();
-        StatusRuntimeException ex = io.grpc.Status.DEADLINE_EXCEEDED
-            .withDescription("request deadline exceeded")
-            .asRuntimeException();
+        long now = System.currentTimeMillis();
+        DispatchDeadlineExceededException ex = new DispatchDeadlineExceededException(now - 1_000L, now, "rest-server");
 
         Response response = mapper.handleException(ex, headers);
 
         assertEquals(504, response.getStatus());
         assertEquals("Deadline exceeded", response.getEntity());
+    }
+
+    @Test
+    void mapsDeadlineExceededToGatewayTimeoutInProtobufMode() throws Exception {
+        RestExceptionMapper mapper = new RestExceptionMapper();
+        HttpHeaders headers = createProtobufHeaders();
+        long now = System.currentTimeMillis();
+        DispatchDeadlineExceededException ex = new DispatchDeadlineExceededException(now - 1_000L, now, "rest-server");
+
+        Response response = mapper.handleException(ex, headers);
+
+        assertEquals(504, response.getStatus());
+        byte[] entity = (byte[]) response.getEntity();
+        Status status = Status.parseFrom(entity);
+        assertEquals(Code.DEADLINE_EXCEEDED_VALUE, status.getCode());
     }
 
     private HttpHeaders createProtobufHeaders() {

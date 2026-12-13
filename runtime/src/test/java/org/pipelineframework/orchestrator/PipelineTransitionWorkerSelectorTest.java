@@ -19,7 +19,7 @@ class PipelineTransitionWorkerSelectorTest {
     private PipelineOrchestratorConfig.SqsWorkerConfig sqsConfig;
     private PipelineOrchestratorConfig.ControlPlaneConfig controlPlaneConfig;
     private RestPipelineTransitionWorker restWorker;
-    private GrpcPipelineTransitionWorker grpcWorker;
+    private PipelineTransitionWorker grpcWorker;
     private PipelineTransitionWorker sqsWorker;
     private PipelineTransitionWorker localWorker;
 
@@ -32,7 +32,8 @@ class PipelineTransitionWorkerSelectorTest {
         sqsConfig = mock(PipelineOrchestratorConfig.SqsWorkerConfig.class);
         controlPlaneConfig = mock(PipelineOrchestratorConfig.ControlPlaneConfig.class);
         restWorker = mock(RestPipelineTransitionWorker.class);
-        grpcWorker = mock(GrpcPipelineTransitionWorker.class);
+        grpcWorker = mock(PipelineTransitionWorker.class);
+        when(grpcWorker.providerName()).thenReturn("grpc");
         sqsWorker = mock(PipelineTransitionWorker.class);
         when(sqsWorker.providerName()).thenReturn("sqs");
         localWorker = command -> Uni.createFrom().item(TransitionResultEnvelope.completed(
@@ -125,6 +126,18 @@ class PipelineTransitionWorkerSelectorTest {
         PipelineTransitionWorker selected = selector.select(localWorker);
 
         assertSame(sqsWorker, selected);
+    }
+
+    @Test
+    void rejectsGrpcWorkerTargetWhenGrpcRuntimeExtensionIsAbsent() {
+        selector.grpcWorker = null;
+        when(restConfig.isEnabled()).thenReturn(false);
+        when(grpcConfig.isEnabled()).thenReturn(true);
+        when(sqsConfig.isEnabled()).thenReturn(false);
+
+        IllegalStateException error = assertThrows(IllegalStateException.class, () -> selector.select(localWorker));
+
+        assertTrue(error.getMessage().contains("pipelineframework-runtime-grpc"));
     }
 
     @Test

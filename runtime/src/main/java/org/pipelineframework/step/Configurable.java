@@ -19,11 +19,9 @@ package org.pipelineframework.step;
 import java.time.Duration;
 import java.util.concurrent.CancellationException;
 
-import io.grpc.Status;
-import io.grpc.StatusException;
-import io.grpc.StatusRuntimeException;
 import io.smallrye.mutiny.CompositeException;
 import org.pipelineframework.config.StepConfig;
+import org.pipelineframework.invocation.TransportStatusExtractors;
 
 /**
  * Interface for pipeline steps that can be configured at runtime.
@@ -108,10 +106,9 @@ default String backpressureStrategy() { return effectiveConfig().backpressureStr
         return containsThrowableWithPredicate(
             failure,
             t -> t instanceof CancellationException
-                || (t instanceof StatusRuntimeException statusRuntimeException
-                    && statusRuntimeException.getStatus().getCode() == Status.Code.CANCELLED)
-                || (t instanceof StatusException statusException
-                    && statusException.getStatus().getCode() == Status.Code.CANCELLED)
+                || TransportStatusExtractors.extractDirect(t)
+                    .map(status -> status.code() == TransportStatusExtractors.CODE_CANCELLED)
+                    .orElse(false)
         );
     }
 

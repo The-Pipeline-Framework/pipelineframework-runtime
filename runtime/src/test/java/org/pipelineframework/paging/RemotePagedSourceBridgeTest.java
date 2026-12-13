@@ -12,8 +12,9 @@ import java.util.concurrent.CompletionException;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicReference;
-import io.grpc.Status;
 import io.smallrye.mutiny.Multi;
+import jakarta.ws.rs.WebApplicationException;
+import jakarta.ws.rs.core.Response;
 import org.pipelineframework.step.NonRetryableException;
 import org.pipelineframework.orchestrator.PipelineOrchestratorConfig;
 import org.pipelineframework.orchestrator.PipelineReleaseIdentityResolver;
@@ -97,7 +98,7 @@ class RemotePagedSourceBridgeTest {
     RecordingSubscriber items = new RecordingSubscriber();
     page.items().subscribe(items);
     items.subscription.request(1);
-    remote.fail(new CompletionException(Status.UNIMPLEMENTED.asRuntimeException()));
+    remote.fail(new CompletionException(new WebApplicationException(Response.status(501).build())));
     assertTrue(items.failure instanceof NonRetryableException);
     assertThrows(Exception.class, () -> page.completion().toCompletableFuture().join());
   }

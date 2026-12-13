@@ -338,21 +338,22 @@ public class HealthCheckService {
     public Set<String> extractGrpcClientNames(Object step) {
         Set<String> grpcClientNames = new HashSet<>();
 
-	    // Walk the class hierarchy to check all fields including superclasses
+        // Walk the class hierarchy to check all fields including superclasses
         Class<?> currentClass = step.getClass();
         while (currentClass != null && currentClass != Object.class) {
             // Check all declared fields in the current class
             for (Field field : currentClass.getDeclaredFields()) {
-                if (field.isAnnotationPresent(io.quarkus.grpc.GrpcClient.class)) {
-                    io.quarkus.grpc.GrpcClient grpcClientAnnotation = field.getAnnotation(io.quarkus.grpc.GrpcClient.class);
-                    String clientName = grpcClientAnnotation.value();
+                for (java.lang.annotation.Annotation annotation : field.getAnnotations()) {
+                    if ("io.quarkus.grpc.GrpcClient".equals(annotation.annotationType().getName())) {
+                        String clientName = readGrpcClientAnnotationValue(annotation);
 
-                    // If the value is empty, use the field name as default
-                    if (clientName.isEmpty()) {
-                        clientName = field.getName();
+                        // If the value is empty, use the field name as default
+                        if (clientName == null || clientName.isEmpty()) {
+                            clientName = field.getName();
+                        }
+
+                        grpcClientNames.add(clientName);
                     }
-
-                    grpcClientNames.add(clientName);
                 }
             }
             // Move to the superclass
@@ -360,6 +361,16 @@ public class HealthCheckService {
         }
 
         return grpcClientNames;
+    }
+
+    private String readGrpcClientAnnotationValue(java.lang.annotation.Annotation annotation) {
+        try {
+            Object value = annotation.annotationType().getMethod("value").invoke(annotation);
+            return value instanceof String name ? name : "";
+        } catch (ReflectiveOperationException e) {
+            LOG.debugf(e, "Failed to read @GrpcClient value reflectively");
+            return "";
+        }
     }
 
     /**

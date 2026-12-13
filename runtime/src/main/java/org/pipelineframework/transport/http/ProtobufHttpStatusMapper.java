@@ -22,10 +22,11 @@ import com.google.rpc.RequestInfo;
 import com.google.rpc.ResourceInfo;
 import com.google.rpc.Status;
 import com.google.protobuf.Any;
-import io.grpc.StatusRuntimeException;
 import jakarta.ws.rs.NotFoundException;
 import org.pipelineframework.cache.CacheMissException;
 import org.pipelineframework.cache.CachePolicyViolation;
+import org.pipelineframework.context.DispatchDeadlineExceededException;
+import org.pipelineframework.invocation.TransportStatusExtractors;
 import org.pipelineframework.step.NonRetryableException;
 
 import java.util.Collections;
@@ -64,14 +65,20 @@ public final class ProtobufHttpStatusMapper {
         if (root instanceof NonRetryableException) {
             return baseStatus(Code.FAILED_PRECONDITION_VALUE, root.getMessage(), executionId, resourceName, "NON_RETRYABLE");
         }
-        if (root instanceof StatusRuntimeException sre) {
-            io.grpc.Status grpcStatus = sre.getStatus();
-            Code code = Code.forNumber(grpcStatus.getCode().value());
+        if (root instanceof DispatchDeadlineExceededException) {
+            return baseStatus(Code.DEADLINE_EXCEEDED_VALUE,
+                root.getMessage() == null ? "Dispatch deadline exceeded" : root.getMessage(),
+                executionId, resourceName, "DEADLINE_EXCEEDED");
+        }
+        var extractedStatus = TransportStatusExtractors.extractDirect(root);
+        if (extractedStatus.isPresent()) {
+            var status = extractedStatus.get();
+            Code code = Code.forNumber(status.code());
             if (code == null) {
                 code = Code.INTERNAL;
             }
             return baseStatus(code.getNumber(),
-                grpcStatus.getDescription() == null ? "gRPC invocation failed" : grpcStatus.getDescription(),
+                status.description() == null ? "gRPC invocation failed" : status.description(),
                 executionId, resourceName, "GRPC_STATUS");
         }
         return baseStatus(Code.INTERNAL_VALUE,

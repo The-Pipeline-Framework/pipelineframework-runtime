@@ -22,7 +22,6 @@ import io.grpc.Metadata;
 import io.grpc.ServerCall;
 import io.grpc.ServerCallHandler;
 import io.grpc.Status;
-import io.grpc.StatusRuntimeException;
 import io.smallrye.mutiny.Uni;
 import jakarta.ws.rs.container.ContainerRequestContext;
 import org.junit.jupiter.api.AfterEach;
@@ -31,6 +30,7 @@ import org.junit.jupiter.params.provider.EnumSource;
 import org.mockito.ArgumentCaptor;
 import org.pipelineframework.context.grpc.PipelineContextGrpcServerInterceptor;
 import org.pipelineframework.context.rest.PipelineContextRequestFilter;
+import org.pipelineframework.invocation.TransportStatusExtractors;
 import org.pipelineframework.transport.function.DefaultUnaryFunctionSinkAdapter;
 import org.pipelineframework.transport.function.DefaultUnaryFunctionSourceAdapter;
 import org.pipelineframework.transport.function.FunctionInvocationMode;
@@ -58,10 +58,10 @@ class TransportDeadlineParityContractTest {
     @ParameterizedTest
     @EnumSource(TransportPath.class)
     void expiredDeadlineFailsWithDeadlineExceededAcrossTransports(TransportPath path) {
-        assertEquals(Status.Code.DEADLINE_EXCEEDED, invokeWithExpiredDeadline(path));
+        assertEquals(TransportStatusExtractors.CODE_DEADLINE_EXCEEDED, invokeWithExpiredDeadline(path));
     }
 
-    private Status.Code invokeWithExpiredDeadline(TransportPath path) {
+    private int invokeWithExpiredDeadline(TransportPath path) {
         return switch (path) {
             case REST -> invokeRest();
             case GRPC -> invokeGrpc();
@@ -70,17 +70,18 @@ class TransportDeadlineParityContractTest {
         };
     }
 
-    private Status.Code invokeRest() {
+    private int invokeRest() {
         PipelineContextRequestFilter filter = new PipelineContextRequestFilter();
         ContainerRequestContext requestContext = mock(ContainerRequestContext.class);
         when(requestContext.getHeaderString(PipelineContextHeaders.TPF_DEADLINE_EPOCH_MS))
             .thenReturn(Long.toString(System.currentTimeMillis() - 1_000L));
-        StatusRuntimeException ex = assertThrows(StatusRuntimeException.class, () -> filter.filter(requestContext));
-        return ex.getStatus().getCode();
+        DispatchDeadlineExceededException ex = assertThrows(
+            DispatchDeadlineExceededException.class, () -> filter.filter(requestContext));
+        return TransportStatusExtractors.statusCodeForThrowable(ex);
     }
 
     @SuppressWarnings("unchecked")
-    private Status.Code invokeGrpc() {
+    private int invokeGrpc() {
         PipelineContextGrpcServerInterceptor interceptor = new PipelineContextGrpcServerInterceptor();
         ServerCall<String, String> serverCall = mock(ServerCall.class);
         ServerCallHandler<String, String> handler = mock(ServerCallHandler.class);
@@ -95,10 +96,10 @@ class TransportDeadlineParityContractTest {
         ArgumentCaptor<Status> statusCaptor = ArgumentCaptor.forClass(Status.class);
         verify(serverCall).close(statusCaptor.capture(), any(Metadata.class));
         verify(handler, never()).startCall(any(), any());
-        return statusCaptor.getValue().getCode();
+        return statusCaptor.getValue().getCode().value();
     }
 
-    private Status.Code invokeFunctionLocal() {
+    private int invokeFunctionLocal() {
         FunctionTransportContext context = FunctionTransportContext.of(
             "req-local-deadline",
             "search-handler",
@@ -106,17 +107,17 @@ class TransportDeadlineParityContractTest {
             Map.of(FunctionTransportContext.ATTR_DEADLINE_EPOCH_MS,
                 Long.toString(System.currentTimeMillis() - 1_000L)));
 
-        StatusRuntimeException ex = assertThrows(StatusRuntimeException.class,
+        DispatchDeadlineExceededException ex = assertThrows(DispatchDeadlineExceededException.class,
             () -> FunctionTransportBridge.invokeOneToOne(
                 "hello",
                 context,
                 new DefaultUnaryFunctionSourceAdapter<>("search.in", "v1"),
                 new LocalUnaryFunctionInvokeAdapter<>(payload -> Uni.createFrom().item(payload.length()), "search.out", "v1"),
                 new DefaultUnaryFunctionSinkAdapter<>()));
-        return ex.getStatus().getCode();
+        return TransportStatusExtractors.statusCodeForThrowable(ex);
     }
 
-    private Status.Code invokeFunctionRemote() {
+    private int invokeFunctionRemote() {
         FunctionTransportContext context = FunctionTransportContext.of(
             "req-remote-deadline",
             "search-handler",
@@ -139,14 +140,14 @@ class TransportDeadlineParityContractTest {
                     "search.out",
                     "v1"));
 
-        StatusRuntimeException ex = assertThrows(StatusRuntimeException.class,
+        DispatchDeadlineExceededException ex = assertThrows(DispatchDeadlineExceededException.class,
             () -> FunctionTransportBridge.invokeOneToOne(
                 "hello",
                 context,
                 new DefaultUnaryFunctionSourceAdapter<>("search.in", "v1"),
                 invokeAdapter,
                 new DefaultUnaryFunctionSinkAdapter<>()));
-        return ex.getStatus().getCode();
+        return TransportStatusExtractors.statusCodeForThrowable(ex);
     }
 
     private enum TransportPath {

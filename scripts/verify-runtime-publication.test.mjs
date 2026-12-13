@@ -61,7 +61,9 @@ test("publishes the Spring Boot Foreign Host starter", () => {
   assert.equal(expectedDeployability.get("pipelineframework-spring-host-starter"), true);
 });
 
-test("publishes the optional AWS and Kafka runtime extensions", () => {
+test("publishes the optional gRPC, AWS, Kafka, and release resolver runtime extensions", () => {
+  assert.equal(expectedDeployability.get("pipelineframework-runtime-grpc"), true);
+  assert.equal(expectedDeployability.get("pipelineframework-runtime-grpc-deployment"), true);
   assert.equal(expectedDeployability.get("pipelineframework-runtime-aws"), true);
   assert.equal(expectedDeployability.get("pipelineframework-runtime-aws-deployment"), true);
   assert.equal(expectedDeployability.get("pipelineframework-runtime-kafka"), true);

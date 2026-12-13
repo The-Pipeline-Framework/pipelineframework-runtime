@@ -17,11 +17,10 @@
 package org.pipelineframework.context.rest;
 
 import jakarta.ws.rs.container.ContainerRequestContext;
-import io.grpc.Status;
-import io.grpc.StatusRuntimeException;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.Test;
 import org.mockito.Mockito;
+import org.pipelineframework.context.DispatchDeadlineExceededException;
 import org.pipelineframework.context.PipelineContext;
 import org.pipelineframework.context.PipelineContextHeaders;
 import org.pipelineframework.context.PipelineContextHolder;
@@ -182,8 +181,9 @@ class PipelineContextRequestFilterTest {
             Long.toString(System.currentTimeMillis() - 1_000L),
             "1699999999999", null);
 
-        StatusRuntimeException ex = assertThrows(StatusRuntimeException.class, () -> filter.filter(context));
-        assertEquals(Status.Code.DEADLINE_EXCEEDED, ex.getStatus().getCode());
+        DispatchDeadlineExceededException ex = assertThrows(
+            DispatchDeadlineExceededException.class, () -> filter.filter(context));
+        assertEquals("rest-server", ex.boundary());
         assertNull(PipelineContextHolder.get());
         assertNull(TransportDispatchMetadataHolder.get());
     }

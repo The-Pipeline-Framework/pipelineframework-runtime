@@ -32,9 +32,9 @@ import com.google.rpc.Code;
 import com.google.rpc.Status;
 import io.smallrye.mutiny.Uni;
 import io.smallrye.mutiny.infrastructure.Infrastructure;
-import io.grpc.StatusRuntimeException;
 import jakarta.enterprise.context.ApplicationScoped;
 import org.jboss.logging.Logger;
+import org.pipelineframework.context.DispatchDeadlineExceededException;
 import org.pipelineframework.context.DispatchDeadlineValidator;
 import org.pipelineframework.context.PipelineContext;
 import org.pipelineframework.context.PipelineContextHeaders;
@@ -169,7 +169,7 @@ public class ProtobufHttpRemoteOperatorClient {
         if (remainingDeadlineMs != null && remainingDeadlineMs <= 0) {
             try {
                 DispatchDeadlineValidator.ensureNotExpired(deadlineEpochMs, "remote-operator:" + operatorId);
-            } catch (StatusRuntimeException ex) {
+            } catch (DispatchDeadlineExceededException ex) {
                 throw new NonRetryableException("Remote operator deadline exceeded before dispatch", ex);
             }
         }
