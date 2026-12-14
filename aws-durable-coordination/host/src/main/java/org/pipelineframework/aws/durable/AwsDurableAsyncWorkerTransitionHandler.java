@@ -90,10 +90,14 @@ public final class AwsDurableAsyncWorkerTransitionHandler
         Objects.requireNonNull(dispatch, "dispatch must not be null");
         String secret = resolveSharedSecret();
         verifyDispatchSignature(dispatch, secret);
+        long remainingMs = dispatch.deadlineEpochMs() - System.currentTimeMillis();
+        if (remainingMs <= 0L) {
+            throw new IllegalStateException("Async transition dispatch " + dispatch.dispatchId()
+                + " expired before worker execution");
+        }
         TransitionCommandEnvelope command = dispatch.command();
         TransitionResultEnvelope result;
         try {
-            long remainingMs = Math.max(1_000L, dispatch.deadlineEpochMs() - System.currentTimeMillis());
             result = executionService.executePortableTransition(command)
                 .await().atMost(Duration.ofMillis(remainingMs));
             if (result == null) {

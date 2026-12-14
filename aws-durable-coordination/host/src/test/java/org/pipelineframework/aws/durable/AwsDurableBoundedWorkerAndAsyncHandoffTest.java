@@ -214,10 +214,39 @@ class AwsDurableBoundedWorkerAndAsyncHandoffTest {
         AwsDurableAsyncWorkerTransitionHandler workerHandler = new AwsDurableAsyncWorkerTransitionHandler(
             workerCfg, new LocalControlPlaneSecretResolver(), executionService, null, httpClient);
         assertEquals("DELIVERED", workerHandler.handleRequest(envelope, null));
-        verify(httpClient, times(1)).send(any(HttpRequest.class), any(HttpResponse.BodyHandler.class));
+        ArgumentCaptor<HttpRequest> callbackCaptor = ArgumentCaptor.forClass(HttpRequest.class);
+        verify(httpClient, times(1)).send(callbackCaptor.capture(), any(HttpResponse.BodyHandler.class));
+        HttpRequest sentCallback = callbackCaptor.getValue();
+        String cbTs = sentCallback.headers().firstValue(TransitionWorkerSignature.TIMESTAMP_HEADER).orElseThrow();
+        String cbNonce = sentCallback.headers().firstValue(TransitionWorkerSignature.NONCE_HEADER).orElseThrow();
+        String cbSig = sentCallback.headers().firstValue(TransitionWorkerSignature.SIGNATURE_HEADER).orElseThrow();
+        java.io.ByteArrayOutputStream capturedBody = new java.io.ByteArrayOutputStream();
+        sentCallback.bodyPublisher().orElseThrow().subscribe(new java.util.concurrent.Flow.Subscriber<>() {
+            @Override public void onSubscribe(java.util.concurrent.Flow.Subscription s) { s.request(Long.MAX_VALUE); }
+            @Override public void onNext(java.nio.ByteBuffer b) { byte[] a = new byte[b.remaining()]; b.get(a); capturedBody.writeBytes(a); }
+            @Override public void onError(Throwable t) { throw new AssertionError(t); }
+            @Override public void onComplete() {}
+        });
+        String expectedCbSig = TransitionWorkerSignature.sign(
+            secret, RestTransitionWorkerProtocol.ASYNC_CALLBACK_METHOD,
+            RestTransitionWorkerProtocol.ASYNC_CALLBACK_PATH, cbTs, cbNonce, capturedBody.toByteArray());
+        assertTrue(TransitionWorkerSignature.matches(expectedCbSig, cbSig));
 
         // Replayed nonce on worker handler is rejected
         assertThrows(SecurityException.class, () -> workerHandler.handleRequest(envelope, null));
+
+        // Expired dispatch is rejected before invoking executionService
+        byte[] commandBytes = PipelineJson.mapper().writeValueAsBytes(envelope.command());
+        String expTs = Instant.now().toString();
+        String expNonce = "expired-nonce";
+        String expSig = TransitionWorkerSignature.sign(
+            secret, RestTransitionWorkerProtocol.EXECUTE_METHOD, RestTransitionWorkerProtocol.EXECUTE_PATH,
+            expTs, expNonce, commandBytes);
+        AsyncTransitionDispatchEnvelope expired = new AsyncTransitionDispatchEnvelope(
+            1, envelope.dispatchId(), envelope.callbackUrl(), envelope.workerId(), envelope.entryId(),
+            System.currentTimeMillis() - 60_000L, System.currentTimeMillis() - 1_000L,
+            expTs, expNonce, expSig, envelope.command());
+        assertThrows(IllegalStateException.class, () -> workerHandler.handleRequest(expired, null));
 
         // Tampered signature is rejected
         AsyncTransitionDispatchEnvelope tampered = new AsyncTransitionDispatchEnvelope(

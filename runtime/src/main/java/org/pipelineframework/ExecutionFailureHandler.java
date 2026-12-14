@@ -76,9 +76,9 @@ class ExecutionFailureHandler {
     Optional<String> failedCommandId = failedCommandId(failure);
     boolean retryableFailure = perimeterRejectionCode.isEmpty() && classification.retryable();
     int regionalMaxRetries = orchestratorConfig == null ? 0 : orchestratorConfig.maxRetries();
-    int effectiveMaxRetries = stepUsageRecorder == null
-        ? regionalMaxRetries
-        : stepUsageRecorder.effectiveMaxRetriesPerStep(record.tenantId(), regionalMaxRetries);
+    int effectiveMaxRetries = (retryableFailure && stepUsageRecorder != null)
+        ? stepUsageRecorder.effectiveMaxRetriesPerStep(record.tenantId(), regionalMaxRetries)
+        : regionalMaxRetries;
     boolean retryAllowed = nextAttempt <= effectiveMaxRetries;
 
     if (retryAllowed && retryableFailure) {

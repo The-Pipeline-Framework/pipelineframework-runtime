@@ -28,7 +28,7 @@ Parameters:
   IngressTimeoutSeconds: {Type: Number, Default: 30, MinValue: 5, MaxValue: 900}
   CoordinatorMemorySize: {Type: Number, Default: 1536, MinValue: 256, MaxValue: 10240}
   WorkMemorySize: {Type: Number, Default: 1536, MinValue: 256, MaxValue: 10240}
-  CoordinatorTimeoutSeconds: {Type: Number, Default: 120, MinValue: 15, MaxValue: 900}
+  CoordinatorTimeoutSeconds: {Type: Number, Default: 120, MinValue: 15, MaxValue: 720}
   ActionTimeoutSeconds: {Type: Number, Default: 30, MinValue: 5, MaxValue: 300}
   LogRetentionDays:
     Type: Number
@@ -288,6 +288,12 @@ Resources:
               - Effect: Allow
                 Action: [dynamodb:GetItem, dynamodb:PutItem, dynamodb:UpdateItem, dynamodb:DeleteItem, dynamodb:ConditionCheckItem, dynamodb:Query, dynamodb:Scan, dynamodb:BatchGetItem, dynamodb:BatchWriteItem]
                 Resource: !Ref SemanticDynamoResourceArns
+              - !If
+                - HasTenantUsageTable
+                - Effect: Allow
+                  Action: [dynamodb:GetItem, dynamodb:PutItem, dynamodb:UpdateItem, dynamodb:DeleteItem, dynamodb:ConditionCheckItem]
+                  Resource: !Sub 'arn:${AWS::Partition}:dynamodb:${AWS::Region}:${AWS::AccountId}:table/${TenantUsageTable}'
+                - !Ref 'AWS::NoValue'
               - Effect: Allow
                 Action: [dynamodb:GetItem, dynamodb:PutItem, dynamodb:ConditionCheckItem, dynamodb:Query]
                 Resource: [!GetAtt CallbackBindingTable.Arn, !Sub '${CallbackBindingTable.Arn}/index/*']

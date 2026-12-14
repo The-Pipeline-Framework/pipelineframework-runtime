@@ -2,6 +2,9 @@ package org.pipelineframework.orchestrator;
 
 import java.time.Clock;
 import java.time.Duration;
+import java.time.Instant;
+import java.time.YearMonth;
+import java.time.ZoneOffset;
 import java.util.Comparator;
 import java.util.Locale;
 import java.util.Objects;
@@ -123,8 +126,23 @@ public class CoordinatorStepUsageRecorder {
             if (!requiresUsageStoreRead(policy)) {
                 return Uni.createFrom().item(Optional.empty());
             }
-            return activeUsageStore().getWindowUsage(normalizedTenant, windowKey)
-                .map(snapshot -> snapshot.evaluateAdmissionRejection(policy, now));
+            TenantUsageStore store = activeUsageStore();
+            return store.getWindowUsage(normalizedTenant, windowKey)
+                .chain(snapshot -> {
+                    Optional<String> rejection = snapshot.evaluateAdmissionRejection(policy, now);
+                    if (rejection.isPresent()) {
+                        return Uni.createFrom().item(rejection);
+                    }
+                    if (shouldCheckPreviousWindowPause(policy, snapshot, now)) {
+                        String previousWindow = YearMonth.parse(windowKey).minusMonths(1).toString();
+                        return store.getWindowUsage(normalizedTenant, previousWindow)
+                            .map(prev -> prev.autoPausedUntilEpochMs().isPresent()
+                                    && prev.autoPausedUntilEpochMs().getAsLong() > now
+                                ? Optional.of(ControlPlaneRejectionCode.TENANT_CONSECUTIVE_FAILURE_PAUSED)
+                                : Optional.empty());
+                    }
+                    return Uni.createFrom().item(Optional.empty());
+                });
         });
     }
 
@@ -180,6 +198,26 @@ public class CoordinatorStepUsageRecorder {
     }
 
     /**
+     * Resolves the effective step timeout for a tenant, taking the lower of the regional deadline
+     * and any configured per-tenant {@code maxStepTimeout}.
+     *
+     * @param tenantId tenant identifier
+     * @param regionalTimeout regional request timeout
+     * @return effective clamped timeout
+     */
+    public Duration effectiveMaxStepTimeout(String tenantId, Duration regionalTimeout) {
+        Duration base = regionalTimeout == null || regionalTimeout.isNegative() || regionalTimeout.isZero()
+            ? Duration.ofSeconds(30)
+            : regionalTimeout;
+        Optional<Duration> tenantCap = resolvePolicyBlocking(tenantId).maxStepTimeout();
+        if (tenantCap.isPresent() && !tenantCap.get().isZero() && !tenantCap.get().isNegative()
+            && tenantCap.get().compareTo(base) < 0) {
+            return tenantCap.get();
+        }
+        return base;
+    }
+
+    /**
      * Records one authoritative Coordinator step observation into {@link TenantUsageStore} and
      * publishes the exact same immutable {@link StepUsageRecord} to {@link StepUsageSink}.
      *
@@ -225,7 +263,9 @@ public class CoordinatorStepUsageRecorder {
                 windowKey,
                 now);
             return activeUsageStore().recordStepUsage(record, policy)
-                .chain(result -> publishToSink(record).replaceWith(result));
+                .chain(result -> result.applied()
+                    ? publishToSink(record).replaceWith(result)
+                    : Uni.createFrom().item(result));
         });
     }
 
@@ -259,7 +299,12 @@ public class CoordinatorStepUsageRecorder {
                 return matched.get();
             }
         }
-        return FallbackHolders.IN_MEMORY_STORE;
+        if ("in-memory".equals(configured)) {
+            return FallbackHolders.IN_MEMORY_STORE;
+        }
+        throw new IllegalStateException(
+            "Configured pipeline.orchestrator.budgets.usage-store='" + configured
+                + "' is not available on the classpath.");
     }
 
     public TenantBudgetPolicyProvider activePolicyProvider() {
@@ -300,13 +345,30 @@ public class CoordinatorStepUsageRecorder {
     }
 
     private Uni<Void> publishToSink(StepUsageRecord record) {
-        return activeUsageSink().publish(record)
+        return Uni.createFrom().deferred(() -> activeUsageSink().publish(record))
             .onFailure().recoverWithUni(failure -> {
                 LOG.warnf(failure,
                     "Failed to publish StepUsageRecord idempotencyKey=%s tenant=%s executionId=%s",
                     record.idempotencyKey(), record.tenantId(), record.executionId());
                 return Uni.createFrom().voidItem();
             });
+    }
+
+    private static boolean shouldCheckPreviousWindowPause(
+        TenantBudgetPolicy policy,
+        TenantUsageSnapshot currentSnapshot,
+        long nowEpochMs
+    ) {
+        if (policy.maxConsecutiveFailures().isEmpty() || currentSnapshot.autoPausedUntilEpochMs().isPresent()) {
+            return false;
+        }
+        long pauseWindowMs = policy.consecutiveFailurePauseDuration()
+            .orElse(Duration.ofMinutes(15))
+            .toMillis();
+        Instant nowInstant = Instant.ofEpochMilli(nowEpochMs);
+        long startOfMonthMs = YearMonth.from(nowInstant.atZone(ZoneOffset.UTC))
+            .atDay(1).atStartOfDay(ZoneOffset.UTC).toInstant().toEpochMilli();
+        return nowEpochMs >= startOfMonthMs && (nowEpochMs - startOfMonthMs) <= pauseWindowMs;
     }
 
     private OptionalInt resolveWorkerMemoryMb(OptionalInt declared, TenantBudgetPolicy policy) {

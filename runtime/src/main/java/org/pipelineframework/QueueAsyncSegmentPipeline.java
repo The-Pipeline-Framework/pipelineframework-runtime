@@ -95,7 +95,7 @@ class QueueAsyncSegmentPipeline {
     this.saturatedDelay = Objects.requireNonNull(saturatedDelay, "saturatedDelay must not be null");
     this.pipelineStepCount = Objects.requireNonNull(pipelineStepCount, "pipelineStepCount must not be null");
     this.segmentCommitEffects = Objects.requireNonNull(segmentCommitEffects, "segmentCommitEffects must not be null");
-    this.perimeterGuard = new SegmentPerimeterGuard(executionStateStore, stepUsageRecorder);
+    this.perimeterGuard = new SegmentPerimeterGuard(executionStateStore, stepUsageRecorder, segmentBoundaryLedger);
   }
 
   Uni<Void> process(
@@ -108,7 +108,13 @@ class QueueAsyncSegmentPipeline {
         return workDispatcher.enqueueDelayed(workItem, saturatedDelay.get());
       }
       TransitionWorkerExecutor.TransitionAdmission transitionPermit = admission.get();
-      ControlPlaneTransitionAdmission tenantAdmission = admissionPolicy.admitTransition(admissionRequest(workItem));
+      ControlPlaneTransitionAdmission tenantAdmission;
+      try {
+        tenantAdmission = admissionPolicy.admitTransition(admissionRequest(workItem));
+      } catch (RuntimeException lookupFailure) {
+        transitionPermit.close();
+        return Uni.createFrom().failure(lookupFailure);
+      }
       if (!tenantAdmission.decision().allowed()) {
         transitionPermit.close();
         return handleDeniedAdmission(workItem, tenantAdmission);
@@ -156,18 +162,20 @@ class QueueAsyncSegmentPipeline {
           .chain(() -> perimeterGuard.recordRunawayBound(segment));
     }
     long startNanos = System.nanoTime();
+    AtomicLong workerEndNanos = new AtomicLong(0L);
     AtomicLong requestBytes = new AtomicLong(0L);
     return segmentBoundaryLedger.get()
         .recordSegmentAttemptStarted(record, segment.transitionKey(), claimedAtEpochMs)
-        .chain(() -> executeTransition(segment, worker, requestBytes))
+        .chain(() -> executeTransition(segment, worker, requestBytes)
+            .onTermination().invoke(() -> workerEndNanos.compareAndSet(0L, System.nanoTime())))
         .chain(result -> commitTransition(segment, result, itemContinuationHandler)
-            .chain(() -> perimeterGuard.recordResult(segment, result, startNanos, requestBytes.get())))
+            .chain(() -> perimeterGuard.recordResult(segment, worker, result, startNanos, workerEndNanos.get(), requestBytes.get())))
         .onFailure(AwaitThrowableSupport::containsAwaitSuspension)
         .recoverWithUni(failure -> suspendedPlan(segment, failure)
             .onItem().transformToUni(plan -> segmentCommitEffects.commit(plan, itemContinuationHandler))
-            .chain(() -> perimeterGuard.recordSuspended(segment, startNanos, requestBytes.get())))
+            .chain(() -> perimeterGuard.recordSuspended(segment, worker, startNanos, workerEndNanos.get(), requestBytes.get())))
         .onFailure().recoverWithUni(failure -> segmentCommitEffects.fail(segment, failure)
-            .chain(() -> perimeterGuard.recordFailure(segment, failure, startNanos, requestBytes.get())));
+            .chain(() -> perimeterGuard.recordFailure(segment, worker, failure, startNanos, workerEndNanos.get(), requestBytes.get())));
   }
 
   private Uni<Void> commitTransition(ClaimedSegment segment, TransitionResultEnvelope result,

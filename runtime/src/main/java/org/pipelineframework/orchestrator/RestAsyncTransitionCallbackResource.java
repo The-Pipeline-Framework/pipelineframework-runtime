@@ -153,29 +153,30 @@ public class RestAsyncTransitionCallbackResource {
      */
     public Uni<Boolean> settleTimedOutDispatch(AsyncTransitionDispatchRecord dispatch, long nowEpochMs) {
         Objects.requireNonNull(dispatch, "dispatch must not be null");
-        return activeDispatchStore().markSettled(dispatch.tenantId(), dispatch.executionId(), dispatch.transitionKey(), nowEpochMs)
+        long hardTimeoutMs = Math.max(0L, dispatch.deadlineEpochMs() - dispatch.dispatchedAtEpochMs());
+        return activeExecutionStateStore().markRemoteOutcomeUnknown(
+                dispatch.tenantId(),
+                dispatch.executionId(),
+                dispatch.executionVersion(),
+                dispatch.transitionKey(),
+                "ASYNC_WORKER_TIMEOUT",
+                "Async worker did not deliver signed callback within " + hardTimeoutMs + "ms",
+                nowEpochMs)
+            .chain(() -> activeDispatchStore().markSettled(
+                dispatch.tenantId(), dispatch.executionId(), dispatch.transitionKey(), nowEpochMs))
             .chain(firstSettlement -> {
+                releaseReservation(dispatch);
                 if (!firstSettlement) {
                     return Uni.createFrom().item(false);
                 }
-                releaseReservation(dispatch);
-                long hardTimeoutMs = Math.max(0L, dispatch.deadlineEpochMs() - dispatch.dispatchedAtEpochMs());
-                return activeExecutionStateStore().markRemoteOutcomeUnknown(
-                        dispatch.tenantId(),
-                        dispatch.executionId(),
-                        dispatch.executionVersion(),
-                        dispatch.transitionKey(),
-                        "ASYNC_WORKER_TIMEOUT",
-                        "Async worker did not deliver signed callback within " + hardTimeoutMs + "ms",
-                        nowEpochMs)
-                    .chain(() -> recordUsage(
+                return recordUsage(
                         dispatch,
                         hardTimeoutMs,
                         0L,
                         StepUsageStatus.TIMED_OUT,
                         0L,
                         "async-timeout",
-                        nowEpochMs))
+                        nowEpochMs)
                     .replaceWith(true);
             });
     }
@@ -211,22 +212,12 @@ public class RestAsyncTransitionCallbackResource {
                     return Uni.createFrom().item(Response.status(Response.Status.UNAUTHORIZED)
                         .entity("DISPATCH_IDENTITY_MISMATCH").build());
                 }
+                if (dispatch.settled()) {
+                    return Uni.createFrom().item(Response.status(Response.Status.CONFLICT)
+                        .entity("STALE_DISPATCH_CALLBACK").build());
+                }
                 long wallMs = dispatch.boundedWorkerWallMs(now);
-                return activeDispatchStore().markSettled(
-                        dispatch.tenantId(), dispatch.executionId(), dispatch.transitionKey(), now)
-                    .chain(firstSettlement -> {
-                        releaseReservation(dispatch);
-                        if (!firstSettlement) {
-                            // Already timed out or settled: still record factual step usage under a distinct late phase,
-                            // never mutate execution state!
-                            return recordUsage(
-                                    dispatch, wallMs, callbackBytes,
-                                    usageStatus(callback.result()), 0L, "async-late-callback", now)
-                                .replaceWith(Response.status(Response.Status.CONFLICT)
-                                    .entity("STALE_DISPATCH_CALLBACK").build());
-                        }
-                        return commitFencedOutcome(dispatch, callback, wallMs, callbackBytes, now);
-                    });
+                return commitFencedOutcome(dispatch, callback, wallMs, callbackBytes, now);
             });
     }
 
@@ -241,6 +232,10 @@ public class RestAsyncTransitionCallbackResource {
         Uni<Optional<ExecutionRecord<Object, Object>>> stateCommit;
         long finishedItems = 0L;
         if (wire.outcome() == TransitionWorkerOutcome.COMPLETED) {
+            if (wire.pageCompletion() != null && wire.pageCompletion().filter(page -> !page.exhausted()).isPresent()) {
+                return Uni.createFrom().item(Response.status(Response.Status.NOT_IMPLEMENTED)
+                    .entity("PAGED_ASYNC_CALLBACK_NOT_SUPPORTED").build());
+            }
             List<SerializedTransitionPayload> outputs = wire.outputPayloads() == null ? List.of() : wire.outputPayloads();
             Object persistedResult = outputs.size() == 1 ? outputs.get(0) : outputs;
             finishedItems = outputs.size();
@@ -283,21 +278,28 @@ public class RestAsyncTransitionCallbackResource {
                 now);
         }
         final long delta = finishedItems;
-        return stateCommit.chain(committed -> {
-            boolean applied = committed.isPresent();
-            long recordedFinishedItems = applied ? delta : 0L;
-            return recordUsage(
-                    dispatch,
-                    wallMs,
-                    callbackBytes,
-                    usageStatus(wire),
-                    recordedFinishedItems,
-                    applied ? "async-callback" : "async-stale-cas",
-                    now)
-                .replaceWith(applied
-                    ? Response.ok("{\"settled\":true}").build()
-                    : Response.status(Response.Status.CONFLICT).entity("STALE_EXECUTION_VERSION").build());
-        });
+        return stateCommit.chain(committed -> activeDispatchStore().markSettled(
+                dispatch.tenantId(), dispatch.executionId(), dispatch.transitionKey(), now)
+            .chain(firstSettlement -> {
+                releaseReservation(dispatch);
+                if (!firstSettlement) {
+                    return Uni.createFrom().item(Response.status(Response.Status.CONFLICT)
+                        .entity("STALE_DISPATCH_CALLBACK").build());
+                }
+                boolean applied = committed.isPresent();
+                long recordedFinishedItems = applied ? delta : 0L;
+                return recordUsage(
+                        dispatch,
+                        wallMs,
+                        callbackBytes,
+                        usageStatus(wire),
+                        recordedFinishedItems,
+                        applied ? "async-callback" : "async-stale-cas",
+                        now)
+                    .replaceWith(applied
+                        ? Response.ok("{\"settled\":true}").build()
+                        : Response.status(Response.Status.CONFLICT).entity("STALE_EXECUTION_VERSION").build());
+            }));
     }
 
     private Uni<Boolean> authenticateCallback(
@@ -479,11 +481,15 @@ public class RestAsyncTransitionCallbackResource {
             if (matched.isPresent()) {
                 return matched.get();
             }
-            Optional<AsyncTransitionDispatchStore> highest = dispatchStores.stream()
-                .max(Comparator.comparingInt(AsyncTransitionDispatchStore::priority));
-            if (highest.isPresent()) {
-                return highest.get();
+            if ("memory".equals(provider) || "in-memory".equals(provider)) {
+                Optional<AsyncTransitionDispatchStore> highest = dispatchStores.stream()
+                    .max(Comparator.comparingInt(AsyncTransitionDispatchStore::priority));
+                if (highest.isPresent()) {
+                    return highest.get();
+                }
             }
+            throw new IllegalStateException(
+                "No AsyncTransitionDispatchStore available for configured state provider '" + provider + "'");
         }
         throw new IllegalStateException("No AsyncTransitionDispatchStore available");
     }

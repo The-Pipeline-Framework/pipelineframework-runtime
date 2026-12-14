@@ -307,10 +307,16 @@ public class LocalControlPlaneAdmissionPolicy implements ControlPlaneAdmissionPo
             AwaitAdmissionScope.lengthPrefixedKey("async-transition", executionId, transitionKey));
         long now = clock.millis();
         long expiresAt = now + transitionLeaseDurationMs();
+        java.util.concurrent.atomic.AtomicBoolean abandoned = new java.util.concurrent.atomic.AtomicBoolean(false);
+        java.util.concurrent.CompletableFuture<AwaitAdmissionAcquireResult> pending =
+            store.acquire(scope, owner, maxInFlight, expiresAt, now).toCompletableFuture();
+        pending.whenComplete((result, err) -> {
+            if (abandoned.get() && err == null && result != null && result.acquired() && result.reservation().isPresent()) {
+                store.release(result.reservation().get());
+            }
+        });
         try {
-            AwaitAdmissionAcquireResult acquired = store.acquire(scope, owner, maxInFlight, expiresAt, now)
-                .toCompletableFuture()
-                .get(distributedIoTimeoutMs, TimeUnit.MILLISECONDS);
+            AwaitAdmissionAcquireResult acquired = pending.get(distributedIoTimeoutMs, TimeUnit.MILLISECONDS);
             if (acquired == null || !acquired.acquired() || acquired.reservation().isEmpty()) {
                 throw new ControlPlaneAdmissionException(ControlPlaneAdmissionDecision.deny(
                     ControlPlaneAdmissionDecision.TENANT_TRANSITION_QUOTA_SATURATED,
@@ -320,6 +326,13 @@ public class LocalControlPlaneAdmissionPolicy implements ControlPlaneAdmissionPo
         } catch (ControlPlaneAdmissionException denied) {
             throw denied;
         } catch (Exception failure) {
+            abandoned.set(true);
+            if (pending.isDone() && !pending.isCompletedExceptionally()) {
+                AwaitAdmissionAcquireResult late = pending.getNow(null);
+                if (late != null && late.acquired() && late.reservation().isPresent()) {
+                    store.release(late.reservation().get());
+                }
+            }
             if (failure instanceof InterruptedException) {
                 Thread.currentThread().interrupt();
             }

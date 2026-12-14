@@ -75,10 +75,11 @@ public class ConfigTenantBudgetPolicyProvider implements TenantBudgetPolicyProvi
             override == null ? null : override.maxRetriesPerStep());
         OptionalInt maxConsecutiveFailures = mergePositiveInt(budgets.maxConsecutiveFailures(),
             override == null ? null : override.maxConsecutiveFailures());
-        Optional<Duration> pauseDuration = override != null
-            && override.consecutiveFailurePauseDuration() != null
-            && override.consecutiveFailurePauseDuration().isPresent()
-            ? override.consecutiveFailurePauseDuration()
+        Optional<Duration> tenantPause = override == null || override.consecutiveFailurePauseDuration() == null
+            ? Optional.empty()
+            : override.consecutiveFailurePauseDuration().filter(d -> !d.isZero() && !d.isNegative());
+        Optional<Duration> pauseDuration = tenantPause.isPresent()
+            ? tenantPause
             : Optional.ofNullable(budgets.consecutiveFailurePauseDuration())
                 .filter(d -> !d.isZero() && !d.isNegative());
         OptionalInt maxInFlight = override == null

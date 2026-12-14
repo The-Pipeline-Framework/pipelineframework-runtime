@@ -1,6 +1,8 @@
 package org.pipelineframework.orchestrator;
 
 import java.time.Duration;
+import java.util.Comparator;
+import java.util.List;
 import java.util.Objects;
 import java.util.OptionalLong;
 import java.util.Set;
@@ -18,6 +20,7 @@ import io.smallrye.mutiny.Uni;
 public class InMemoryTenantUsageStore implements TenantUsageStore {
 
     private static final Duration DEFAULT_AUTO_PAUSE_DURATION = Duration.ofMinutes(15);
+    private static final int MAX_RETAINED_WINDOWS_PER_TENANT = 2;
 
     private final ConcurrentHashMap<String, WindowState> windows = new ConcurrentHashMap<>();
 
@@ -52,8 +55,21 @@ public class InMemoryTenantUsageStore implements TenantUsageStore {
             WindowState state = windows.computeIfAbsent(
                 windowKey(record.tenantId(), record.usageWindowKey()),
                 ignored -> new WindowState(record.tenantId(), record.usageWindowKey()));
-            return state.apply(record, policy);
+            TenantUsageRecordResult result = state.apply(record, policy);
+            evictExpiredWindows(record.tenantId());
+            return result;
         });
+    }
+
+    private void evictExpiredWindows(String tenantId) {
+        String prefix = tenantId + "\u0000";
+        List<String> tenantWindows = windows.keySet().stream()
+            .filter(key -> key.startsWith(prefix))
+            .sorted(Comparator.reverseOrder())
+            .toList();
+        for (int i = MAX_RETAINED_WINDOWS_PER_TENANT; i < tenantWindows.size(); i++) {
+            windows.remove(tenantWindows.get(i));
+        }
     }
 
     @Override

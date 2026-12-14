@@ -216,9 +216,10 @@ class MultiTenantBudgetAndPerimeterTest {
             config, budgets, workerDispatch, new LocalControlPlaneSecretResolver(), null, stateStore, dispatchStore, recorder, null);
 
         // Create and claim execution (version becomes 1, executedTransitions becomes 1)
+        long futureTtlEpochS = System.currentTimeMillis() / 1000L + 3600L;
         ExecutionRecord<Object, Object> created = stateStore.createOrGetExecution(new ExecutionCreateCommand(
             "t1", "key-1", "orders", "1.0.0", "1.0.0-r1", "in", ExecutionResultShape.SINGLE,
-            Optional.empty(), 0, Optional.empty(), FIXED_EPOCH_MS, FIXED_EPOCH_MS / 1000L + 3600L)).await().indefinitely().record();
+            Optional.empty(), 0, Optional.empty(), FIXED_EPOCH_MS, futureTtlEpochS)).await().indefinitely().record();
         ExecutionRecord<Object, Object> claimed = stateStore.claimLease(
             "t1", created.executionId(), "coord-1", FIXED_EPOCH_MS, 30_000L).await().indefinitely().orElseThrow();
         assertEquals(1, claimed.executedTransitions());
@@ -272,7 +273,7 @@ class MultiTenantBudgetAndPerimeterTest {
         // Timeout sweep transitions unsettled expired dispatch to REMOTE_OUTCOME_UNKNOWN and charges full hard timeout
         ExecutionRecord<Object, Object> exec2 = stateStore.createOrGetExecution(new ExecutionCreateCommand(
             "t1", "key-2", "orders", "1.0.0", "1.0.0-r1", "in", ExecutionResultShape.SINGLE,
-            Optional.empty(), 0, Optional.empty(), FIXED_EPOCH_MS, FIXED_EPOCH_MS / 1000L + 3600L)).await().indefinitely().record();
+            Optional.empty(), 0, Optional.empty(), FIXED_EPOCH_MS, futureTtlEpochS)).await().indefinitely().record();
         ExecutionRecord<Object, Object> claimed2 = stateStore.claimLease(
             "t1", exec2.executionId(), "coord-1", FIXED_EPOCH_MS, 30_000L).await().indefinitely().orElseThrow();
         AsyncTransitionDispatchRecord expiredDispatch = new AsyncTransitionDispatchRecord(

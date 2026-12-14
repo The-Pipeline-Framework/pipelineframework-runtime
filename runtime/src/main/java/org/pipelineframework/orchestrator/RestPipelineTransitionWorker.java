@@ -131,13 +131,17 @@ public class RestPipelineTransitionWorker implements PipelineTransitionWorker, T
 
     private Uni<TransitionResultEnvelope> executeRequest(TransitionCommandEnvelope command, URI endpoint, String secret,
                                                        Executor signalContext) {
-        long deadlineMillis = Math.max(1L, orchestratorConfig.workerRest().requestTimeout().toMillis());
+        java.time.Duration regionalTimeout = orchestratorConfig.workerRest().requestTimeout();
+        java.time.Duration effectiveTimeout = stepUsageRecorder != null && command != null
+            ? stepUsageRecorder.effectiveMaxStepTimeout(command.tenantId(), regionalTimeout)
+            : regionalTimeout;
+        long deadlineMillis = Math.max(1L, effectiveTimeout.toMillis());
         long startedAtNanos = System.nanoTime();
         String target = workerTarget(endpoint);
         int payloadCapBytes = effectivePayloadCapBytes(command == null ? null : command.tenantId());
         ScheduledFuture<?> warning = scheduleDeadlineWarning(command, target, deadlineMillis);
         return Uni.createFrom().completionStage(() -> CompletableFuture
-                .supplyAsync(() -> request(command, endpoint, secret, payloadCapBytes), blockingExecutor)
+                .supplyAsync(() -> request(command, endpoint, secret, payloadCapBytes, effectiveTimeout), blockingExecutor)
                 .thenCompose(request -> httpClient().sendAsync(request, boundedUtf8BodyHandler(payloadCapBytes))
                     .thenApplyAsync(response -> decodeResponse(response, command, payloadCapBytes), blockingExecutor)))
             .emitOn(signalContext)
@@ -355,6 +359,12 @@ public class RestPipelineTransitionWorker implements PipelineTransitionWorker, T
         TransitionCommandEnvelope command,
         int payloadCapBytes
     ) {
+        if (response.statusCode() == 413) {
+            long actualBytes = command != null && command.payload() != null
+                ? command.payload().getBytes(StandardCharsets.UTF_8).length
+                : Math.max(1L, payloadCapBytes + 1L);
+            throw new TransitionPayloadTooLargeException("dispatch", actualBytes, Math.max(0, payloadCapBytes));
+        }
         if (response.statusCode() < 200 || response.statusCode() >= 300) {
             throw new TransitionWorkerFailureException(
                 "REST transition worker returned HTTP " + response.statusCode()
@@ -519,7 +529,13 @@ public class RestPipelineTransitionWorker implements PipelineTransitionWorker, T
         }
     }
 
-    private HttpRequest request(TransitionCommandEnvelope command, URI endpoint, String secret, int payloadCapBytes) {
+    private HttpRequest request(
+        TransitionCommandEnvelope command,
+        URI endpoint,
+        String secret,
+        int payloadCapBytes,
+        java.time.Duration requestTimeout
+    ) {
         byte[] body = requestBody(command, payloadCapBytes);
         URI uri = workerUri(endpoint, orchestratorConfig.workerRest().path());
         String timestamp = Instant.now().toString();
@@ -532,7 +548,7 @@ public class RestPipelineTransitionWorker implements PipelineTransitionWorker, T
             nonce,
             body);
         HttpRequest.Builder request = HttpRequest.newBuilder(uri)
-            .timeout(orchestratorConfig.workerRest().requestTimeout())
+            .timeout(requestTimeout)
             .header("Content-Type", "application/json")
             .header("Accept", "application/json")
             .header(TransitionWorkerSignature.TIMESTAMP_HEADER, timestamp)

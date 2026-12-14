@@ -90,13 +90,13 @@ public final class AwsDurableAsyncTransitionDispatcher {
                 return Uni.createFrom().failure(
                     new TransitionPayloadTooLargeException("dispatch", commandBytes.length, payloadCap));
             }
-            Optional<AwaitAdmissionReservation> reservation = admissionPolicy == null
-                ? Optional.empty()
-                : admissionPolicy.acquireDecoupledDistributedReservation(
-                    command.tenantId(), command.executionId(), command.transitionKey());
             long now = System.currentTimeMillis();
             long deadline = now + stepTimeoutMs;
             String dispatchId = UUID.randomUUID().toString();
+            Optional<AwaitAdmissionReservation> reservation = admissionPolicy == null
+                ? Optional.empty()
+                : admissionPolicy.acquireDecoupledDistributedReservation(
+                    command.tenantId(), command.executionId(), command.transitionKey() + ":" + dispatchId);
             AsyncTransitionDispatchRecord record = new AsyncTransitionDispatchRecord(
                 dispatchId,
                 command.tenantId(),

@@ -3,6 +3,9 @@ package org.pipelineframework.orchestrator;
 import java.net.URI;
 import java.time.Duration;
 import java.time.Instant;
+import java.time.YearMonth;
+import java.time.ZoneOffset;
+import java.time.format.DateTimeParseException;
 import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
@@ -142,6 +145,7 @@ public class DynamoTenantUsageStore implements TenantUsageStore {
         Map<String, AttributeValue> item = dynamoClient().getItem(GetItemRequest.builder()
             .tableName(tableName())
             .key(summaryKey(tenantId, usageWindowKey))
+            .consistentRead(true)
             .build()).item();
         if (item == null || item.isEmpty()) {
             return TenantUsageSnapshot.empty(tenantId, usageWindowKey);
@@ -159,7 +163,7 @@ public class DynamoTenantUsageStore implements TenantUsageStore {
             .returnValues(ReturnValue.ALL_NEW)
             .build()).attributes();
         TenantUsageSnapshot snapshot = fromSummaryItem(record.tenantId(), record.usageWindowKey(), updated);
-        return maybeActivateAutoPause(record, policy, snapshot);
+        return maybeActivateAutoPause(record, policy, snapshot, true);
     }
 
     private TenantUsageRecordResult recordWithLedgerBlocking(StepUsageRecord record, TenantBudgetPolicy policy) {
@@ -184,50 +188,54 @@ public class DynamoTenantUsageStore implements TenantUsageStore {
         } catch (TransactionCanceledException canceled) {
             if (isDuplicateStepLedgerCancellation(canceled)) {
                 TenantUsageSnapshot existing = getWindowUsageBlocking(record.tenantId(), record.usageWindowKey());
-                return new TenantUsageRecordResult(false, existing, false);
+                return maybeActivateAutoPause(record, policy, existing, false);
             }
             throw canceled;
         }
         TenantUsageSnapshot snapshot = getWindowUsageBlocking(record.tenantId(), record.usageWindowKey());
-        return maybeActivateAutoPause(record, policy, snapshot);
+        return maybeActivateAutoPause(record, policy, snapshot, true);
     }
 
     private TenantUsageRecordResult maybeActivateAutoPause(
         StepUsageRecord record,
         TenantBudgetPolicy policy,
-        TenantUsageSnapshot snapshot
+        TenantUsageSnapshot snapshot,
+        boolean applied
     ) {
         if (!record.status().countsAsConsecutiveFailure()
             || policy.maxConsecutiveFailures().isEmpty()
             || snapshot.consecutiveFailures() < policy.maxConsecutiveFailures().getAsInt()) {
-            return new TenantUsageRecordResult(true, snapshot, false);
+            return new TenantUsageRecordResult(applied, snapshot, false);
         }
+        int threshold = policy.maxConsecutiveFailures().getAsInt();
         Duration pauseDuration = policy.consecutiveFailurePauseDuration().orElse(DEFAULT_AUTO_PAUSE_DURATION);
         long pauseUntil = record.timestampEpochMs() + pauseDuration.toMillis();
         if (snapshot.autoPausedUntilEpochMs().isPresent()
             && snapshot.autoPausedUntilEpochMs().getAsLong() >= pauseUntil) {
-            return new TenantUsageRecordResult(true, snapshot, false);
+            return new TenantUsageRecordResult(applied, snapshot, false);
         }
         try {
             Map<String, AttributeValue> attrs = dynamoClient().updateItem(UpdateItemRequest.builder()
                 .tableName(tableName())
                 .key(summaryKey(record.tenantId(), record.usageWindowKey()))
-                .conditionExpression("attribute_not_exists(" + AUTO_PAUSED_UNTIL_EPOCH_MS + ") OR "
-                    + AUTO_PAUSED_UNTIL_EPOCH_MS + " < :pauseUntil")
+                .conditionExpression(CONSECUTIVE_FAILURES + " >= :threshold AND ("
+                    + "attribute_not_exists(" + AUTO_PAUSED_UNTIL_EPOCH_MS + ") OR "
+                    + AUTO_PAUSED_UNTIL_EPOCH_MS + " < :pauseUntil)")
                 .updateExpression("SET " + AUTO_PAUSED_UNTIL_EPOCH_MS + " = :pauseUntil, "
                     + UPDATED_AT_EPOCH_MS + " = :now")
                 .expressionAttributeValues(Map.of(
+                    ":threshold", avN(threshold),
                     ":pauseUntil", avN(pauseUntil),
                     ":now", avN(record.timestampEpochMs())))
                 .returnValues(ReturnValue.ALL_NEW)
                 .build()).attributes();
             return new TenantUsageRecordResult(
-                true,
+                applied,
                 fromSummaryItem(record.tenantId(), record.usageWindowKey(), attrs),
                 true);
         } catch (ConditionalCheckFailedException ignored) {
             return new TenantUsageRecordResult(
-                true,
+                applied,
                 getWindowUsageBlocking(record.tenantId(), record.usageWindowKey()),
                 false);
         }
@@ -246,7 +254,7 @@ public class DynamoTenantUsageStore implements TenantUsageStore {
     }
 
     private SummaryUpdateSpec buildSummaryUpdate(StepUsageRecord record) {
-        long ttlEpochS = ttlEpochS(record.timestampEpochMs());
+        long ttlEpochS = ttlEpochS(record.timestampEpochMs(), record.usageWindowKey());
         Map<String, AttributeValue> values = new HashMap<>();
         values.put(":wall", avN(record.workerWallMs()));
         values.put(":mbMs", avN(record.workerMbMs()));
@@ -298,7 +306,7 @@ public class DynamoTenantUsageStore implements TenantUsageStore {
         item.put(FINISHED_ITEMS, avN(record.finishedItemDelta()));
         item.put("usage_window_key", avS(record.usageWindowKey()));
         item.put("timestamp_epoch_ms", avN(record.timestampEpochMs()));
-        item.put(TTL_EPOCH_S, avN(ttlEpochS(record.timestampEpochMs())));
+        item.put(TTL_EPOCH_S, avN(ttlEpochS(record.timestampEpochMs(), record.usageWindowKey())));
         return item;
     }
 
@@ -353,11 +361,25 @@ public class DynamoTenantUsageStore implements TenantUsageStore {
             SK, avS(SUMMARY_SK));
     }
 
-    private long ttlEpochS(long nowEpochMs) {
+    private long ttlEpochS(long nowEpochMs, String usageWindowKey) {
         int ttlDays = budgetsConfig != null
             ? Math.max(1, budgetsConfig.usageTtlDays())
             : 90;
-        return Instant.ofEpochMilli(nowEpochMs).plus(Duration.ofDays(ttlDays)).getEpochSecond();
+        long configuredExpiry = Instant.ofEpochMilli(nowEpochMs).plus(Duration.ofDays(ttlDays)).getEpochSecond();
+        long minWindowExpiry = minimumWindowExpiryEpochS(usageWindowKey);
+        return Math.max(configuredExpiry, minWindowExpiry);
+    }
+
+    private static long minimumWindowExpiryEpochS(String usageWindowKey) {
+        if (usageWindowKey == null || usageWindowKey.isBlank()) {
+            return 0L;
+        }
+        try {
+            YearMonth ym = YearMonth.parse(usageWindowKey);
+            return ym.plusMonths(1).atDay(1).atStartOfDay(ZoneOffset.UTC).plusDays(1).toEpochSecond();
+        } catch (DateTimeParseException ignored) {
+            return 0L;
+        }
     }
 
     private boolean stepLedgerEnabled() {
