@@ -111,6 +111,14 @@ public class HostedExecutionAdmissionResource {
                 });
             });
         }).onFailure(ExecutionAdmissionTooLargeException.class).recoverWithItem(error -> Response.status(413).build())
+            .onFailure(TransitionPayloadTooLargeException.class).recoverWithItem(error -> Response.status(413).build())
+            .onFailure(ControlPlaneAdmissionException.class).recoverWithItem(error -> {
+                String code = ((ControlPlaneAdmissionException) error).decision().errorCode();
+                int status = ControlPlaneRejectionCode.isNonRetryablePerimeterRejection(code)
+                    ? Response.Status.TOO_MANY_REQUESTS.getStatusCode()
+                    : Response.Status.FORBIDDEN.getStatusCode();
+                return Response.status(status).entity(code).build();
+            })
             .onFailure(UnsupportedOperationException.class).recoverWithItem(error -> Response.status(501).build())
             .onFailure(IllegalArgumentException.class).recoverWithItem(error -> Response.status(400).build())
             .onFailure(IllegalStateException.class).recoverWithItem(error -> Response.status(409).build());

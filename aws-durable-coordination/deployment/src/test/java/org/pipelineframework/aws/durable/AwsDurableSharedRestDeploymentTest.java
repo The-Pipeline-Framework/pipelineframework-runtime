@@ -51,7 +51,7 @@ class AwsDurableSharedRestDeploymentTest {
         var attachment = worker.required("Resources");
         int platformResources = resources.size() - 1; // The retained-grant loop adds policies only for retained publications.
         assertTrue(resources.has("Fn::ForEach::RetainedWorkerTargetReadPolicies"));
-        assertEquals(Map.of("platform", 58, "expense", 66, "both", 74, "retained", 82),
+        assertEquals(Map.of("platform", 58, "expense", 68, "both", 78, "retained", 88),
             Map.of("platform", platformResources, "expense", platformResources + attachment.size(),
                 "both", platformResources + 2 * attachment.size(),
                 "retained", platformResources + 3 * attachment.size()));
@@ -96,6 +96,18 @@ class AwsDurableSharedRestDeploymentTest {
         assertEquals(2, params.required("DueWorkMaxConcurrency").required("Default").asInt());
         assertEquals(0, params.required("MaxInFlightTransitionsPerTenant").required("Default").asInt());
         assertEquals("false", params.required("DistributedTransitionAdmission").required("Default").asText());
+        assertEquals(1536, params.required("CoordinatorMemorySize").required("Default").asInt());
+        assertEquals(1536, params.required("WorkMemorySize").required("Default").asInt());
+        assertEquals(1024, params.required("DriverMemorySize").required("Default").asInt());
+        assertEquals(512, params.required("IngressMemorySize").required("Default").asInt());
+        assertEquals(120, params.required("CoordinatorTimeoutSeconds").required("Default").asInt());
+        assertEquals(30, params.required("ActionTimeoutSeconds").required("Default").asInt());
+        assertEquals(30, params.required("LogRetentionDays").required("Default").asInt());
+        assertEquals(65536, params.required("MaxTransitionPayloadBytes").required("Default").asInt());
+        assertEquals("SYNC_REST", params.required("WorkerDispatchMode").required("Default").asText());
+        assertEquals("arm64", params.required("LambdaArchitecture").required("Default").asText());
+        assertEquals("java21", params.required("LambdaRuntime").required("Default").asText());
+        assertTrue(params.has("TenantUsageTable"));
 
         try (var input = getClass().getResourceAsStream("/aws-durable-shared-rest.yaml")) {
             assertNotNull(input);

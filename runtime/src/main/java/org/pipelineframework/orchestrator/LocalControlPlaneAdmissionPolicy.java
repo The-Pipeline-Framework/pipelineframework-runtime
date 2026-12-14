@@ -10,12 +10,12 @@ import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
-import java.util.concurrent.atomic.AtomicInteger;
 
 import jakarta.enterprise.context.ApplicationScoped;
 import jakarta.enterprise.inject.Instance;
 import jakarta.inject.Inject;
 
+import io.smallrye.mutiny.Uni;
 import org.jboss.logging.Logger;
 import org.pipelineframework.awaitable.admission.AwaitAdmissionAcquireResult;
 import org.pipelineframework.awaitable.admission.AwaitAdmissionOwner;
@@ -50,17 +50,21 @@ public class LocalControlPlaneAdmissionPolicy implements ControlPlaneAdmissionPo
     @Inject
     Instance<AwaitAdmissionStore> admissionStores;
 
+    @Inject
+    CoordinatorStepUsageRecorder stepUsageRecorder;
+
     private final AwaitAdmissionStore directStore;
+    private final CoordinatorStepUsageRecorder directStepUsageRecorder;
     private final Clock clock;
     private final long distributedIoTimeoutMs;
-    private final ConcurrentHashMap<String, AtomicInteger> activeTransitionsByTenant = new ConcurrentHashMap<>();
+    private final ConcurrentHashMap<String, Integer> activeTransitionsByTenant = new ConcurrentHashMap<>();
 
     public LocalControlPlaneAdmissionPolicy() {
-        this(null, null, Clock.systemUTC(), DISTRIBUTED_IO_TIMEOUT_MS);
+        this(null, null, null, Clock.systemUTC(), DISTRIBUTED_IO_TIMEOUT_MS);
     }
 
     public LocalControlPlaneAdmissionPolicy(PipelineOrchestratorConfig orchestratorConfig) {
-        this(orchestratorConfig, null, Clock.systemUTC(), DISTRIBUTED_IO_TIMEOUT_MS);
+        this(orchestratorConfig, null, null, Clock.systemUTC(), DISTRIBUTED_IO_TIMEOUT_MS);
     }
 
     LocalControlPlaneAdmissionPolicy(
@@ -68,7 +72,7 @@ public class LocalControlPlaneAdmissionPolicy implements ControlPlaneAdmissionPo
         AwaitAdmissionStore directStore,
         Clock clock
     ) {
-        this(orchestratorConfig, directStore, clock, DISTRIBUTED_IO_TIMEOUT_MS);
+        this(orchestratorConfig, directStore, null, clock, DISTRIBUTED_IO_TIMEOUT_MS);
     }
 
     LocalControlPlaneAdmissionPolicy(
@@ -77,32 +81,92 @@ public class LocalControlPlaneAdmissionPolicy implements ControlPlaneAdmissionPo
         Clock clock,
         long distributedIoTimeoutMs
     ) {
+        this(orchestratorConfig, directStore, null, clock, distributedIoTimeoutMs);
+    }
+
+    public LocalControlPlaneAdmissionPolicy(
+        PipelineOrchestratorConfig orchestratorConfig,
+        AwaitAdmissionStore directStore,
+        CoordinatorStepUsageRecorder directStepUsageRecorder,
+        Clock clock,
+        long distributedIoTimeoutMs
+    ) {
         this.orchestratorConfig = orchestratorConfig;
         this.directStore = directStore;
+        this.directStepUsageRecorder = directStepUsageRecorder;
         this.clock = clock == null ? Clock.systemUTC() : clock;
         this.distributedIoTimeoutMs = Math.max(10L, distributedIoTimeoutMs);
     }
 
     @Override
     public ControlPlaneAdmissionDecision admit(ControlPlaneAdmissionRequest request) {
+        Optional<ControlPlaneAdmissionDecision> precheck = precheckDecision(request);
+        if (precheck.isPresent()) {
+            return precheck.get();
+        }
+        String tenantId = effectiveTenantId(request);
+        if (requiresBudgetEvaluation(request)) {
+            CoordinatorStepUsageRecorder recorder = activeStepUsageRecorder();
+            if (recorder != null) {
+                Optional<String> budgetRejection = recorder.evaluateAdmissionBlocking(tenantId);
+                if (budgetRejection.isPresent()) {
+                    return denyBudget(tenantId, budgetRejection.get());
+                }
+            }
+        }
+        return ControlPlaneAdmissionDecision.allow();
+    }
+
+    @Override
+    public Uni<ControlPlaneAdmissionDecision> admitAsync(ControlPlaneAdmissionRequest request) {
+        Optional<ControlPlaneAdmissionDecision> precheck = precheckDecision(request);
+        if (precheck.isPresent()) {
+            return Uni.createFrom().item(precheck.get());
+        }
+        String tenantId = effectiveTenantId(request);
+        if (requiresBudgetEvaluation(request)) {
+            CoordinatorStepUsageRecorder recorder = activeStepUsageRecorder();
+            if (recorder != null) {
+                return recorder.evaluateAdmission(tenantId)
+                    .map(rejection -> rejection
+                        .map(code -> denyBudget(tenantId, code))
+                        .orElseGet(ControlPlaneAdmissionDecision::allow));
+            }
+        }
+        return Uni.createFrom().item(ControlPlaneAdmissionDecision.allow());
+    }
+
+    private Optional<ControlPlaneAdmissionDecision> precheckDecision(ControlPlaneAdmissionRequest request) {
         if (request == null) {
-            return ControlPlaneAdmissionDecision.deny("INVALID_ADMISSION_REQUEST", "Admission request is required");
+            return Optional.of(ControlPlaneAdmissionDecision.deny(
+                "INVALID_ADMISSION_REQUEST", "Admission request is required"));
         }
         if (requireExplicitTenant()
             && request.operation() == ControlPlaneAdmissionOperation.SUBMIT_EXECUTION
             && !request.explicitTenant()) {
-            return ControlPlaneAdmissionDecision.deny(
+            return Optional.of(ControlPlaneAdmissionDecision.deny(
                 ControlPlaneAdmissionDecision.TENANT_REQUIRED,
-                "Tenant id is required for async execution submission");
+                "Tenant id is required for async execution submission"));
         }
         String tenantId = effectiveTenantId(request);
         List<String> allowedTenants = allowedTenants();
         if (!allowedTenants.isEmpty() && !allowedTenants.contains(tenantId)) {
-            return ControlPlaneAdmissionDecision.deny(
+            return Optional.of(ControlPlaneAdmissionDecision.deny(
                 ControlPlaneAdmissionDecision.TENANT_NOT_ALLOWED,
-                "Tenant '" + tenantId + "' is not allowed for local control-plane operations");
+                "Tenant '" + tenantId + "' is not allowed for local control-plane operations"));
         }
-        return ControlPlaneAdmissionDecision.allow();
+        return Optional.empty();
+    }
+
+    private static boolean requiresBudgetEvaluation(ControlPlaneAdmissionRequest request) {
+        return request.operation() == ControlPlaneAdmissionOperation.SUBMIT_EXECUTION
+            || request.operation() == ControlPlaneAdmissionOperation.PROCESS_WORK_ITEM;
+    }
+
+    private static ControlPlaneAdmissionDecision denyBudget(String tenantId, String code) {
+        return ControlPlaneAdmissionDecision.deny(
+            code,
+            "Tenant '" + tenantId + "' denied by execution budget/safety perimeter (" + code + ")");
     }
 
     @Override
@@ -111,27 +175,104 @@ public class LocalControlPlaneAdmissionPolicy implements ControlPlaneAdmissionPo
         if (!decision.allowed()) {
             return ControlPlaneTransitionAdmission.denied(decision);
         }
-        int maxInFlight = maxInFlightTransitionsPerTenant();
+        String tenantId = effectiveTenantId(request);
+        int maxInFlight = effectiveMaxInFlightTransitions(tenantId);
         if (maxInFlight <= 0) {
             return ControlPlaneTransitionAdmission.admitted(ControlPlaneTransitionPermit.noop());
         }
-        String tenantId = effectiveTenantId(request);
         if (distributedTransitionAdmission()) {
             return admitDistributedTransition(request, tenantId, maxInFlight);
         }
-        AtomicInteger counter = activeTransitionsByTenant.computeIfAbsent(tenantId, ignored -> new AtomicInteger());
-        while (true) {
-            int current = counter.get();
-            if (current >= maxInFlight) {
+        return acquireLocalInFlightPermit(tenantId, maxInFlight);
+    }
+
+    @Override
+    public Uni<ControlPlaneTransitionAdmission> admitTransitionAsync(ControlPlaneAdmissionRequest request) {
+        return admitAsync(request).chain(decision -> {
+            if (!decision.allowed()) {
+                return Uni.createFrom().item(ControlPlaneTransitionAdmission.denied(decision));
+            }
+            String tenantId = effectiveTenantId(request);
+            return effectiveMaxInFlightTransitionsAsync(tenantId).chain(maxInFlight -> {
+                if (maxInFlight <= 0) {
+                    return Uni.createFrom().item(
+                        ControlPlaneTransitionAdmission.admitted(ControlPlaneTransitionPermit.noop()));
+                }
+                if (distributedTransitionAdmission()) {
+                    return admitDistributedTransitionAsync(request, tenantId, maxInFlight);
+                }
+                return Uni.createFrom().item(acquireLocalInFlightPermit(tenantId, maxInFlight));
+            });
+        });
+    }
+
+    private ControlPlaneTransitionAdmission acquireLocalInFlightPermit(String tenantId, int maxInFlight) {
+        AtomicBoolean acquired = new AtomicBoolean(false);
+        activeTransitionsByTenant.compute(tenantId, (ignored, current) -> {
+            int active = current == null ? 0 : current;
+            if (active >= maxInFlight) {
+                return current;
+            }
+            acquired.set(true);
+            return active + 1;
+        });
+        if (!acquired.get()) {
+            return ControlPlaneTransitionAdmission.denied(ControlPlaneAdmissionDecision.deny(
+                ControlPlaneAdmissionDecision.TENANT_TRANSITION_QUOTA_SATURATED,
+                "Tenant '" + tenantId + "' has reached max in-flight transitions "
+                    + maxInFlight));
+        }
+        AtomicBoolean permitReleased = new AtomicBoolean(false);
+        return ControlPlaneTransitionAdmission.admitted(() -> {
+            if (permitReleased.compareAndSet(false, true)) {
+                releasePermit(tenantId);
+            }
+        });
+    }
+
+    private Uni<ControlPlaneTransitionAdmission> admitDistributedTransitionAsync(
+        ControlPlaneAdmissionRequest request,
+        String tenantId,
+        int maxInFlight
+    ) {
+        AwaitAdmissionStore store = resolveDistributedStore();
+        if (store == null) {
+            LOG.warnf("Distributed transition quota enabled for tenant=%s but no matching AwaitAdmissionStore is available; failing closed",
+                tenantId);
+            return Uni.createFrom().item(ControlPlaneTransitionAdmission.denied(ControlPlaneAdmissionDecision.deny(
+                ControlPlaneAdmissionDecision.TENANT_TRANSITION_QUOTA_SATURATED,
+                "Distributed transition admission store is unavailable for tenant '" + tenantId + "'")));
+        }
+        String scopeTenant = tenantId.isEmpty() ? "default" : tenantId;
+        AwaitAdmissionScope scope = new AwaitAdmissionScope(TRANSITION_QUOTA_PIPELINE, TRANSITION_QUOTA_STEP, scopeTenant);
+        String executionId = request.executionId() == null ? "" : request.executionId();
+        AwaitAdmissionOwner owner = new AwaitAdmissionOwner(
+            AwaitAdmissionScope.lengthPrefixedKey("transition", executionId, UUID.randomUUID().toString()));
+        long now = clock.millis();
+        long leaseDurationMs = transitionLeaseDurationMs();
+        long expiresAt = now + leaseDurationMs;
+        CompletableFuture<AwaitAdmissionAcquireResult> acquireFuture =
+            store.acquire(scope, owner, maxInFlight, expiresAt, now).toCompletableFuture();
+        AtomicBoolean abandoned = new AtomicBoolean(false);
+        AtomicBoolean orphanReleased = new AtomicBoolean(false);
+        acquireFuture.whenComplete((lateResult, lateFailure) -> {
+            if (abandoned.get() && lateFailure == null) {
+                releaseLateReservation(store, lateResult, orphanReleased, scopeTenant);
+            }
+        });
+        return Uni.createFrom().completionStage(() -> acquireFuture)
+            .ifNoItem().after(Duration.ofMillis(distributedIoTimeoutMs)).fail()
+            .onItem().transform(acquired -> buildDistributedAdmission(store, acquired, leaseDurationMs, scopeTenant, maxInFlight))
+            .onFailure().recoverWithItem(failure -> {
+                abandoned.set(true);
+                if (acquireFuture.isDone() && !acquireFuture.isCompletedExceptionally()) {
+                    releaseLateReservation(store, acquireFuture.getNow(null), orphanReleased, scopeTenant);
+                }
+                LOG.warnf(failure, "Failed to acquire distributed transition quota slot for tenant=%s; deferring work", scopeTenant);
                 return ControlPlaneTransitionAdmission.denied(ControlPlaneAdmissionDecision.deny(
                     ControlPlaneAdmissionDecision.TENANT_TRANSITION_QUOTA_SATURATED,
-                    "Tenant '" + tenantId + "' has reached max in-flight transitions "
-                        + maxInFlight));
-            }
-            if (counter.compareAndSet(current, current + 1)) {
-                return ControlPlaneTransitionAdmission.admitted(() -> releasePermit(tenantId));
-            }
-        }
+                    "Distributed transition admission temporarily unavailable for tenant '" + scopeTenant + "'"));
+            });
     }
 
     private ControlPlaneTransitionAdmission admitDistributedTransition(
@@ -180,6 +321,16 @@ public class LocalControlPlaneAdmissionPolicy implements ControlPlaneAdmissionPo
                 ControlPlaneAdmissionDecision.TENANT_TRANSITION_QUOTA_SATURATED,
                 "Distributed transition admission temporarily unavailable for tenant '" + scopeTenant + "'"));
         }
+        return buildDistributedAdmission(store, acquired, leaseDurationMs, scopeTenant, maxInFlight);
+    }
+
+    private ControlPlaneTransitionAdmission buildDistributedAdmission(
+        AwaitAdmissionStore store,
+        AwaitAdmissionAcquireResult acquired,
+        long leaseDurationMs,
+        String scopeTenant,
+        int maxInFlight
+    ) {
         if (acquired == null || !acquired.acquired() || acquired.reservation().isEmpty()) {
             return ControlPlaneTransitionAdmission.denied(ControlPlaneAdmissionDecision.deny(
                 ControlPlaneAdmissionDecision.TENANT_TRANSITION_QUOTA_SATURATED,
@@ -192,17 +343,15 @@ public class LocalControlPlaneAdmissionPolicy implements ControlPlaneAdmissionPo
             @Override
             public void close() {
                 if (released.compareAndSet(false, true)) {
-                    try {
-                        store.release(reservation)
-                            .toCompletableFuture()
-                            .get(distributedIoTimeoutMs, TimeUnit.MILLISECONDS);
-                    } catch (Exception failure) {
-                        if (failure instanceof InterruptedException) {
-                            Thread.currentThread().interrupt();
+                    store.release(reservation).whenComplete((ignored, failure) -> {
+                        if (failure != null) {
+                            LOG.warnf(
+                                failure,
+                                "Failed to release distributed transition quota slot=%d for tenant=%s; lease will expire",
+                                reservation.slot(),
+                                scopeTenant);
                         }
-                        LOG.warnf(failure, "Failed to release distributed transition quota slot=%d for tenant=%s; lease will expire",
-                            reservation.slot(), scopeTenant);
-                    }
+                    });
                 }
             }
 
@@ -232,6 +381,126 @@ public class LocalControlPlaneAdmissionPolicy implements ControlPlaneAdmissionPo
                     orphan.slot(), scopeTenant);
             }
         });
+    }
+
+    private int effectiveMaxInFlightTransitions(String tenantId) {
+        int regionalCap = maxInFlightTransitionsPerTenant();
+        CoordinatorStepUsageRecorder recorder = activeStepUsageRecorder();
+        if (recorder == null) {
+            return regionalCap;
+        }
+        return clampMaxInFlight(regionalCap, recorder.resolvePolicyBlocking(tenantId));
+    }
+
+    private Uni<Integer> effectiveMaxInFlightTransitionsAsync(String tenantId) {
+        int regionalCap = maxInFlightTransitionsPerTenant();
+        CoordinatorStepUsageRecorder recorder = activeStepUsageRecorder();
+        if (recorder == null) {
+            return Uni.createFrom().item(regionalCap);
+        }
+        return recorder.resolvePolicy(tenantId).map(policy -> clampMaxInFlight(regionalCap, policy));
+    }
+
+    private static int clampMaxInFlight(int regionalCap, TenantBudgetPolicy policy) {
+        if (policy.maxInFlightTransitions().isPresent()) {
+            int tenantCap = policy.maxInFlightTransitions().getAsInt();
+            return regionalCap > 0 ? Math.min(regionalCap, tenantCap) : tenantCap;
+        }
+        return regionalCap;
+    }
+
+    /**
+     * Acquires a decoupled distributed transition concurrency reservation keyed by a deterministic
+     * {@code transitionKey} so asynchronous worker callbacks or timeout sweeps can release it
+     * independently of the dispatching Lambda invocation.
+     *
+     * @param tenantId tenant identifier
+     * @param executionId execution identifier
+     * @param transitionKey deterministic transition key
+     * @return optional reservation when distributed concurrency limiting is active
+     */
+    public Optional<AwaitAdmissionReservation> acquireDecoupledDistributedReservation(
+        String tenantId,
+        String executionId,
+        String transitionKey
+    ) {
+        int maxInFlight = effectiveMaxInFlightTransitions(tenantId);
+        if (maxInFlight <= 0 || !distributedTransitionAdmission()) {
+            return Optional.empty();
+        }
+        AwaitAdmissionStore store = resolveDistributedStore();
+        if (store == null) {
+            throw new ControlPlaneAdmissionException(ControlPlaneAdmissionDecision.deny(
+                ControlPlaneAdmissionDecision.TENANT_TRANSITION_QUOTA_SATURATED,
+                "Distributed transition admission store is unavailable for tenant '" + tenantId + "'"));
+        }
+        String scopeTenant = (tenantId == null || tenantId.isBlank()) ? "default" : tenantId;
+        AwaitAdmissionScope scope = new AwaitAdmissionScope(TRANSITION_QUOTA_PIPELINE, TRANSITION_QUOTA_STEP, scopeTenant);
+        AwaitAdmissionOwner owner = new AwaitAdmissionOwner(
+            AwaitAdmissionScope.lengthPrefixedKey("async-transition", executionId, transitionKey));
+        long now = clock.millis();
+        long expiresAt = now + transitionLeaseDurationMs();
+        java.util.concurrent.atomic.AtomicBoolean abandoned = new java.util.concurrent.atomic.AtomicBoolean(false);
+        java.util.concurrent.CompletableFuture<AwaitAdmissionAcquireResult> pending =
+            store.acquire(scope, owner, maxInFlight, expiresAt, now).toCompletableFuture();
+        pending.whenComplete((result, err) -> {
+            if (abandoned.get() && err == null && result != null && result.acquired() && result.reservation().isPresent()) {
+                store.release(result.reservation().get());
+            }
+        });
+        try {
+            AwaitAdmissionAcquireResult acquired = pending.get(distributedIoTimeoutMs, TimeUnit.MILLISECONDS);
+            if (acquired == null || !acquired.acquired() || acquired.reservation().isEmpty()) {
+                throw new ControlPlaneAdmissionException(ControlPlaneAdmissionDecision.deny(
+                    ControlPlaneAdmissionDecision.TENANT_TRANSITION_QUOTA_SATURATED,
+                    "Tenant '" + scopeTenant + "' has reached max in-flight transitions " + maxInFlight));
+            }
+            return acquired.reservation();
+        } catch (ControlPlaneAdmissionException denied) {
+            throw denied;
+        } catch (Exception failure) {
+            abandoned.set(true);
+            if (pending.isDone() && !pending.isCompletedExceptionally()) {
+                AwaitAdmissionAcquireResult late = pending.getNow(null);
+                if (late != null && late.acquired() && late.reservation().isPresent()) {
+                    store.release(late.reservation().get());
+                }
+            }
+            if (failure instanceof InterruptedException) {
+                Thread.currentThread().interrupt();
+            }
+            throw new ControlPlaneAdmissionException(ControlPlaneAdmissionDecision.deny(
+                ControlPlaneAdmissionDecision.TENANT_TRANSITION_QUOTA_SATURATED,
+                "Distributed transition admission temporarily unavailable for tenant '" + scopeTenant + "'"));
+        }
+    }
+
+    /**
+     * Releases a previously acquired decoupled distributed concurrency reservation.
+     *
+     * @param reservation reservation to release
+     */
+    public void releaseDecoupledDistributedReservation(AwaitAdmissionReservation reservation) {
+        if (reservation == null) {
+            return;
+        }
+        AwaitAdmissionStore store = resolveDistributedStore();
+        if (store == null) {
+            return;
+        }
+        try {
+            store.release(reservation).toCompletableFuture().get(distributedIoTimeoutMs, TimeUnit.MILLISECONDS);
+        } catch (Exception failure) {
+            if (failure instanceof InterruptedException) {
+                Thread.currentThread().interrupt();
+            }
+            LOG.warnf(failure, "Failed to release decoupled distributed transition slot=%d; lease will expire",
+                reservation.slot());
+        }
+    }
+
+    private CoordinatorStepUsageRecorder activeStepUsageRecorder() {
+        return directStepUsageRecorder != null ? directStepUsageRecorder : stepUsageRecorder;
     }
 
     private AwaitAdmissionStore resolveDistributedStore() {
@@ -287,10 +556,7 @@ public class LocalControlPlaneAdmissionPolicy implements ControlPlaneAdmissionPo
     }
 
     private void releasePermit(String tenantId) {
-        activeTransitionsByTenant.computeIfPresent(tenantId, (ignored, activeCounter) -> {
-            int remaining = activeCounter.updateAndGet(value -> Math.max(0, value - 1));
-            return remaining == 0 ? null : activeCounter;
-        });
+        activeTransitionsByTenant.computeIfPresent(tenantId, (ignored, active) -> active <= 1 ? null : active - 1);
     }
 
     private String effectiveTenantId(ControlPlaneAdmissionRequest request) {

@@ -43,6 +43,9 @@ class ExecutionFailureHandler {
   @Inject
   SegmentBoundaryLedger segmentBoundaryLedger;
 
+  @Inject
+  org.pipelineframework.orchestrator.CoordinatorStepUsageRecorder stepUsageRecorder;
+
   Uni<Void> handleExecutionFailure(
       ExecutionRecord<Object, Object> record,
       String transitionKey,
@@ -66,48 +69,123 @@ class ExecutionFailureHandler {
           deadLetterPublisher, now);
     }
     int nextAttempt = record.attempt() + 1;
+    Optional<String> perimeterRejectionCode = perimeterRejectionCode(failure);
     FailureClassification classification = classifyFailure(failure);
     Throwable classifiedFailure = classification.classifiedThrowable();
     int failedStepIndex = failedStepIndex(failure);
     Optional<String> failedCommandId = failedCommandId(failure);
-    boolean retryableFailure = classification.retryable();
-    boolean retryAllowed = nextAttempt <= orchestratorConfig.maxRetries();
-
-    if (retryAllowed && retryableFailure) {
-      long nextDue = now + retryDelayMillis(nextAttempt);
-      LOG.warnf(
-          classifiedFailure,
-          "Scheduling async execution retry execution=%s tenant=%s transition=%s nextAttempt=%d delayMs=%d error=%s",
-          record.executionId(),
-          record.tenantId(),
-          transitionKey,
-          nextAttempt,
-          Math.max(0L, nextDue - now),
-          classifiedFailure.getMessage());
-      return executionStateStore.scheduleRetry(
-              record.tenantId(),
-              record.executionId(),
-              record.version(),
-              nextAttempt,
-              nextDue,
-              transitionKey,
-              classifiedFailure.getClass().getSimpleName(),
-              classifiedFailure.getMessage(),
-              now)
-          .onItem().transformToUni(updated -> {
-            if (updated.isEmpty()) {
-              return Uni.createFrom().voidItem();
-            }
-            Duration delay = Duration.ofMillis(Math.max(0L, nextDue - System.currentTimeMillis()));
-            return workDispatcher.enqueueDelayed(
-                new ExecutionWorkItem(record.tenantId(), record.executionId()),
-                delay);
-          });
+    boolean retryableFailure = perimeterRejectionCode.isEmpty() && classification.retryable();
+    int regionalMaxRetries = orchestratorConfig == null ? 0 : orchestratorConfig.maxRetries();
+    if (!retryableFailure || nextAttempt > regionalMaxRetries) {
+      String terminalCode = perimeterRejectionCode.orElseGet(() -> classifiedFailure.getClass().getSimpleName());
+      return terminalFailure(record, transitionKey, terminalCode,
+          classifiedFailure.getMessage(), failedStepIndex, failedCommandId, retryableFailure,
+          executionStateStore, deadLetterPublisher, now);
     }
+    Uni<Integer> effectiveMaxRetriesUni = stepUsageRecorder != null
+        ? stepUsageRecorder.effectiveMaxRetriesPerStepAsync(record.tenantId(), regionalMaxRetries)
+        : Uni.createFrom().item(regionalMaxRetries);
+    Uni<Integer> stepAttemptCountUni = resolveStepAttemptCountUni(record, executionStateStore, nextAttempt);
+    return Uni.combine().all().unis(effectiveMaxRetriesUni, stepAttemptCountUni).asTuple()
+        .map(Optional::of)
+        .onFailure().recoverWithItem(policyOrRetryFailure -> {
+          LOG.warnf(
+              policyOrRetryFailure,
+              "Failed resolving tenant retry limit for execution=%s tenant=%s; settling terminal failure without re-running worker",
+              record.executionId(),
+              record.tenantId());
+          return Optional.empty();
+        })
+        .chain(limitsOpt -> {
+          if (limitsOpt.isEmpty()) {
+            return terminalFailure(
+                record,
+                transitionKey,
+                "TENANT_POLICY_UNAVAILABLE",
+                classifiedFailure.getMessage(),
+                failedStepIndex,
+                failedCommandId,
+                false,
+                executionStateStore,
+                deadLetterPublisher,
+                now);
+          }
+          var tuple = limitsOpt.get();
+          int effectiveMaxRetries = tuple.getItem1();
+          int stepAttemptCount = tuple.getItem2();
+          boolean retryAllowed = stepAttemptCount <= effectiveMaxRetries;
 
-    return terminalFailure(record, transitionKey, classifiedFailure.getClass().getSimpleName(),
-        classifiedFailure.getMessage(), failedStepIndex, failedCommandId, retryableFailure,
-        executionStateStore, deadLetterPublisher, now);
+          if (retryAllowed) {
+            long nextDue = now + retryDelayMillis(nextAttempt);
+            LOG.warnf(
+                classifiedFailure,
+                "Scheduling async execution retry execution=%s tenant=%s transition=%s nextAttempt=%d stepAttempt=%d delayMs=%d error=%s",
+                record.executionId(),
+                record.tenantId(),
+                transitionKey,
+                nextAttempt,
+                stepAttemptCount,
+                Math.max(0L, nextDue - now),
+                classifiedFailure.getMessage());
+            return executionStateStore.scheduleRetry(
+                    record.tenantId(),
+                    record.executionId(),
+                    record.version(),
+                    nextAttempt,
+                    nextDue,
+                    transitionKey,
+                    classifiedFailure.getClass().getSimpleName(),
+                    classifiedFailure.getMessage(),
+                    now)
+                .onItem().transformToUni(updated -> {
+                  if (updated.isEmpty()) {
+                    return Uni.createFrom().voidItem();
+                  }
+                  Duration delay = Duration.ofMillis(Math.max(0L, nextDue - System.currentTimeMillis()));
+                  return workDispatcher.enqueueDelayed(
+                      new ExecutionWorkItem(record.tenantId(), record.executionId()),
+                      delay);
+                });
+          }
+
+          String terminalCode = effectiveMaxRetries < regionalMaxRetries
+              ? org.pipelineframework.orchestrator.ControlPlaneRejectionCode.EXECUTION_MAX_RETRIES_EXCEEDED
+              : classifiedFailure.getClass().getSimpleName();
+          return terminalFailure(record, transitionKey, terminalCode,
+              classifiedFailure.getMessage(), failedStepIndex, failedCommandId, retryableFailure,
+              executionStateStore, deadLetterPublisher, now);
+        });
+  }
+
+  private Uni<Integer> resolveStepAttemptCountUni(
+      ExecutionRecord<Object, Object> record,
+      ExecutionStateStore executionStateStore,
+      int fallbackAttempt) {
+    if (executionStateStore instanceof org.pipelineframework.orchestrator.ExecutionTransitionBudgetStore retryStore) {
+      Uni<Integer> attemptUni = retryStore.nextStepRetryAttempt(record.tenantId(), record.executionId());
+      if (attemptUni != null) {
+        return attemptUni;
+      }
+    }
+    return Uni.createFrom().item(fallbackAttempt);
+  }
+
+  private static Optional<String> perimeterRejectionCode(Throwable failure) {
+    Throwable current = failure;
+    while (current != null) {
+      if (current instanceof org.pipelineframework.orchestrator.TransitionPayloadTooLargeException tooLarge) {
+        return Optional.of(tooLarge.errorCode());
+      }
+      if (current instanceof org.pipelineframework.orchestrator.ControlPlaneAdmissionException admission) {
+        String code = admission.decision().errorCode();
+        if (code != null && org.pipelineframework.orchestrator.ControlPlaneRejectionCode
+            .isNonRetryablePerimeterRejection(code)) {
+          return Optional.of(code);
+        }
+      }
+      current = current.getCause();
+    }
+    return Optional.empty();
   }
 
   private Uni<Void> terminalFailure(

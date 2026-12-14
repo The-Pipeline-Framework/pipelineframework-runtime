@@ -383,14 +383,24 @@ public class PipelineExecutionService implements PipelineTransitionWorker {
             java.util.Optional.empty(),
             parent.get().pagingState().map(org.pipelineframework.orchestrator.PagedExecutionState::toTransitionContext),
             parent.get().awaitOccurrenceCause());
+        ExecutionRecord<Object, Object> parentRecord = parent.get();
         TransitionCommandEnvelope envelope = TransitionCommandEnvelope.from(
             workerCommand,
-            parent.get().pipelineId(),
-            parent.get().contractVersion(),
-            parent.get().releaseVersion(),
+            parentRecord.pipelineId(),
+            parentRecord.contractVersion(),
+            parentRecord.releaseVersion(),
             transitionKey,
             payloadCodec().encode(continuationInput));
-        return transitionWorkerExecutor().execute(selectedWorker, envelope)
+        var recorder = queueAsyncCoordinator == null ? null : queueAsyncCoordinator.stepUsageRecorder();
+        return SegmentPerimeterGuard.resolveMaxTransitionPayloadBytesAsync(recorder, parentRecord)
+            .chain(payloadCap -> {
+              SegmentPerimeterGuard.checkOutboundPayloadWithCap(envelope, payloadCap);
+              return transitionWorkerExecutor().execute(selectedWorker, envelope)
+                  .chain(result -> {
+                    SegmentPerimeterGuard.checkReturnPayloadWithCap(result, payloadCap);
+                    return Uni.createFrom().item(result);
+                  });
+            })
             .onItem().transformToUni(result -> {
               if (result.outcome() != TransitionWorkerOutcome.COMPLETED) {
                 return Uni.createFrom().failure(new IllegalStateException(

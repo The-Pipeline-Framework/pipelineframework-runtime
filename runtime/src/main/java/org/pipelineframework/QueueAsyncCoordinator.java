@@ -127,6 +127,9 @@ class QueueAsyncCoordinator {
   org.pipelineframework.orchestrator.RegisteredRestWorkerTargets registeredTargets;
 
   @Inject
+  org.pipelineframework.orchestrator.CoordinatorStepUsageRecorder stepUsageRecorder;
+
+  @Inject
   PipelineReleaseIdentityResolver releaseIdentityResolver;
 
   @Inject
@@ -752,6 +755,10 @@ class QueueAsyncCoordinator {
     return awaitContinuations().releaseParentIfReady(parent, unit, aggregateStepIndex, nowEpochMs);
   }
 
+  org.pipelineframework.orchestrator.CoordinatorStepUsageRecorder stepUsageRecorder() {
+    return stepUsageRecorder;
+  }
+
   private AwaitBoundaryAdmission awaitBoundaryAdmission() {
     return new AwaitBoundaryAdmission(
         orchestratorConfig,
@@ -816,7 +823,7 @@ class QueueAsyncCoordinator {
             this::activateLocalReleaseForSubmission,
             this::pagingPlanFor,
             command -> registeredTargets == null ? Uni.createFrom().item(command)
-                : registeredTargets.pinAdmission(command));
+                : registeredTargets.pinAdmission(command), stepUsageRecorder);
         submissionFlow = current;
       }
       return current;
@@ -926,14 +933,9 @@ class QueueAsyncCoordinator {
     synchronized (this) {
       current = awaitContinuations;
       if (current == null) {
-        current = new AwaitContinuations(
-            executionStateStore,
-            workDispatcher,
-            awaitCoordinator,
-            transitionWorkerExecutor,
-            this::segmentBoundaryLedger,
-            this::recordAwaitLifecycle,
-            this::payloadCodec);
+        current = new AwaitContinuations(executionStateStore, workDispatcher, awaitCoordinator,
+            transitionWorkerExecutor, this::segmentBoundaryLedger, this::recordAwaitLifecycle,
+            this::payloadCodec, admissionPolicy(), stepUsageRecorder);
         awaitContinuations = current;
       }
       return current;
@@ -941,32 +943,15 @@ class QueueAsyncCoordinator {
   }
 
   private QueueAsyncSegmentPipeline segmentPipeline() {
-    return new QueueAsyncSegmentPipeline(
-        orchestratorConfig,
-        executionStateStore,
-        workDispatcher,
-        awaitCoordinator,
-        transitionWorkerExecutor,
-        admissionPolicy(),
-            this::payloadCodec,
-            this::segmentBoundaryLedger,
-            this::saturatedDelay,
-            this::pipelineStepCountFor,
-            new SegmentCommitEffects(
-            executionStateStore,
-            workDispatcher,
-            deadLetterPublisher,
-            awaitCoordinator,
-            executionFailureHandler,
-            this::segmentBoundaryLedger,
-            awaitContinuations(),
-            new TerminalPublicationBoundary(
-                checkpointPublicationService,
-                objectPublishCompletionService,
-                this::payloadCodec,
-                this::segmentBoundaryLedger),
+    return new QueueAsyncSegmentPipeline(orchestratorConfig, executionStateStore, workDispatcher,
+        awaitCoordinator, transitionWorkerExecutor, admissionPolicy(), this::payloadCodec,
+        this::segmentBoundaryLedger, this::saturatedDelay, this::pipelineStepCountFor,
+        new SegmentCommitEffects(executionStateStore, workDispatcher, deadLetterPublisher,
+            awaitCoordinator, executionFailureHandler, this::segmentBoundaryLedger, awaitContinuations(),
+            new TerminalPublicationBoundary(checkpointPublicationService, objectPublishCompletionService,
+                this::payloadCodec, this::segmentBoundaryLedger),
             this::recordAwaitLifecycle),
-        queueWorkerId);
+        queueWorkerId, stepUsageRecorder);
   }
 
   /** Local optimization only; the remote worker owns its generated execution order. */

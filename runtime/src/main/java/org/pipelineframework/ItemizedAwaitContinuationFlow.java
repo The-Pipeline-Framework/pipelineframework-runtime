@@ -1,8 +1,12 @@
 package org.pipelineframework;
 
+import java.time.Duration;
 import java.util.List;
 import java.util.ArrayList;
 import java.util.Optional;
+import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.concurrent.atomic.AtomicInteger;
+import java.util.concurrent.atomic.AtomicReference;
 import java.util.function.Consumer;
 import java.util.function.Supplier;
 
@@ -45,6 +49,8 @@ class ItemizedAwaitContinuationFlow {
   private final AwaitContinuationPlanner planner;
   private final ItemContinuationClaims claims;
   private final Supplier<TransitionPayloadCodec> payloadCodec;
+  private final org.pipelineframework.orchestrator.ControlPlaneAdmissionPolicy admissionPolicy;
+  private final org.pipelineframework.orchestrator.CoordinatorStepUsageRecorder stepUsageRecorder;
 
   ItemizedAwaitContinuationFlow(
       ExecutionStateStore executionStateStore,
@@ -64,7 +70,9 @@ class ItemizedAwaitContinuationFlow {
         lifecycleRecorder,
         planner,
         claims,
-        org.pipelineframework.orchestrator.JsonTransitionPayloadCodec::new);
+        org.pipelineframework.orchestrator.JsonTransitionPayloadCodec::new,
+        null,
+        null);
   }
 
   ItemizedAwaitContinuationFlow(
@@ -77,6 +85,32 @@ class ItemizedAwaitContinuationFlow {
       AwaitContinuationPlanner planner,
       ItemContinuationClaims claims,
       Supplier<TransitionPayloadCodec> payloadCodec) {
+    this(
+        executionStateStore,
+        workDispatcher,
+        awaitCoordinator,
+        transitionWorkerExecutor,
+        segmentBoundaryLedger,
+        lifecycleRecorder,
+        planner,
+        claims,
+        payloadCodec,
+        null,
+        null);
+  }
+
+  ItemizedAwaitContinuationFlow(
+      ExecutionStateStore executionStateStore,
+      WorkDispatcher workDispatcher,
+      AwaitCoordinator awaitCoordinator,
+      TransitionWorkerExecutor transitionWorkerExecutor,
+      Supplier<SegmentBoundaryLedger> segmentBoundaryLedger,
+      Consumer<AwaitReplayLifecycleEvent> lifecycleRecorder,
+      AwaitContinuationPlanner planner,
+      ItemContinuationClaims claims,
+      Supplier<TransitionPayloadCodec> payloadCodec,
+      org.pipelineframework.orchestrator.ControlPlaneAdmissionPolicy admissionPolicy,
+      org.pipelineframework.orchestrator.CoordinatorStepUsageRecorder stepUsageRecorder) {
     this.executionStateStore = executionStateStore;
     this.workDispatcher = workDispatcher;
     this.awaitCoordinator = awaitCoordinator;
@@ -86,6 +120,8 @@ class ItemizedAwaitContinuationFlow {
     this.planner = planner;
     this.claims = claims;
     this.payloadCodec = payloadCodec;
+    this.admissionPolicy = admissionPolicy;
+    this.stepUsageRecorder = stepUsageRecorder;
   }
 
   Uni<Void> afterRecordedCompletion(
@@ -372,7 +408,7 @@ class ItemizedAwaitContinuationFlow {
     };
   }
 
-  private Uni<AwaitItemContinuationResult> processResolved(
+  Uni<AwaitItemContinuationResult> processResolved(
       AwaitItemContinuationCommand command,
       AwaitInteractionRecord record,
       AwaitUnitRecord unit,
@@ -390,20 +426,15 @@ class ItemizedAwaitContinuationFlow {
     if (!claims.claimDispatch(key)) {
       return Uni.createFrom().item(AwaitItemContinuationResult.notReady(command));
     }
-    Optional<TransitionWorkerExecutor.TransitionAdmission> admission = transitionWorkerExecutor.tryAdmit();
-    if (admission.isEmpty()) {
-      claims.releaseDispatch(key);
-      return Uni.createFrom().item(AwaitItemContinuationResult.retryWithoutConsumingAttempt(
-          command, command.nowEpochMs() + Math.max(1L, saturatedDelayMs)));
-    }
-    TransitionWorkerExecutor.TransitionAdmission permit = admission.orElseThrow();
-    return executionStateStore.getExecution(record.tenantId(), record.executionId())
-        .onItem().transformToUni(parent -> {
-          if (!planner.itemContinuationReady(parent, unit)) {
+    AtomicBoolean keepClaim = new AtomicBoolean(false);
+    return Uni.createFrom().deferred(() -> executionStateStore.getExecution(record.tenantId(), record.executionId())
+        .chain(parentOpt -> {
+          if (!planner.itemContinuationReady(parentOpt, unit)) {
             return Uni.createFrom().item(AwaitItemContinuationResult.notReady(command));
           }
-          return executionStateStore.getExecutionByKey(record.tenantId(),
-                  ItemContinuationKey.from(parent.orElseThrow(), unit, record).childExecutionKey())
+          ExecutionRecord<Object, Object> parent = parentOpt.orElseThrow();
+          return executionStateStore.getExecutionByKey(
+                  record.tenantId(), ItemContinuationKey.from(parent, unit, record).childExecutionKey())
               .chain(child -> {
                 if (child.isPresent() && child.orElseThrow().status() == ExecutionStatus.SUCCEEDED) {
                   return awaitCoordinator.recordItemContinuationCompleted(
@@ -411,25 +442,241 @@ class ItemizedAwaitContinuationFlow {
                       .chain(completedUnit -> reconcileParentRelease(
                           command, record, completedUnit, itemContinuationHandler));
                 }
-                return itemContinuationHandler.continueAwaitItem(
-                        record, unit, record.stepIndex() + 1, parent, command.nowEpochMs())
-                    .replaceWith(AwaitItemContinuationResult.completed(command));
+                return executeNewItemContinuation(
+                    key, command, record, unit, parent, itemContinuationHandler, saturatedDelayMs);
               });
-        })
-        .onFailure().recoverWithUni(failure -> command.attempt() < MAX_ATTEMPTS
-            ? Uni.createFrom().item(AwaitItemContinuationResult.retry(
-                command, command.nowEpochMs() + retryDelayMs(command.attempt()), failure))
-            : failParentAfterContinuationError(
-                new AwaitContinuationPlan.FailParent(record, failure, command.attempt()),
-                command.nowEpochMs())
-                .replaceWith(AwaitItemContinuationResult.terminalFailure(command, failure)))
+        }))
         .onItem().invoke(result -> {
-          if (!result.successful()) {
-            claims.releaseDispatch(key);
+          if (result != null && result.successful()) {
+            keepClaim.set(true);
           }
         })
-        .onFailure().invoke(() -> claims.releaseDispatch(key))
-        .onTermination().invoke(permit::close);
+        .onTermination().invoke(() -> {
+          if (!keepClaim.get()) {
+            claims.releaseDispatch(key);
+          }
+        });
+  }
+
+  private Uni<AwaitItemContinuationResult> executeNewItemContinuation(
+      ItemContinuationKey key,
+      AwaitItemContinuationCommand command,
+      AwaitInteractionRecord record,
+      AwaitUnitRecord unit,
+      ExecutionRecord<Object, Object> parent,
+      AwaitItemContinuationHandler itemContinuationHandler,
+      long saturatedDelayMs) {
+    Optional<TransitionWorkerExecutor.TransitionAdmission> admission = transitionWorkerExecutor.tryAdmit();
+    if (admission.isEmpty()) {
+      return Uni.createFrom().item(AwaitItemContinuationResult.retryWithoutConsumingAttempt(
+          command, command.nowEpochMs() + Math.max(1L, saturatedDelayMs)));
+    }
+    TransitionWorkerExecutor.TransitionAdmission permit = admission.orElseThrow();
+    AtomicReference<org.pipelineframework.orchestrator.ControlPlaneTransitionPermit> tenantPermitRef =
+        new AtomicReference<>();
+    return Uni.createFrom().deferred(() -> {
+      Uni<org.pipelineframework.orchestrator.ControlPlaneTransitionAdmission> tenantAdmissionUni =
+          admissionPolicy == null
+              ? Uni.createFrom().item(org.pipelineframework.orchestrator.ControlPlaneTransitionAdmission.admitted(
+                  org.pipelineframework.orchestrator.ControlPlaneTransitionPermit.noop()))
+              : org.pipelineframework.orchestrator.ControlPlaneAdmissionPolicy.admitTransitionOrFallback(
+                  admissionPolicy,
+                  new org.pipelineframework.orchestrator.ControlPlaneAdmissionRequest(
+                      record.tenantId(),
+                      org.pipelineframework.orchestrator.ControlPlaneAdmissionOperation.PROCESS_WORK_ITEM,
+                      null,
+                      null,
+                      record.executionId(),
+                      "await-item-continuation",
+                      true));
+      return tenantAdmissionUni.chain(tenantAdmission -> {
+        if (!tenantAdmission.decision().allowed()) {
+          String code = tenantAdmission.decision().errorCode();
+          if (org.pipelineframework.orchestrator.ControlPlaneRejectionCode.isTransientDeferral(code)) {
+            return Uni.createFrom().item(AwaitItemContinuationResult.retryWithoutConsumingAttempt(
+                command, command.nowEpochMs() + Math.max(1L, saturatedDelayMs)));
+          }
+          org.pipelineframework.orchestrator.ControlPlaneAdmissionException denied =
+              new org.pipelineframework.orchestrator.ControlPlaneAdmissionException(tenantAdmission.decision());
+          return failParentAfterContinuationError(
+                  new AwaitContinuationPlan.FailParent(record, denied, command.attempt()),
+                  command.nowEpochMs())
+              .replaceWith(AwaitItemContinuationResult.terminalFailure(command, denied));
+        }
+        tenantPermitRef.set(tenantAdmission.permit());
+        long startNanos = System.nanoTime();
+        AtomicInteger effectiveMaxAttemptsRef = new AtomicInteger(MAX_ATTEMPTS);
+        Uni<AwaitItemContinuationResult> executeContinuation = Uni.createFrom().deferred(() -> {
+          Uni<Integer> maxAttemptsUni = stepUsageRecorder == null
+              ? Uni.createFrom().item(MAX_ATTEMPTS)
+              : stepUsageRecorder.effectiveMaxRetriesPerStepAsync(record.tenantId(), MAX_ATTEMPTS - 1)
+                  .map(retries -> Math.max(1, Math.min(MAX_ATTEMPTS, retries + 1)));
+          Uni<java.util.OptionalInt> maxStepsUni = stepUsageRecorder == null
+              ? Uni.createFrom().item(java.util.OptionalInt.empty())
+              : stepUsageRecorder.effectiveMaxStepsPerExecutionAsync(record.tenantId());
+          return Uni.combine().all().unis(maxAttemptsUni, maxStepsUni).asTuple().chain(limits -> {
+            int effectiveMaxAttempts = limits.getItem1();
+            effectiveMaxAttemptsRef.set(effectiveMaxAttempts);
+            java.util.OptionalInt maxSteps = limits.getItem2();
+            return reserveParentTransitionIfBounded(parent, maxSteps, command).chain(earlyResult -> {
+              if (earlyResult.isPresent()) {
+                return Uni.createFrom().item(earlyResult.orElseThrow());
+              }
+              return itemContinuationHandler.continueAwaitItem(
+                      record, unit, record.stepIndex() + 1, Optional.of(parent), command.nowEpochMs())
+                  .replaceWith(AwaitItemContinuationResult.completed(command));
+            });
+          });
+        });
+        Uni<AwaitItemContinuationResult> boundedWork = tenantAdmission.permit().maxActiveDuration()
+            .map(limit -> executeContinuation.ifNoItem().after(limit).failWith(() -> new IllegalStateException(
+                "Await item continuation exceeded distributed admission lease limit " + limit
+                    + " for execution " + record.executionId())))
+            .orElse(executeContinuation);
+        return boundedWork
+            .chain(result -> {
+              if (!result.successful()) {
+                return Uni.createFrom().item(result);
+              }
+              return recordItemStepUsage(
+                      parent, record, unit, command, startNanos,
+                      org.pipelineframework.orchestrator.StepUsageStatus.COMPLETED, 0L, 0L)
+                  .ifNoItem().after(Duration.ofSeconds(5)).recoverWithItem((Void) null)
+                  .replaceWith(result);
+            })
+            .onFailure().recoverWithUni(failure -> {
+              boolean nonRetryable = failure instanceof org.pipelineframework.orchestrator.TransitionPayloadTooLargeException
+                  || failure instanceof org.pipelineframework.orchestrator.ControlPlaneAdmissionException;
+              org.pipelineframework.orchestrator.StepUsageStatus failStatus = itemFailureStatus(failure);
+              var tooLarge = SegmentPerimeterGuard.payloadTooLargeException(failure);
+              long requestPayloadBytes = tooLarge
+                  .filter(ex -> "dispatch".equals(ex.boundary()))
+                  .map(org.pipelineframework.orchestrator.TransitionPayloadTooLargeException::actualBytes)
+                  .orElse(0L);
+              long responsePayloadBytes = tooLarge
+                  .filter(ex -> !"dispatch".equals(ex.boundary()))
+                  .map(org.pipelineframework.orchestrator.TransitionPayloadTooLargeException::actualBytes)
+                  .orElse(0L);
+              Uni<Void> recordUsage = executionStateStore.getExecution(record.tenantId(), record.executionId())
+                  .onFailure().recoverWithItem(Optional.empty())
+                  .chain(parentOpt -> parentOpt.or(() -> Optional.of(parent))
+                      .map(p -> recordItemStepUsage(
+                          p, record, unit, command, startNanos, failStatus, requestPayloadBytes, responsePayloadBytes))
+                      .orElseGet(() -> Uni.createFrom().voidItem()))
+                  .ifNoItem().after(Duration.ofSeconds(5)).recoverWithItem((Void) null)
+                  .onFailure().recoverWithItem((Void) null);
+              int effectiveMaxAttempts = effectiveMaxAttemptsRef.get();
+              return recordUsage.chain(() -> (!nonRetryable && command.attempt() < effectiveMaxAttempts)
+                  ? Uni.createFrom().item(AwaitItemContinuationResult.retry(
+                      command, command.nowEpochMs() + retryDelayMs(command.attempt()), failure))
+                  : failParentAfterContinuationError(
+                      new AwaitContinuationPlan.FailParent(record, failure, command.attempt()),
+                      command.nowEpochMs())
+                      .replaceWith(AwaitItemContinuationResult.terminalFailure(command, failure)));
+            });
+      });
+    }).onTermination().invoke(() -> {
+      permit.close();
+      org.pipelineframework.orchestrator.ControlPlaneTransitionPermit tp = tenantPermitRef.getAndSet(null);
+      if (tp != null) {
+        tp.close();
+      }
+    });
+  }
+
+  private Uni<Optional<AwaitItemContinuationResult>> reserveParentTransitionIfBounded(
+      ExecutionRecord<Object, Object> parent,
+      java.util.OptionalInt maxSteps,
+      AwaitItemContinuationCommand command) {
+    if (maxSteps.isEmpty()) {
+      return Uni.createFrom().item(Optional.empty());
+    }
+    int limit = maxSteps.getAsInt();
+    if (executionStateStore instanceof org.pipelineframework.orchestrator.ExecutionTransitionBudgetStore budgetStore) {
+      return budgetStore.tryReserveWaitingExternalTransition(
+              parent.tenantId(), parent.executionId(), limit, command.nowEpochMs())
+          .chain(reserved -> {
+            if (Boolean.TRUE.equals(reserved)) {
+              return Uni.createFrom().item(Optional.<AwaitItemContinuationResult>empty());
+            }
+            return executionStateStore.getExecution(parent.tenantId(), parent.executionId())
+                .map(latestOpt -> {
+                  if (latestOpt.isEmpty() || latestOpt.orElseThrow().status() != ExecutionStatus.WAITING_EXTERNAL) {
+                    return Optional.of(AwaitItemContinuationResult.notReady(command));
+                  }
+                  throw new org.pipelineframework.orchestrator.ControlPlaneAdmissionException(
+                      org.pipelineframework.orchestrator.ControlPlaneAdmissionDecision.deny(
+                          org.pipelineframework.orchestrator.ControlPlaneRejectionCode.EXECUTION_MAX_STEPS_EXCEEDED,
+                          "Execution '" + parent.executionId() + "' exceeded maxStepsPerExecution " + limit));
+                });
+          });
+    }
+    if (parent.executedTransitions() + 1 > limit) {
+      return Uni.createFrom().failure(new org.pipelineframework.orchestrator.ControlPlaneAdmissionException(
+          org.pipelineframework.orchestrator.ControlPlaneAdmissionDecision.deny(
+              org.pipelineframework.orchestrator.ControlPlaneRejectionCode.EXECUTION_MAX_STEPS_EXCEEDED,
+              "Execution '" + parent.executionId() + "' exceeded maxStepsPerExecution " + limit)));
+    }
+    return Uni.createFrom().item(Optional.empty());
+  }
+
+  private static org.pipelineframework.orchestrator.StepUsageStatus itemFailureStatus(Throwable failure) {
+    Throwable current = failure;
+    while (current != null) {
+      if (current instanceof org.pipelineframework.orchestrator.TransitionPayloadTooLargeException) {
+        return org.pipelineframework.orchestrator.StepUsageStatus.PAYLOAD_TOO_LARGE;
+      }
+      if (current instanceof org.pipelineframework.orchestrator.ControlPlaneAdmissionException admission) {
+        String code = admission.decision().errorCode();
+        if (org.pipelineframework.orchestrator.ControlPlaneRejectionCode.THROTTLED_BUDGET_EXCEEDED.equals(code)) {
+          return org.pipelineframework.orchestrator.StepUsageStatus.THROTTLED_BUDGET_EXCEEDED;
+        }
+        if (org.pipelineframework.orchestrator.ControlPlaneRejectionCode.isNonRetryablePerimeterRejection(code)) {
+          return org.pipelineframework.orchestrator.StepUsageStatus.RUNAWAY_BOUND_EXCEEDED;
+        }
+      }
+      current = current.getCause();
+    }
+    return org.pipelineframework.orchestrator.StepUsageStatus.FAILED;
+  }
+
+  private Uni<Void> recordItemStepUsage(
+      ExecutionRecord<Object, Object> parent,
+      AwaitInteractionRecord record,
+      AwaitUnitRecord unit,
+      AwaitItemContinuationCommand command,
+      long startNanos,
+      org.pipelineframework.orchestrator.StepUsageStatus status,
+      long requestPayloadBytes,
+      long responsePayloadBytes) {
+    if (stepUsageRecorder == null) {
+      return Uni.createFrom().voidItem();
+    }
+    long wallMs = org.pipelineframework.orchestrator.CoordinatorStepUsageRecorder.elapsedWallMs(
+        startNanos, System.nanoTime(), Optional.empty());
+    String transitionKey = "await-item-continuation:" + unit.unitId() + ":" + record.itemIndex();
+    var input = new org.pipelineframework.orchestrator.CoordinatorStepUsageRecorder.StepObservationInput(
+        parent.tenantId(),
+        parent.pipelineId(),
+        parent.contractVersion(),
+        parent.releaseVersion(),
+        parent.executionId(),
+        Math.max(0, record.stepIndex() + 1),
+        Optional.empty(),
+        Math.max(0, command.attempt()),
+        transitionKey,
+        "await-item-continuation",
+        1,
+        wallMs,
+        java.util.OptionalInt.empty(),
+        requestPayloadBytes,
+        responsePayloadBytes,
+        status,
+        0L,
+        System.currentTimeMillis());
+    return stepUsageRecorder.recordStep(input)
+        .replaceWithVoid()
+        .onFailure().recoverWithUni(ignored -> Uni.createFrom().voidItem());
   }
 
   private Uni<AwaitItemContinuationResult> reconcileParentRelease(
@@ -667,13 +914,20 @@ class ItemizedAwaitContinuationFlow {
             return Uni.createFrom().item(Optional.<ExecutionRecord<Object, Object>>empty());
           }
           ExecutionRecord<Object, Object> parentRecord = parent.get();
+          String errorCode = "AWAIT_ITEM_CONTINUATION_FAILED";
+          if (plan.failure() instanceof org.pipelineframework.orchestrator.ControlPlaneAdmissionException denied
+              && denied.decision() != null && denied.decision().errorCode() != null) {
+            errorCode = denied.decision().errorCode();
+          } else if (plan.failure() instanceof org.pipelineframework.orchestrator.TransitionPayloadTooLargeException tooLarge) {
+            errorCode = tooLarge.errorCode();
+          }
           return executionStateStore.markTerminalFailure(
               parentRecord.tenantId(),
               parentRecord.executionId(),
               parentRecord.version(),
               ExecutionStatus.FAILED,
               "await-item-continuation-failed:" + record.unitId() + ":" + record.itemIndex(),
-              "AWAIT_ITEM_CONTINUATION_FAILED",
+              errorCode,
               "Await item continuation failed after " + plan.attempt() + " attempts: " + plan.failure().getMessage(),
               nowEpochMs);
         })

@@ -10,6 +10,8 @@ import org.pipelineframework.awaitable.AwaitCompletionResult;
 import org.pipelineframework.awaitable.AwaitCoordinator;
 import org.pipelineframework.awaitable.AwaitInteractionRecord;
 import org.pipelineframework.awaitable.AwaitUnitRecord;
+import org.pipelineframework.orchestrator.ControlPlaneAdmissionPolicy;
+import org.pipelineframework.orchestrator.CoordinatorStepUsageRecorder;
 import org.pipelineframework.orchestrator.ExecutionInputSnapshot;
 import org.pipelineframework.orchestrator.AwaitItemContinuationCommand;
 import org.pipelineframework.orchestrator.AwaitItemContinuationResult;
@@ -79,6 +81,28 @@ class AwaitContinuations {
       Supplier<SegmentBoundaryLedger> segmentBoundaryLedger,
       Consumer<AwaitReplayLifecycleEvent> lifecycleRecorder,
       Supplier<TransitionPayloadCodec> payloadCodec) {
+    this(
+        executionStateStore,
+        workDispatcher,
+        awaitCoordinator,
+        transitionWorkerExecutor,
+        segmentBoundaryLedger,
+        lifecycleRecorder,
+        payloadCodec,
+        null,
+        null);
+  }
+
+  AwaitContinuations(
+      ExecutionStateStore executionStateStore,
+      WorkDispatcher workDispatcher,
+      AwaitCoordinator awaitCoordinator,
+      TransitionWorkerExecutor transitionWorkerExecutor,
+      Supplier<SegmentBoundaryLedger> segmentBoundaryLedger,
+      Consumer<AwaitReplayLifecycleEvent> lifecycleRecorder,
+      Supplier<TransitionPayloadCodec> payloadCodec,
+      ControlPlaneAdmissionPolicy admissionPolicy,
+      CoordinatorStepUsageRecorder stepUsageRecorder) {
     this.planner = new AwaitContinuationPlanner();
     this.awaitCoordinator = awaitCoordinator;
     ItemContinuationClaims claims = new ItemContinuationClaims();
@@ -97,7 +121,9 @@ class AwaitContinuations {
         lifecycleRecorder,
         planner,
         claims,
-        payloadCodec);
+        payloadCodec,
+        admissionPolicy,
+        stepUsageRecorder);
   }
 
   Uni<AwaitItemContinuationResult> processItemContinuation(

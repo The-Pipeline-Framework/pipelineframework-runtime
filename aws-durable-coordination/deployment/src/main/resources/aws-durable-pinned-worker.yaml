@@ -26,6 +26,15 @@ Parameters:
   DependencyBindingsJson: {Type: String, Default: ''}
   DependencyBindingsDigest: {Type: String, Default: ''}
   DependencyParameterArnsCsv: {Type: String, Default: ''}
+  WorkerRuntime: {Type: String, Default: java21, AllowedValues: [java21, java25]}
+  WorkerArchitecture: {Type: String, Default: arm64, AllowedValues: [arm64, x86_64]}
+  WorkerMemorySize: {Type: Number, Default: 1024, MinValue: 128, MaxValue: 10240}
+  WorkerTimeoutSeconds: {Type: Number, Default: 300, MinValue: 5, MaxValue: 900}
+  LogRetentionDays:
+    Type: Number
+    Default: 30
+    AllowedValues: [1, 3, 5, 7, 14, 30, 60, 90, 120, 150, 180, 365, 400, 545, 731, 1096, 1827, 2192, 2557, 2922, 3288, 3653]
+  WorkerMaxLogBytesPerInvoke: {Type: Number, Default: 65536, MinValue: 0}
 Rules:
   ExactWorkerSigningSource:
     Assertions:
@@ -75,7 +84,7 @@ Resources:
     Type: AWS::Logs::LogGroup
     Properties:
       LogGroupName: !Sub '/aws/lambda/${AWS::StackName}-worker'
-      RetentionInDays: 30
+      RetentionInDays: !Ref LogRetentionDays
   WorkerRole:
     Type: AWS::IAM::Role
     Properties:
@@ -133,11 +142,12 @@ Resources:
     Type: AWS::Lambda::Function
     Properties:
       FunctionName: !Sub '${AWS::StackName}-worker'
-      Runtime: java21
-      Handler: io.quarkus.amazon.lambda.runtime.QuarkusStreamHandler::handleRequest
+      Runtime: !Ref WorkerRuntime
+      Architectures: [!Ref WorkerArchitecture]
+      Handler: org.pipelineframework.aws.durable.AwsDurableBoundedWorkerStreamHandler::handleRequest
       Role: !GetAtt WorkerRole.Arn
-      Timeout: 300
-      MemorySize: 1024
+      Timeout: !Ref WorkerTimeoutSeconds
+      MemorySize: !Ref WorkerMemorySize
       Code:
         S3Bucket: !Ref CodeBucket
         S3Key: !Ref CodeKey
@@ -170,6 +180,7 @@ Resources:
           TPF_AWS_DURABLE_APP_SECRETS_PARAMETER_VERSION: !If [HasAppSecretsParameter, !Ref AppSecretsParameterVersion, !Ref 'AWS::NoValue']
           TPF_DEPENDENCY_BINDINGS_JSON: !If [HasDependencyBindings, !Ref DependencyBindingsJson, !Ref 'AWS::NoValue']
           TPF_DEPENDENCY_BINDINGS_DIGEST: !If [HasDependencyBindings, !Ref DependencyBindingsDigest, !Ref 'AWS::NoValue']
+          TPF_WORKER_MAX_LOG_BYTES_PER_INVOKE: !Sub '${WorkerMaxLogBytesPerInvoke}'
   WorkerVersion:
     Type: AWS::Lambda::Version
     DeletionPolicy: Retain
@@ -205,6 +216,19 @@ Resources:
       Action: lambda:InvokeFunction
       InvokedViaFunctionUrl: true
       Principal: !Ref CoordinatorInvokerRoleArn
+  CoordinatorAsyncInvokePermission:
+    Type: AWS::Lambda::Permission
+    Properties:
+      FunctionName: !Ref WorkerAlias
+      Action: lambda:InvokeFunction
+      Principal: !Ref CoordinatorInvokerRoleArn
+  WorkerAsyncInvokeConfig:
+    Type: AWS::Lambda::EventInvokeConfig
+    Properties:
+      FunctionName: !Ref WorkerFunction
+      Qualifier: release
+      MaximumRetryAttempts: 0
+    DependsOn: WorkerAlias
 Outputs:
   WorkerVersionArn:
     Value: !Ref WorkerVersion

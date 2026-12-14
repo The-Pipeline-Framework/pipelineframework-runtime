@@ -878,6 +878,14 @@ public interface PipelineOrchestratorConfig {
         String artifactId();
         /** Exact deployable artifact digest. */
         String artifactDigest();
+
+        /** Deployment-owned pinned worker memory in MB (never self-reported by customer step code). */
+        @WithName("memory-mb")
+        Optional<Integer> memoryMb();
+
+        /** Optional AWS Lambda function/alias ARN for asynchronous {@code Invoke(EVENT)} dispatch. */
+        @WithName("lambda-function-arn")
+        Optional<String> lambdaFunctionArn();
     }
 
     /**

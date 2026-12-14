@@ -157,6 +157,49 @@ public class RegisteredRestWorkerTargets implements PipelineTransitionWorker {
 
     @Override public String providerName() { return "rest"; }
 
+    /**
+     * Returns the deployment-owned {@code memory-mb} for the pinned or matching REST worker target
+     * from the already-loaded target snapshot without performing extra remote I/O.
+     *
+     * @param record execution record
+     * @return configured worker memory in MB when declared on the matched target
+     */
+    public java.util.OptionalInt declaredMemoryMb(ExecutionRecord<?, ?> record) {
+        if (record == null) {
+            return java.util.OptionalInt.empty();
+        }
+        Map<String, PipelineOrchestratorConfig.RegisteredRestTargetConfig> snapshot = validatedSnapshot;
+        if ((snapshot == null || snapshot.isEmpty()) && config != null && config.worker() != null) {
+            snapshot = config.worker().targets();
+        }
+        if (snapshot == null || snapshot.isEmpty()) {
+            return java.util.OptionalInt.empty();
+        }
+        Optional<ExecutionDispatchPin> pin = record.dispatchPin();
+        for (PipelineOrchestratorConfig.RegisteredRestTargetConfig target : snapshot.values()) {
+            if (target == null) {
+                continue;
+            }
+            if (pin.isPresent()) {
+                String pinnedEntryId = pin.get().entryId();
+                if (pinnedEntryId != null && !pinnedEntryId.isBlank()
+                    && (target.entryId().isEmpty() || !pinnedEntryId.equals(target.entryId().get()))) {
+                    continue;
+                }
+            }
+            if (record.tenantId().equals(target.tenantId())
+                && record.pipelineId().equals(target.pipelineId())
+                && record.contractVersion().equals(target.contractVersion())
+                && record.releaseVersion().equals(target.releaseVersion())) {
+                Optional<Integer> mem = target.memoryMb();
+                if (mem != null && mem.isPresent() && mem.get() > 0) {
+                    return java.util.OptionalInt.of(mem.get());
+                }
+            }
+        }
+        return java.util.OptionalInt.empty();
+    }
+
     @Override public Uni<TransitionResultEnvelope> executeTransition(TransitionCommandEnvelope command) {
         var request = new PipelineWorkerAvailabilityRequest(command.tenantId(), command.pipelineId(),
             command.contractVersion(), command.releaseVersion(), "", "");

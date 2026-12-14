@@ -21,6 +21,22 @@ Parameters:
   DueWorkMaxConcurrency: {Type: Number, Default: 2, MinValue: 2}
   MaxInFlightTransitionsPerTenant: {Type: Number, Default: 0, MinValue: 0}
   DistributedTransitionAdmission: {Type: String, Default: 'false', AllowedValues: ['true', 'false']}
+  LambdaRuntime: {Type: String, Default: java21, AllowedValues: [java21, java25]}
+  LambdaArchitecture: {Type: String, Default: arm64, AllowedValues: [arm64, x86_64]}
+  DriverMemorySize: {Type: Number, Default: 1024, MinValue: 128, MaxValue: 10240}
+  IngressMemorySize: {Type: Number, Default: 512, MinValue: 128, MaxValue: 10240}
+  IngressTimeoutSeconds: {Type: Number, Default: 30, MinValue: 5, MaxValue: 900}
+  CoordinatorMemorySize: {Type: Number, Default: 1536, MinValue: 256, MaxValue: 10240}
+  WorkMemorySize: {Type: Number, Default: 1536, MinValue: 256, MaxValue: 10240}
+  CoordinatorTimeoutSeconds: {Type: Number, Default: 120, MinValue: 15, MaxValue: 720}
+  ActionTimeoutSeconds: {Type: Number, Default: 30, MinValue: 5, MaxValue: 300}
+  LogRetentionDays:
+    Type: Number
+    Default: 30
+    AllowedValues: [1, 3, 5, 7, 14, 30, 60, 90, 120, 150, 180, 365, 400, 545, 731, 1096, 1827, 2192, 2557, 2922, 3288, 3653]
+  MaxTransitionPayloadBytes: {Type: Number, Default: 65536, MinValue: 0}
+  WorkerDispatchMode: {Type: String, Default: SYNC_REST, AllowedValues: [SYNC_REST, ASYNC_LAMBDA_CALLBACK]}
+  TenantUsageTable: {Type: String, Default: ''}
   ResumeTokenSecretArn: {Type: String, Default: ''}
   ResumeTokenSecretVersion: {Type: String, Default: ''}
   ResumeTokenParameterArn: {Type: String, Default: ''}
@@ -84,6 +100,10 @@ Conditions:
   RefreshableTargets: !Equals [!Ref RefreshableWorkerTargets, 'true']
   HasWorkerTargets: !And [!Not [!Condition RefreshableTargets], !Not [!Equals [!Join ['', !Ref WorkerAliasArns], '']]]
   HasRetainedWorkerTargets: !And [!Not [!Condition RefreshableTargets], !Not [!Equals [!Join ['', !Ref RetainedWorkerTargetGrants], '']]]
+  HasTenantUsageTable: !Not [!Equals [!Ref TenantUsageTable, '']]
+  AsyncWorkerDispatch: !Equals [!Ref WorkerDispatchMode, 'ASYNC_LAMBDA_CALLBACK']
+  HasStaticAsyncWorkerTargets: !And [!Condition AsyncWorkerDispatch, !Condition HasWorkerTargets]
+  HasRefreshableAsyncWorkerTargets: !And [!Condition AsyncWorkerDispatch, !Condition RefreshableTargets]
 Resources:
   'Fn::ForEach::RetainedWorkerTargetReadPolicies':
     - Slot
@@ -268,6 +288,12 @@ Resources:
               - Effect: Allow
                 Action: [dynamodb:GetItem, dynamodb:PutItem, dynamodb:UpdateItem, dynamodb:DeleteItem, dynamodb:ConditionCheckItem, dynamodb:Query, dynamodb:Scan, dynamodb:BatchGetItem, dynamodb:BatchWriteItem]
                 Resource: !Ref SemanticDynamoResourceArns
+              - !If
+                - HasTenantUsageTable
+                - Effect: Allow
+                  Action: [dynamodb:GetItem, dynamodb:PutItem, dynamodb:UpdateItem, dynamodb:DeleteItem, dynamodb:ConditionCheckItem]
+                  Resource: !Sub 'arn:${AWS::Partition}:dynamodb:${AWS::Region}:${AWS::AccountId}:table/${TenantUsageTable}'
+                - !Ref 'AWS::NoValue'
               - Effect: Allow
                 Action: [dynamodb:GetItem, dynamodb:PutItem, dynamodb:ConditionCheckItem, dynamodb:Query]
                 Resource: [!GetAtt CallbackBindingTable.Arn, !Sub '${CallbackBindingTable.Arn}/index/*']
@@ -322,6 +348,18 @@ Resources:
                   Condition:
                     Bool: {lambda:InvokedViaFunctionUrl: 'true'}
                 - !Ref 'AWS::NoValue'
+              - !If
+                - HasStaticAsyncWorkerTargets
+                - Effect: Allow
+                  Action: lambda:InvokeFunction
+                  Resource: !Ref WorkerAliasArns
+                - !Ref 'AWS::NoValue'
+              - !If
+                - HasRefreshableAsyncWorkerTargets
+                - Effect: Allow
+                  Action: lambda:InvokeFunction
+                  Resource: !Sub 'arn:${AWS::Partition}:lambda:${AWS::Region}:${AWS::AccountId}:function:${WorkerFunctionNamePrefix}*:release'
+                - !Ref 'AWS::NoValue'
   DurableFunction:
     Type: AWS::Lambda::Function
     # After stack deletion, redeploying the same stack name conflicts with this retained,
@@ -336,10 +374,10 @@ Resources:
       LoggingConfig: {LogGroup: !Ref DurableFunctionLogs}
       Code: {S3Bucket: !Ref CodeBucket, S3Key: !Ref DriverCodeKey, S3ObjectVersion: !Ref DriverCodeObjectVersion}
       Handler: org.pipelineframework.aws.durable.AwsDurableCoordinatorHandler::handleRequest
-      Runtime: java21
-      Architectures: [arm64]
+      Runtime: !Ref LambdaRuntime
+      Architectures: [!Ref LambdaArchitecture]
       Role: !GetAtt DriverRole.Arn
-      MemorySize: 1024
+      MemorySize: !Ref DriverMemorySize
       Timeout: 900
       DeadLetterConfig: {TargetArn: !GetAtt DurableDlq.Arn}
       DurableConfig:
@@ -375,11 +413,11 @@ Resources:
       FunctionName: !Sub '${AWS::StackName}-ingress'
       LoggingConfig: {LogGroup: !Ref IngressFunctionLogs}
       Handler: org.pipelineframework.aws.durable.AwsDurableIngressHandler::handleRequest
-      Runtime: java21
-      Architectures: [arm64]
+      Runtime: !Ref LambdaRuntime
+      Architectures: [!Ref LambdaArchitecture]
       Role: !GetAtt DriverRole.Arn
-      MemorySize: 512
-      Timeout: 30
+      MemorySize: !Ref IngressMemorySize
+      Timeout: !Ref IngressTimeoutSeconds
       Environment:
         Variables:
           TPF_AWS_DURABLE_PUBLICATION_ID: !Ref PlatformPublication
@@ -403,10 +441,11 @@ Resources:
     Properties:
       FunctionName: !Sub '${AWS::StackName}-action'
       LoggingConfig: {LogGroup: !Ref ActionFunctionLogs}
-      Runtime: java21
+      Runtime: !Ref LambdaRuntime
+      Architectures: [!Ref LambdaArchitecture]
       Role: !GetAtt CoordinationRole.Arn
-      Timeout: 120
-      MemorySize: 1536
+      Timeout: !Ref CoordinatorTimeoutSeconds
+      MemorySize: !Ref CoordinatorMemorySize
       Code: {S3Bucket: !Ref CodeBucket, S3Key: !Ref ActionCodeKey, S3ObjectVersion: !Ref ActionCodeObjectVersion}
       Handler: io.quarkus.amazon.lambda.runtime.QuarkusStreamHandler::handleRequest
       Environment:
@@ -426,7 +465,7 @@ Resources:
           TPF_AWS_DURABLE_RESUME_TOKEN_SECRET_VERSION: !If [RefreshableTargets, !Ref 'AWS::NoValue', !Ref ResumeTokenSecretVersion]
           TPF_AWS_DURABLE_RESUME_TOKEN_PARAMETER_ARN: !If [RefreshableTargets, !Ref ResumeTokenParameterArn, !Ref 'AWS::NoValue']
           TPF_AWS_DURABLE_RESUME_TOKEN_PARAMETER_VERSION: !If [RefreshableTargets, !Ref ResumeTokenParameterVersion, !Ref 'AWS::NoValue']
-          TPF_AWS_DURABLE_ACTION_TIMEOUT_SECONDS: '30'
+          TPF_AWS_DURABLE_ACTION_TIMEOUT_SECONDS: !Sub '${ActionTimeoutSeconds}'
           TPF_AWS_DURABLE_CALLBACK_RETENTION_SECONDS: '7776000'
           TPF_AWS_DURABLE_BINDING_TABLE: !Ref CallbackBindingTable
           TPF_AWS_DURABLE_BINDING_STREAM_ARN: !GetAtt CallbackBindingTable.StreamArn
@@ -440,6 +479,9 @@ Resources:
           PIPELINE_ORCHESTRATOR_CONTROL_PLANE_PAYLOAD_MATERIALIZATION: SERIALIZED
           PIPELINE_ORCHESTRATOR_WORKER_TARGETING_MODE: registered-rest
           PIPELINE_ORCHESTRATOR_WORKER_LIFECYCLE_PROVIDER: dynamo
+          PIPELINE_ORCHESTRATOR_BUDGETS_MAX_TRANSITION_PAYLOAD_BYTES: !Sub '${MaxTransitionPayloadBytes}'
+          PIPELINE_ORCHESTRATOR_BUDGETS_USAGE_STORE: !If [HasTenantUsageTable, dynamo, in-memory]
+          PIPELINE_ORCHESTRATOR_DYNAMO_TENANT_USAGE_TABLE: !If [HasTenantUsageTable, !Ref TenantUsageTable, !Ref 'AWS::NoValue']
           TPF_AWS_DURABLE_CONFIGURATION: !Sub >-
             {"mode":"QUEUE_ASYNC","strict-startup":"true","idempotency-policy":"CLIENT_KEY_REQUIRED","state-provider":"dynamo","dispatcher-provider":"sqs","sqs.local-loopback":"false","dlq-provider":"sqs","coordination-host":"AWS_DURABLE","process-loops-disabled":"true","queue-url":"${WorkQueue}","dlq-url":"${WorkDlq}","dynamo.execution-table":"${ExecutionTable}","dynamo.execution-key-table":"${ExecutionKeyTable}","dynamo.execution-payload-table":"${ExecutionPayloadTable}","dynamo.await-interaction-table":"${AwaitInteractionTable}","dynamo.await-interaction-key-table":"${AwaitInteractionKeyTable}","dynamo.await-completion-lifecycle-table":"${AwaitCompletionLifecycleTable}","dynamo.await-unit-table":"${AwaitUnitTable}","dynamo.await-admission-table":"${AwaitAdmissionTable}","dynamo.release-table":"${ReleaseTable}","dynamo.worker-table":"${WorkerTable}","dynamo.region":"${AWS::Region}","releases.registry.provider":"dynamo","releases.storage.provider":"s3","releases.storage.s3.bucket":"${ReleaseArtifactBucket}"}
   ActionVersion:
@@ -457,10 +499,11 @@ Resources:
     Properties:
       FunctionName: !Sub '${AWS::StackName}-work'
       LoggingConfig: {LogGroup: !Ref WorkFunctionLogs}
-      Runtime: java21
+      Runtime: !Ref LambdaRuntime
+      Architectures: [!Ref LambdaArchitecture]
       Role: !GetAtt CoordinationRole.Arn
-      Timeout: 120
-      MemorySize: 1536
+      Timeout: !Ref CoordinatorTimeoutSeconds
+      MemorySize: !Ref WorkMemorySize
       Code: {S3Bucket: !Ref CodeBucket, S3Key: !Ref ActionCodeKey, S3ObjectVersion: !Ref ActionCodeObjectVersion}
       Handler: io.quarkus.amazon.lambda.runtime.QuarkusStreamHandler::handleRequest
       Environment:
@@ -480,7 +523,7 @@ Resources:
           TPF_AWS_DURABLE_RESUME_TOKEN_SECRET_VERSION: !If [RefreshableTargets, !Ref 'AWS::NoValue', !Ref ResumeTokenSecretVersion]
           TPF_AWS_DURABLE_RESUME_TOKEN_PARAMETER_ARN: !If [RefreshableTargets, !Ref ResumeTokenParameterArn, !Ref 'AWS::NoValue']
           TPF_AWS_DURABLE_RESUME_TOKEN_PARAMETER_VERSION: !If [RefreshableTargets, !Ref ResumeTokenParameterVersion, !Ref 'AWS::NoValue']
-          TPF_AWS_DURABLE_ACTION_TIMEOUT_SECONDS: '30'
+          TPF_AWS_DURABLE_ACTION_TIMEOUT_SECONDS: !Sub '${ActionTimeoutSeconds}'
           TPF_AWS_DURABLE_CALLBACK_RETENTION_SECONDS: '7776000'
           TPF_AWS_DURABLE_BINDING_TABLE: !Ref CallbackBindingTable
           TPF_AWS_DURABLE_BINDING_STREAM_ARN: !GetAtt CallbackBindingTable.StreamArn
@@ -496,6 +539,11 @@ Resources:
           PIPELINE_ORCHESTRATOR_WORKER_LIFECYCLE_PROVIDER: dynamo
           PIPELINE_ORCHESTRATOR_QUOTAS_MAX_IN_FLIGHT_TRANSITIONS_PER_TENANT: !Ref MaxInFlightTransitionsPerTenant
           PIPELINE_ORCHESTRATOR_QUOTAS_DISTRIBUTED_TRANSITION_ADMISSION: !Ref DistributedTransitionAdmission
+          PIPELINE_ORCHESTRATOR_BUDGETS_MAX_TRANSITION_PAYLOAD_BYTES: !Sub '${MaxTransitionPayloadBytes}'
+          PIPELINE_ORCHESTRATOR_BUDGETS_USAGE_STORE: !If [HasTenantUsageTable, dynamo, in-memory]
+          PIPELINE_ORCHESTRATOR_DYNAMO_TENANT_USAGE_TABLE: !If [HasTenantUsageTable, !Ref TenantUsageTable, !Ref 'AWS::NoValue']
+          PIPELINE_ORCHESTRATOR_WORKER_DISPATCH_MODE: !Ref WorkerDispatchMode
+          PIPELINE_ORCHESTRATOR_WORKER_ASYNC_CALLBACK_URL: !Sub '${LifecycleUrl.FunctionUrl}pipeline/coordinator/transitions/callback'
           TPF_AWS_DURABLE_CONFIGURATION: !Sub >-
             {"mode":"QUEUE_ASYNC","strict-startup":"true","idempotency-policy":"CLIENT_KEY_REQUIRED","state-provider":"dynamo","dispatcher-provider":"sqs","sqs.local-loopback":"false","dlq-provider":"sqs","coordination-host":"AWS_DURABLE","process-loops-disabled":"true","queue-url":"${WorkQueue}","dlq-url":"${WorkDlq}","dynamo.execution-table":"${ExecutionTable}","dynamo.execution-key-table":"${ExecutionKeyTable}","dynamo.execution-payload-table":"${ExecutionPayloadTable}","dynamo.await-interaction-table":"${AwaitInteractionTable}","dynamo.await-interaction-key-table":"${AwaitInteractionKeyTable}","dynamo.await-completion-lifecycle-table":"${AwaitCompletionLifecycleTable}","dynamo.await-unit-table":"${AwaitUnitTable}","dynamo.await-admission-table":"${AwaitAdmissionTable}","dynamo.release-table":"${ReleaseTable}","dynamo.worker-table":"${WorkerTable}","dynamo.region":"${AWS::Region}","releases.registry.provider":"dynamo","releases.storage.provider":"s3","releases.storage.s3.bucket":"${ReleaseArtifactBucket}"}
   WorkVersion:
@@ -513,10 +561,11 @@ Resources:
     Properties:
       FunctionName: !Sub '${AWS::StackName}-awaitcompletion'
       LoggingConfig: {LogGroup: !Ref AwaitCompletionFunctionLogs}
-      Runtime: java21
+      Runtime: !Ref LambdaRuntime
+      Architectures: [!Ref LambdaArchitecture]
       Role: !GetAtt CoordinationRole.Arn
-      Timeout: 120
-      MemorySize: 1536
+      Timeout: !Ref CoordinatorTimeoutSeconds
+      MemorySize: !Ref CoordinatorMemorySize
       Code: {S3Bucket: !Ref CodeBucket, S3Key: !Ref ActionCodeKey, S3ObjectVersion: !Ref ActionCodeObjectVersion}
       Handler: io.quarkus.amazon.lambda.runtime.QuarkusStreamHandler::handleRequest
       Environment:
@@ -536,7 +585,7 @@ Resources:
           TPF_AWS_DURABLE_RESUME_TOKEN_SECRET_VERSION: !If [RefreshableTargets, !Ref 'AWS::NoValue', !Ref ResumeTokenSecretVersion]
           TPF_AWS_DURABLE_RESUME_TOKEN_PARAMETER_ARN: !If [RefreshableTargets, !Ref ResumeTokenParameterArn, !Ref 'AWS::NoValue']
           TPF_AWS_DURABLE_RESUME_TOKEN_PARAMETER_VERSION: !If [RefreshableTargets, !Ref ResumeTokenParameterVersion, !Ref 'AWS::NoValue']
-          TPF_AWS_DURABLE_ACTION_TIMEOUT_SECONDS: '30'
+          TPF_AWS_DURABLE_ACTION_TIMEOUT_SECONDS: !Sub '${ActionTimeoutSeconds}'
           TPF_AWS_DURABLE_CALLBACK_RETENTION_SECONDS: '7776000'
           TPF_AWS_DURABLE_BINDING_TABLE: !Ref CallbackBindingTable
           TPF_AWS_DURABLE_BINDING_STREAM_ARN: !GetAtt CallbackBindingTable.StreamArn
@@ -550,6 +599,9 @@ Resources:
           PIPELINE_ORCHESTRATOR_CONTROL_PLANE_PAYLOAD_MATERIALIZATION: SERIALIZED
           PIPELINE_ORCHESTRATOR_WORKER_TARGETING_MODE: registered-rest
           PIPELINE_ORCHESTRATOR_WORKER_LIFECYCLE_PROVIDER: dynamo
+          PIPELINE_ORCHESTRATOR_BUDGETS_MAX_TRANSITION_PAYLOAD_BYTES: !Sub '${MaxTransitionPayloadBytes}'
+          PIPELINE_ORCHESTRATOR_BUDGETS_USAGE_STORE: !If [HasTenantUsageTable, dynamo, in-memory]
+          PIPELINE_ORCHESTRATOR_DYNAMO_TENANT_USAGE_TABLE: !If [HasTenantUsageTable, !Ref TenantUsageTable, !Ref 'AWS::NoValue']
           TPF_AWS_DURABLE_CONFIGURATION: !Sub >-
             {"mode":"QUEUE_ASYNC","strict-startup":"true","idempotency-policy":"CLIENT_KEY_REQUIRED","state-provider":"dynamo","dispatcher-provider":"sqs","sqs.local-loopback":"false","dlq-provider":"sqs","coordination-host":"AWS_DURABLE","process-loops-disabled":"true","queue-url":"${WorkQueue}","dlq-url":"${WorkDlq}","dynamo.execution-table":"${ExecutionTable}","dynamo.execution-key-table":"${ExecutionKeyTable}","dynamo.execution-payload-table":"${ExecutionPayloadTable}","dynamo.await-interaction-table":"${AwaitInteractionTable}","dynamo.await-interaction-key-table":"${AwaitInteractionKeyTable}","dynamo.await-completion-lifecycle-table":"${AwaitCompletionLifecycleTable}","dynamo.await-unit-table":"${AwaitUnitTable}","dynamo.await-admission-table":"${AwaitAdmissionTable}","dynamo.release-table":"${ReleaseTable}","dynamo.worker-table":"${WorkerTable}","dynamo.region":"${AWS::Region}","releases.registry.provider":"dynamo","releases.storage.provider":"s3","releases.storage.s3.bucket":"${ReleaseArtifactBucket}"}
   AwaitCompletionVersion:
@@ -567,10 +619,11 @@ Resources:
     Properties:
       FunctionName: !Sub '${AWS::StackName}-awaitwakeup'
       LoggingConfig: {LogGroup: !Ref AwaitWakeupFunctionLogs}
-      Runtime: java21
+      Runtime: !Ref LambdaRuntime
+      Architectures: [!Ref LambdaArchitecture]
       Role: !GetAtt CoordinationRole.Arn
-      Timeout: 120
-      MemorySize: 1536
+      Timeout: !Ref CoordinatorTimeoutSeconds
+      MemorySize: !Ref CoordinatorMemorySize
       Code: {S3Bucket: !Ref CodeBucket, S3Key: !Ref ActionCodeKey, S3ObjectVersion: !Ref ActionCodeObjectVersion}
       Handler: io.quarkus.amazon.lambda.runtime.QuarkusStreamHandler::handleRequest
       Environment:
@@ -590,7 +643,7 @@ Resources:
           TPF_AWS_DURABLE_RESUME_TOKEN_SECRET_VERSION: !If [RefreshableTargets, !Ref 'AWS::NoValue', !Ref ResumeTokenSecretVersion]
           TPF_AWS_DURABLE_RESUME_TOKEN_PARAMETER_ARN: !If [RefreshableTargets, !Ref ResumeTokenParameterArn, !Ref 'AWS::NoValue']
           TPF_AWS_DURABLE_RESUME_TOKEN_PARAMETER_VERSION: !If [RefreshableTargets, !Ref ResumeTokenParameterVersion, !Ref 'AWS::NoValue']
-          TPF_AWS_DURABLE_ACTION_TIMEOUT_SECONDS: '30'
+          TPF_AWS_DURABLE_ACTION_TIMEOUT_SECONDS: !Sub '${ActionTimeoutSeconds}'
           TPF_AWS_DURABLE_CALLBACK_RETENTION_SECONDS: '7776000'
           TPF_AWS_DURABLE_BINDING_TABLE: !Ref CallbackBindingTable
           TPF_AWS_DURABLE_BINDING_STREAM_ARN: !GetAtt CallbackBindingTable.StreamArn
@@ -604,6 +657,9 @@ Resources:
           PIPELINE_ORCHESTRATOR_CONTROL_PLANE_PAYLOAD_MATERIALIZATION: SERIALIZED
           PIPELINE_ORCHESTRATOR_WORKER_TARGETING_MODE: registered-rest
           PIPELINE_ORCHESTRATOR_WORKER_LIFECYCLE_PROVIDER: dynamo
+          PIPELINE_ORCHESTRATOR_BUDGETS_MAX_TRANSITION_PAYLOAD_BYTES: !Sub '${MaxTransitionPayloadBytes}'
+          PIPELINE_ORCHESTRATOR_BUDGETS_USAGE_STORE: !If [HasTenantUsageTable, dynamo, in-memory]
+          PIPELINE_ORCHESTRATOR_DYNAMO_TENANT_USAGE_TABLE: !If [HasTenantUsageTable, !Ref TenantUsageTable, !Ref 'AWS::NoValue']
           TPF_AWS_DURABLE_CONFIGURATION: !Sub >-
             {"mode":"QUEUE_ASYNC","strict-startup":"true","idempotency-policy":"CLIENT_KEY_REQUIRED","state-provider":"dynamo","dispatcher-provider":"sqs","sqs.local-loopback":"false","dlq-provider":"sqs","coordination-host":"AWS_DURABLE","process-loops-disabled":"true","queue-url":"${WorkQueue}","dlq-url":"${WorkDlq}","dynamo.execution-table":"${ExecutionTable}","dynamo.execution-key-table":"${ExecutionKeyTable}","dynamo.execution-payload-table":"${ExecutionPayloadTable}","dynamo.await-interaction-table":"${AwaitInteractionTable}","dynamo.await-interaction-key-table":"${AwaitInteractionKeyTable}","dynamo.await-completion-lifecycle-table":"${AwaitCompletionLifecycleTable}","dynamo.await-unit-table":"${AwaitUnitTable}","dynamo.await-admission-table":"${AwaitAdmissionTable}","dynamo.release-table":"${ReleaseTable}","dynamo.worker-table":"${WorkerTable}","dynamo.region":"${AWS::Region}","releases.registry.provider":"dynamo","releases.storage.provider":"s3","releases.storage.s3.bucket":"${ReleaseArtifactBucket}"}
   AwaitWakeupVersion:
@@ -621,10 +677,11 @@ Resources:
     Properties:
       FunctionName: !Sub '${AWS::StackName}-executionwakeup'
       LoggingConfig: {LogGroup: !Ref ExecutionWakeupFunctionLogs}
-      Runtime: java21
+      Runtime: !Ref LambdaRuntime
+      Architectures: [!Ref LambdaArchitecture]
       Role: !GetAtt CoordinationRole.Arn
-      Timeout: 120
-      MemorySize: 1536
+      Timeout: !Ref CoordinatorTimeoutSeconds
+      MemorySize: !Ref CoordinatorMemorySize
       Code: {S3Bucket: !Ref CodeBucket, S3Key: !Ref ActionCodeKey, S3ObjectVersion: !Ref ActionCodeObjectVersion}
       Handler: io.quarkus.amazon.lambda.runtime.QuarkusStreamHandler::handleRequest
       Environment:
@@ -644,7 +701,7 @@ Resources:
           TPF_AWS_DURABLE_RESUME_TOKEN_SECRET_VERSION: !If [RefreshableTargets, !Ref 'AWS::NoValue', !Ref ResumeTokenSecretVersion]
           TPF_AWS_DURABLE_RESUME_TOKEN_PARAMETER_ARN: !If [RefreshableTargets, !Ref ResumeTokenParameterArn, !Ref 'AWS::NoValue']
           TPF_AWS_DURABLE_RESUME_TOKEN_PARAMETER_VERSION: !If [RefreshableTargets, !Ref ResumeTokenParameterVersion, !Ref 'AWS::NoValue']
-          TPF_AWS_DURABLE_ACTION_TIMEOUT_SECONDS: '30'
+          TPF_AWS_DURABLE_ACTION_TIMEOUT_SECONDS: !Sub '${ActionTimeoutSeconds}'
           TPF_AWS_DURABLE_CALLBACK_RETENTION_SECONDS: '7776000'
           TPF_AWS_DURABLE_BINDING_TABLE: !Ref CallbackBindingTable
           TPF_AWS_DURABLE_BINDING_STREAM_ARN: !GetAtt CallbackBindingTable.StreamArn
@@ -658,6 +715,9 @@ Resources:
           PIPELINE_ORCHESTRATOR_CONTROL_PLANE_PAYLOAD_MATERIALIZATION: SERIALIZED
           PIPELINE_ORCHESTRATOR_WORKER_TARGETING_MODE: registered-rest
           PIPELINE_ORCHESTRATOR_WORKER_LIFECYCLE_PROVIDER: dynamo
+          PIPELINE_ORCHESTRATOR_BUDGETS_MAX_TRANSITION_PAYLOAD_BYTES: !Sub '${MaxTransitionPayloadBytes}'
+          PIPELINE_ORCHESTRATOR_BUDGETS_USAGE_STORE: !If [HasTenantUsageTable, dynamo, in-memory]
+          PIPELINE_ORCHESTRATOR_DYNAMO_TENANT_USAGE_TABLE: !If [HasTenantUsageTable, !Ref TenantUsageTable, !Ref 'AWS::NoValue']
           TPF_AWS_DURABLE_CONFIGURATION: !Sub >-
             {"mode":"QUEUE_ASYNC","strict-startup":"true","idempotency-policy":"CLIENT_KEY_REQUIRED","state-provider":"dynamo","dispatcher-provider":"sqs","sqs.local-loopback":"false","dlq-provider":"sqs","coordination-host":"AWS_DURABLE","process-loops-disabled":"true","queue-url":"${WorkQueue}","dlq-url":"${WorkDlq}","dynamo.execution-table":"${ExecutionTable}","dynamo.execution-key-table":"${ExecutionKeyTable}","dynamo.execution-payload-table":"${ExecutionPayloadTable}","dynamo.await-interaction-table":"${AwaitInteractionTable}","dynamo.await-interaction-key-table":"${AwaitInteractionKeyTable}","dynamo.await-completion-lifecycle-table":"${AwaitCompletionLifecycleTable}","dynamo.await-unit-table":"${AwaitUnitTable}","dynamo.await-admission-table":"${AwaitAdmissionTable}","dynamo.release-table":"${ReleaseTable}","dynamo.worker-table":"${WorkerTable}","dynamo.region":"${AWS::Region}","releases.registry.provider":"dynamo","releases.storage.provider":"s3","releases.storage.s3.bucket":"${ReleaseArtifactBucket}"}
   ExecutionWakeupVersion:
@@ -675,10 +735,11 @@ Resources:
     Properties:
       FunctionName: !Sub '${AWS::StackName}-duework'
       LoggingConfig: {LogGroup: !Ref DueWorkFunctionLogs}
-      Runtime: java21
+      Runtime: !Ref LambdaRuntime
+      Architectures: [!Ref LambdaArchitecture]
       Role: !GetAtt CoordinationRole.Arn
-      Timeout: 120
-      MemorySize: 1536
+      Timeout: !Ref CoordinatorTimeoutSeconds
+      MemorySize: !Ref CoordinatorMemorySize
       Code: {S3Bucket: !Ref CodeBucket, S3Key: !Ref ActionCodeKey, S3ObjectVersion: !Ref ActionCodeObjectVersion}
       Handler: io.quarkus.amazon.lambda.runtime.QuarkusStreamHandler::handleRequest
       Environment:
@@ -698,7 +759,7 @@ Resources:
           TPF_AWS_DURABLE_RESUME_TOKEN_SECRET_VERSION: !If [RefreshableTargets, !Ref 'AWS::NoValue', !Ref ResumeTokenSecretVersion]
           TPF_AWS_DURABLE_RESUME_TOKEN_PARAMETER_ARN: !If [RefreshableTargets, !Ref ResumeTokenParameterArn, !Ref 'AWS::NoValue']
           TPF_AWS_DURABLE_RESUME_TOKEN_PARAMETER_VERSION: !If [RefreshableTargets, !Ref ResumeTokenParameterVersion, !Ref 'AWS::NoValue']
-          TPF_AWS_DURABLE_ACTION_TIMEOUT_SECONDS: '30'
+          TPF_AWS_DURABLE_ACTION_TIMEOUT_SECONDS: !Sub '${ActionTimeoutSeconds}'
           TPF_AWS_DURABLE_CALLBACK_RETENTION_SECONDS: '7776000'
           TPF_AWS_DURABLE_BINDING_TABLE: !Ref CallbackBindingTable
           TPF_AWS_DURABLE_BINDING_STREAM_ARN: !GetAtt CallbackBindingTable.StreamArn
@@ -712,6 +773,9 @@ Resources:
           PIPELINE_ORCHESTRATOR_CONTROL_PLANE_PAYLOAD_MATERIALIZATION: SERIALIZED
           PIPELINE_ORCHESTRATOR_WORKER_TARGETING_MODE: registered-rest
           PIPELINE_ORCHESTRATOR_WORKER_LIFECYCLE_PROVIDER: dynamo
+          PIPELINE_ORCHESTRATOR_BUDGETS_MAX_TRANSITION_PAYLOAD_BYTES: !Sub '${MaxTransitionPayloadBytes}'
+          PIPELINE_ORCHESTRATOR_BUDGETS_USAGE_STORE: !If [HasTenantUsageTable, dynamo, in-memory]
+          PIPELINE_ORCHESTRATOR_DYNAMO_TENANT_USAGE_TABLE: !If [HasTenantUsageTable, !Ref TenantUsageTable, !Ref 'AWS::NoValue']
           TPF_AWS_DURABLE_CONFIGURATION: !Sub >-
             {"mode":"QUEUE_ASYNC","strict-startup":"true","idempotency-policy":"CLIENT_KEY_REQUIRED","state-provider":"dynamo","dispatcher-provider":"sqs","sqs.local-loopback":"false","dlq-provider":"sqs","coordination-host":"AWS_DURABLE","process-loops-disabled":"true","queue-url":"${WorkQueue}","dlq-url":"${WorkDlq}","dynamo.execution-table":"${ExecutionTable}","dynamo.execution-key-table":"${ExecutionKeyTable}","dynamo.execution-payload-table":"${ExecutionPayloadTable}","dynamo.await-interaction-table":"${AwaitInteractionTable}","dynamo.await-interaction-key-table":"${AwaitInteractionKeyTable}","dynamo.await-completion-lifecycle-table":"${AwaitCompletionLifecycleTable}","dynamo.await-unit-table":"${AwaitUnitTable}","dynamo.await-admission-table":"${AwaitAdmissionTable}","dynamo.release-table":"${ReleaseTable}","dynamo.worker-table":"${WorkerTable}","dynamo.region":"${AWS::Region}","releases.registry.provider":"dynamo","releases.storage.provider":"s3","releases.storage.s3.bucket":"${ReleaseArtifactBucket}"}
   DueWorkVersion:
@@ -729,10 +793,11 @@ Resources:
     Properties:
       FunctionName: !Sub '${AWS::StackName}-reconciliation'
       LoggingConfig: {LogGroup: !Ref ReconciliationFunctionLogs}
-      Runtime: java21
+      Runtime: !Ref LambdaRuntime
+      Architectures: [!Ref LambdaArchitecture]
       Role: !GetAtt CoordinationRole.Arn
-      Timeout: 120
-      MemorySize: 1536
+      Timeout: !Ref CoordinatorTimeoutSeconds
+      MemorySize: !Ref CoordinatorMemorySize
       Code: {S3Bucket: !Ref CodeBucket, S3Key: !Ref ActionCodeKey, S3ObjectVersion: !Ref ActionCodeObjectVersion}
       Handler: io.quarkus.amazon.lambda.runtime.QuarkusStreamHandler::handleRequest
       Environment:
@@ -752,7 +817,7 @@ Resources:
           TPF_AWS_DURABLE_RESUME_TOKEN_SECRET_VERSION: !If [RefreshableTargets, !Ref 'AWS::NoValue', !Ref ResumeTokenSecretVersion]
           TPF_AWS_DURABLE_RESUME_TOKEN_PARAMETER_ARN: !If [RefreshableTargets, !Ref ResumeTokenParameterArn, !Ref 'AWS::NoValue']
           TPF_AWS_DURABLE_RESUME_TOKEN_PARAMETER_VERSION: !If [RefreshableTargets, !Ref ResumeTokenParameterVersion, !Ref 'AWS::NoValue']
-          TPF_AWS_DURABLE_ACTION_TIMEOUT_SECONDS: '30'
+          TPF_AWS_DURABLE_ACTION_TIMEOUT_SECONDS: !Sub '${ActionTimeoutSeconds}'
           TPF_AWS_DURABLE_CALLBACK_RETENTION_SECONDS: '7776000'
           TPF_AWS_DURABLE_BINDING_TABLE: !Ref CallbackBindingTable
           TPF_AWS_DURABLE_BINDING_STREAM_ARN: !GetAtt CallbackBindingTable.StreamArn
@@ -766,6 +831,9 @@ Resources:
           PIPELINE_ORCHESTRATOR_CONTROL_PLANE_PAYLOAD_MATERIALIZATION: SERIALIZED
           PIPELINE_ORCHESTRATOR_WORKER_TARGETING_MODE: registered-rest
           PIPELINE_ORCHESTRATOR_WORKER_LIFECYCLE_PROVIDER: dynamo
+          PIPELINE_ORCHESTRATOR_BUDGETS_MAX_TRANSITION_PAYLOAD_BYTES: !Sub '${MaxTransitionPayloadBytes}'
+          PIPELINE_ORCHESTRATOR_BUDGETS_USAGE_STORE: !If [HasTenantUsageTable, dynamo, in-memory]
+          PIPELINE_ORCHESTRATOR_DYNAMO_TENANT_USAGE_TABLE: !If [HasTenantUsageTable, !Ref TenantUsageTable, !Ref 'AWS::NoValue']
           TPF_AWS_DURABLE_CONFIGURATION: !Sub >-
             {"mode":"QUEUE_ASYNC","strict-startup":"true","idempotency-policy":"CLIENT_KEY_REQUIRED","state-provider":"dynamo","dispatcher-provider":"sqs","sqs.local-loopback":"false","dlq-provider":"sqs","coordination-host":"AWS_DURABLE","process-loops-disabled":"true","queue-url":"${WorkQueue}","dlq-url":"${WorkDlq}","dynamo.execution-table":"${ExecutionTable}","dynamo.execution-key-table":"${ExecutionKeyTable}","dynamo.execution-payload-table":"${ExecutionPayloadTable}","dynamo.await-interaction-table":"${AwaitInteractionTable}","dynamo.await-interaction-key-table":"${AwaitInteractionKeyTable}","dynamo.await-completion-lifecycle-table":"${AwaitCompletionLifecycleTable}","dynamo.await-unit-table":"${AwaitUnitTable}","dynamo.await-admission-table":"${AwaitAdmissionTable}","dynamo.release-table":"${ReleaseTable}","dynamo.worker-table":"${WorkerTable}","dynamo.region":"${AWS::Region}","releases.registry.provider":"dynamo","releases.storage.provider":"s3","releases.storage.s3.bucket":"${ReleaseArtifactBucket}"}
   ReconciliationVersion:
@@ -783,10 +851,11 @@ Resources:
     Properties:
       FunctionName: !Sub '${AWS::StackName}-lifecycle'
       LoggingConfig: {LogGroup: !Ref LifecycleFunctionLogs}
-      Runtime: java21
+      Runtime: !Ref LambdaRuntime
+      Architectures: [!Ref LambdaArchitecture]
       Role: !GetAtt CoordinationRole.Arn
-      Timeout: 120
-      MemorySize: 1536
+      Timeout: !Ref CoordinatorTimeoutSeconds
+      MemorySize: !Ref CoordinatorMemorySize
       Code: {S3Bucket: !Ref CodeBucket, S3Key: !Ref LifecycleCodeKey, S3ObjectVersion: !Ref LifecycleCodeObjectVersion}
       Handler: io.quarkus.amazon.lambda.runtime.QuarkusStreamHandler::handleRequest
       Environment:
@@ -806,7 +875,7 @@ Resources:
           TPF_AWS_DURABLE_RESUME_TOKEN_SECRET_VERSION: !If [RefreshableTargets, !Ref 'AWS::NoValue', !Ref ResumeTokenSecretVersion]
           TPF_AWS_DURABLE_RESUME_TOKEN_PARAMETER_ARN: !If [RefreshableTargets, !Ref ResumeTokenParameterArn, !Ref 'AWS::NoValue']
           TPF_AWS_DURABLE_RESUME_TOKEN_PARAMETER_VERSION: !If [RefreshableTargets, !Ref ResumeTokenParameterVersion, !Ref 'AWS::NoValue']
-          TPF_AWS_DURABLE_ACTION_TIMEOUT_SECONDS: '30'
+          TPF_AWS_DURABLE_ACTION_TIMEOUT_SECONDS: !Sub '${ActionTimeoutSeconds}'
           TPF_AWS_DURABLE_CALLBACK_RETENTION_SECONDS: '7776000'
           TPF_AWS_DURABLE_BINDING_TABLE: !Ref CallbackBindingTable
           TPF_AWS_DURABLE_BINDING_STREAM_ARN: !GetAtt CallbackBindingTable.StreamArn
@@ -820,6 +889,9 @@ Resources:
           PIPELINE_ORCHESTRATOR_CONTROL_PLANE_PAYLOAD_MATERIALIZATION: SERIALIZED
           PIPELINE_ORCHESTRATOR_WORKER_TARGETING_MODE: registered-rest
           PIPELINE_ORCHESTRATOR_WORKER_LIFECYCLE_PROVIDER: dynamo
+          PIPELINE_ORCHESTRATOR_BUDGETS_MAX_TRANSITION_PAYLOAD_BYTES: !Sub '${MaxTransitionPayloadBytes}'
+          PIPELINE_ORCHESTRATOR_BUDGETS_USAGE_STORE: !If [HasTenantUsageTable, dynamo, in-memory]
+          PIPELINE_ORCHESTRATOR_DYNAMO_TENANT_USAGE_TABLE: !If [HasTenantUsageTable, !Ref TenantUsageTable, !Ref 'AWS::NoValue']
           TPF_AWS_DURABLE_CONFIGURATION: !Sub >-
             {"mode":"QUEUE_ASYNC","strict-startup":"true","idempotency-policy":"CLIENT_KEY_REQUIRED","state-provider":"dynamo","dispatcher-provider":"sqs","sqs.local-loopback":"false","dlq-provider":"sqs","coordination-host":"AWS_DURABLE","process-loops-disabled":"true","queue-url":"${WorkQueue}","dlq-url":"${WorkDlq}","dynamo.execution-table":"${ExecutionTable}","dynamo.execution-key-table":"${ExecutionKeyTable}","dynamo.execution-payload-table":"${ExecutionPayloadTable}","dynamo.await-interaction-table":"${AwaitInteractionTable}","dynamo.await-interaction-key-table":"${AwaitInteractionKeyTable}","dynamo.await-completion-lifecycle-table":"${AwaitCompletionLifecycleTable}","dynamo.await-unit-table":"${AwaitUnitTable}","dynamo.await-admission-table":"${AwaitAdmissionTable}","dynamo.release-table":"${ReleaseTable}","dynamo.worker-table":"${WorkerTable}","dynamo.region":"${AWS::Region}","releases.registry.provider":"dynamo","releases.storage.provider":"s3","releases.storage.s3.bucket":"${ReleaseArtifactBucket}"}
   LifecycleVersion:
@@ -834,52 +906,52 @@ Resources:
     Type: AWS::Logs::LogGroup
     Properties:
       LogGroupName: !Sub '/aws/lambda/${AWS::StackName}-durable'
-      RetentionInDays: 30
+      RetentionInDays: !Ref LogRetentionDays
   IngressFunctionLogs:
     Type: AWS::Logs::LogGroup
     Properties:
       LogGroupName: !Sub '/aws/lambda/${AWS::StackName}-ingress'
-      RetentionInDays: 30
+      RetentionInDays: !Ref LogRetentionDays
   ActionFunctionLogs:
     Type: AWS::Logs::LogGroup
     Properties:
       LogGroupName: !Sub '/aws/lambda/${AWS::StackName}-action'
-      RetentionInDays: 30
+      RetentionInDays: !Ref LogRetentionDays
   WorkFunctionLogs:
     Type: AWS::Logs::LogGroup
     Properties:
       LogGroupName: !Sub '/aws/lambda/${AWS::StackName}-work'
-      RetentionInDays: 30
+      RetentionInDays: !Ref LogRetentionDays
   AwaitCompletionFunctionLogs:
     Type: AWS::Logs::LogGroup
     Properties:
       LogGroupName: !Sub '/aws/lambda/${AWS::StackName}-awaitcompletion'
-      RetentionInDays: 30
+      RetentionInDays: !Ref LogRetentionDays
   AwaitWakeupFunctionLogs:
     Type: AWS::Logs::LogGroup
     Properties:
       LogGroupName: !Sub '/aws/lambda/${AWS::StackName}-awaitwakeup'
-      RetentionInDays: 30
+      RetentionInDays: !Ref LogRetentionDays
   ExecutionWakeupFunctionLogs:
     Type: AWS::Logs::LogGroup
     Properties:
       LogGroupName: !Sub '/aws/lambda/${AWS::StackName}-executionwakeup'
-      RetentionInDays: 30
+      RetentionInDays: !Ref LogRetentionDays
   DueWorkFunctionLogs:
     Type: AWS::Logs::LogGroup
     Properties:
       LogGroupName: !Sub '/aws/lambda/${AWS::StackName}-duework'
-      RetentionInDays: 30
+      RetentionInDays: !Ref LogRetentionDays
   ReconciliationFunctionLogs:
     Type: AWS::Logs::LogGroup
     Properties:
       LogGroupName: !Sub '/aws/lambda/${AWS::StackName}-reconciliation'
-      RetentionInDays: 30
+      RetentionInDays: !Ref LogRetentionDays
   LifecycleFunctionLogs:
     Type: AWS::Logs::LogGroup
     Properties:
       LogGroupName: !Sub '/aws/lambda/${AWS::StackName}-lifecycle'
-      RetentionInDays: 30
+      RetentionInDays: !Ref LogRetentionDays
   WorkFunctionWork:
     DeletionPolicy: Retain
     UpdateReplacePolicy: Retain
