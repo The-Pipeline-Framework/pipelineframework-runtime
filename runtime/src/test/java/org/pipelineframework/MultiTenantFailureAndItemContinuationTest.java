@@ -455,6 +455,23 @@ class MultiTenantFailureAndItemContinuationTest {
     assertEquals(ExecutionStatus.FAILED, settled.status());
     assertEquals("TENANT_POLICY_UNAVAILABLE", settled.errorCode());
     verify(workDispatcher, never()).enqueueDelayed(any(), any());
+
+    // Persistence failures during scheduleRetry must propagate untouched rather than becoming TENANT_POLICY_UNAVAILABLE
+    CoordinatorStepUsageRecorder healthyRecorder = mock(CoordinatorStepUsageRecorder.class);
+    when(healthyRecorder.effectiveMaxRetriesPerStepAsync(anyString(), anyInt()))
+        .thenReturn(Uni.createFrom().item(2));
+    ExecutionStateStore failingScheduleStore = mock(ExecutionStateStore.class);
+    when(failingScheduleStore.scheduleRetry(any(), any(), anyLong(), anyInt(), anyLong(), any(), any(), any(), anyLong()))
+        .thenReturn(Uni.createFrom().failure(new IllegalStateException("dynamo write timeout")));
+    handler.stepUsageRecorder = healthyRecorder;
+    IllegalStateException propagated = assertThrows(IllegalStateException.class, () ->
+        handler.handleExecutionFailure(
+                running, "tk-persist-err", new RuntimeException("transient"),
+                failingScheduleStore, workDispatcher, dlq)
+            .await().indefinitely());
+    assertEquals("dynamo write timeout", propagated.getMessage());
+    verify(failingScheduleStore, never()).markTerminalFailure(
+        any(), any(), anyLong(), any(), any(), any(), any(), anyInt(), any(), anyLong());
   }
 
   private static TransitionWorkerExecutor workerExecutor(int maxInFlight) {

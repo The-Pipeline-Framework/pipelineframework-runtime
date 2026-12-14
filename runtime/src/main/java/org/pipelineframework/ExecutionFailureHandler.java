@@ -87,7 +87,30 @@ class ExecutionFailureHandler {
         : Uni.createFrom().item(regionalMaxRetries);
     Uni<Integer> stepAttemptCountUni = resolveStepAttemptCountUni(record, executionStateStore, nextAttempt);
     return Uni.combine().all().unis(effectiveMaxRetriesUni, stepAttemptCountUni).asTuple()
-        .chain(tuple -> {
+        .map(Optional::of)
+        .onFailure().recoverWithItem(policyOrRetryFailure -> {
+          LOG.warnf(
+              policyOrRetryFailure,
+              "Failed resolving tenant retry limit for execution=%s tenant=%s; settling terminal failure without re-running worker",
+              record.executionId(),
+              record.tenantId());
+          return Optional.empty();
+        })
+        .chain(limitsOpt -> {
+          if (limitsOpt.isEmpty()) {
+            return terminalFailure(
+                record,
+                transitionKey,
+                "TENANT_POLICY_UNAVAILABLE",
+                classifiedFailure.getMessage(),
+                failedStepIndex,
+                failedCommandId,
+                false,
+                executionStateStore,
+                deadLetterPublisher,
+                now);
+          }
+          var tuple = limitsOpt.get();
           int effectiveMaxRetries = tuple.getItem1();
           int stepAttemptCount = tuple.getItem2();
           boolean retryAllowed = stepAttemptCount <= effectiveMaxRetries;
@@ -131,24 +154,6 @@ class ExecutionFailureHandler {
           return terminalFailure(record, transitionKey, terminalCode,
               classifiedFailure.getMessage(), failedStepIndex, failedCommandId, retryableFailure,
               executionStateStore, deadLetterPublisher, now);
-        })
-        .onFailure().recoverWithUni(policyOrRetryFailure -> {
-          LOG.warnf(
-              policyOrRetryFailure,
-              "Failed resolving tenant retry limit for execution=%s tenant=%s; settling terminal failure without re-running worker",
-              record.executionId(),
-              record.tenantId());
-          return terminalFailure(
-              record,
-              transitionKey,
-              "TENANT_POLICY_UNAVAILABLE",
-              classifiedFailure.getMessage(),
-              failedStepIndex,
-              failedCommandId,
-              false,
-              executionStateStore,
-              deadLetterPublisher,
-              now);
         });
   }
 

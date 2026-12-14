@@ -123,6 +123,7 @@ public class InMemoryExecutionStateStore
                         String scopedId = scopedExecutionId(command.tenantId(), existing.executionId());
                         executionsByScopedId.remove(scopedId);
                         initialInputByScopedId.remove(scopedId);
+                        stepRetriesByScopedId.remove(scopedId);
                     }
                     executionIdByScopedKey.remove(scopedKey);
                 }
@@ -1136,6 +1137,7 @@ public class InMemoryExecutionStateStore
                         AwaitReleaseDisposition.TERMINAL_FAILED, nowEpochMs);
                 }
                 executionsByScopedId.put(scopedId, updated);
+                stepRetriesByScopedId.remove(scopedId);
                 return Optional.of(updated);
             }
         });
@@ -1153,6 +1155,7 @@ public class InMemoryExecutionStateStore
                     if (isExpired(record, nowEpochMs)) {
                         iterator.remove();
                         initialInputByScopedId.remove(entry.getKey());
+                        stepRetriesByScopedId.remove(entry.getKey());
                         executionIdByScopedKey.remove(scopedExecutionKey(record.tenantId(), record.executionKey()));
                         continue;
                     }
@@ -1217,6 +1220,7 @@ public class InMemoryExecutionStateStore
         }
         executionsByScopedId.remove(scopedId);
         initialInputByScopedId.remove(scopedId);
+        stepRetriesByScopedId.remove(scopedId);
         executionIdByScopedKey.remove(scopedExecutionKey(current.tenantId(), current.executionKey()));
         return null;
     }
