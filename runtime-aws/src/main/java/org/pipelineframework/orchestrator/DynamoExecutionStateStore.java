@@ -1315,7 +1315,6 @@ public class DynamoExecutionStateStore
             Map.entry("#status", STATUS),
             Map.entry("#version", VERSION),
             Map.entry("#step", CURRENT_STEP_INDEX),
-            Map.entry("#stepRetries", STEP_RETRIES),
             Map.entry("#nextDue", NEXT_DUE_EPOCH_MS),
             Map.entry("#transition", LAST_TRANSITION_KEY),
             Map.entry("#awaitUnit", AWAIT_UNIT_ID),
