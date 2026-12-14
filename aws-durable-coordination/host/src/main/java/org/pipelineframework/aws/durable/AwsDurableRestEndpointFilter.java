@@ -25,7 +25,7 @@ public class AwsDurableRestEndpointFilter implements ContainerRequestFilter {
         RestAwaitLifecycleProtocol.REGISTRATION_PATH, RestAwaitLifecycleProtocol.DISPATCH_CLAIM_PATH,
         RestAwaitLifecycleProtocol.REPORT_PATH, RestAwaitLifecycleProtocol.UNIT_PREPARE_PATH,
         RestAwaitLifecycleProtocol.UNIT_SEAL_PATH, RestAwaitLifecycleProtocol.UNIT_SUSPENSION_PATH,
-        RestAwaitLifecycleProtocol.UNIT_RESUME_PATH);
+        RestAwaitLifecycleProtocol.UNIT_RESUME_PATH, RestTransitionWorkerProtocol.ASYNC_CALLBACK_PATH);
 
     @Inject
     @ConfigProperty(name = "tpf.aws.durable.pinned-rest-worker", defaultValue = "false")

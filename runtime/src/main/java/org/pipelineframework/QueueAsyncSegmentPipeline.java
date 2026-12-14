@@ -4,19 +4,21 @@ import java.time.Duration;
 import java.util.List;
 import java.util.Objects;
 import java.util.Optional;
-import java.util.function.Function;
 import java.util.OptionalInt;
+import java.util.concurrent.atomic.AtomicLong;
+import java.util.function.Function;
 import java.util.function.Supplier;
 
 import io.smallrye.mutiny.Uni;
 import org.jboss.logging.Logger;
 import org.pipelineframework.awaitable.AwaitCoordinator;
 import org.pipelineframework.awaitable.AwaitThrowableSupport;
-import org.pipelineframework.orchestrator.ControlPlaneAdmissionDecision;
 import org.pipelineframework.orchestrator.ControlPlaneAdmissionOperation;
 import org.pipelineframework.orchestrator.ControlPlaneAdmissionPolicy;
 import org.pipelineframework.orchestrator.ControlPlaneAdmissionRequest;
+import org.pipelineframework.orchestrator.ControlPlaneRejectionCode;
 import org.pipelineframework.orchestrator.ControlPlaneTransitionAdmission;
+import org.pipelineframework.orchestrator.CoordinatorStepUsageRecorder;
 import org.pipelineframework.orchestrator.ExecutionInputSnapshot;
 import org.pipelineframework.orchestrator.ExecutionRecord;
 import org.pipelineframework.orchestrator.ExecutionResultShape;
@@ -24,9 +26,11 @@ import org.pipelineframework.orchestrator.ExecutionStateStore;
 import org.pipelineframework.orchestrator.ExecutionWorkItem;
 import org.pipelineframework.orchestrator.PipelineOrchestratorConfig;
 import org.pipelineframework.orchestrator.PipelineTransitionWorker;
+import org.pipelineframework.orchestrator.TransitionCommandEnvelope;
 import org.pipelineframework.orchestrator.TransitionPayloadCodec;
 import org.pipelineframework.orchestrator.TransitionResultEnvelope;
 import org.pipelineframework.orchestrator.TransitionWorkerExecutor;
+import org.pipelineframework.orchestrator.TransitionWorkerOutcome;
 import org.pipelineframework.orchestrator.WorkDispatcher;
 import org.pipelineframework.orchestrator.controlplane.SegmentBoundaryLedger;
 
@@ -47,6 +51,7 @@ class QueueAsyncSegmentPipeline {
   private final Supplier<Duration> saturatedDelay;
   private final Function<ExecutionRecord<?, ?>, OptionalInt> pipelineStepCount;
   private final SegmentCommitEffects segmentCommitEffects;
+  private final SegmentPerimeterGuard perimeterGuard;
 
   QueueAsyncSegmentPipeline(
       PipelineOrchestratorConfig orchestratorConfig,
@@ -61,6 +66,25 @@ class QueueAsyncSegmentPipeline {
       Function<ExecutionRecord<?, ?>, OptionalInt> pipelineStepCount,
       SegmentCommitEffects segmentCommitEffects,
       String queueWorkerId) {
+    this(orchestratorConfig, executionStateStore, workDispatcher, awaitCoordinator,
+        transitionWorkerExecutor, admissionPolicy, payloadCodec, segmentBoundaryLedger,
+        saturatedDelay, pipelineStepCount, segmentCommitEffects, queueWorkerId, null);
+  }
+
+  QueueAsyncSegmentPipeline(
+      PipelineOrchestratorConfig orchestratorConfig,
+      ExecutionStateStore executionStateStore,
+      WorkDispatcher workDispatcher,
+      AwaitCoordinator awaitCoordinator,
+      TransitionWorkerExecutor transitionWorkerExecutor,
+      ControlPlaneAdmissionPolicy admissionPolicy,
+      Supplier<TransitionPayloadCodec> payloadCodec,
+      Supplier<SegmentBoundaryLedger> segmentBoundaryLedger,
+      Supplier<Duration> saturatedDelay,
+      Function<ExecutionRecord<?, ?>, OptionalInt> pipelineStepCount,
+      SegmentCommitEffects segmentCommitEffects,
+      String queueWorkerId,
+      CoordinatorStepUsageRecorder stepUsageRecorder) {
     this.executionLease = new QueueAsyncExecutionLease(executionStateStore, orchestratorConfig, queueWorkerId);
     this.workDispatcher = Objects.requireNonNull(workDispatcher, "workDispatcher must not be null");
     this.awaitCoordinator = Objects.requireNonNull(awaitCoordinator, "awaitCoordinator must not be null");
@@ -71,6 +95,7 @@ class QueueAsyncSegmentPipeline {
     this.saturatedDelay = Objects.requireNonNull(saturatedDelay, "saturatedDelay must not be null");
     this.pipelineStepCount = Objects.requireNonNull(pipelineStepCount, "pipelineStepCount must not be null");
     this.segmentCommitEffects = Objects.requireNonNull(segmentCommitEffects, "segmentCommitEffects must not be null");
+    this.perimeterGuard = new SegmentPerimeterGuard(executionStateStore, stepUsageRecorder);
   }
 
   Uni<Void> process(
@@ -104,15 +129,15 @@ class QueueAsyncSegmentPipeline {
   private Uni<Void> handleDeniedAdmission(
       ExecutionWorkItem workItem,
       ControlPlaneTransitionAdmission tenantAdmission) {
-    if (ControlPlaneAdmissionDecision.TENANT_TRANSITION_QUOTA_SATURATED
-        .equals(tenantAdmission.decision().errorCode())) {
+    String code = tenantAdmission.decision().errorCode();
+    if (ControlPlaneRejectionCode.isTransientDeferral(code)) {
       return workDispatcher.enqueueDelayed(workItem, saturatedDelay.get());
     }
-    LOG.warnf(
-        "Skipping async execution work item tenant=%s executionId=%s: %s",
-        workItem.tenantId(),
-        workItem.executionId(),
-        tenantAdmission.decision().reason());
+    if (ControlPlaneRejectionCode.isNonRetryablePerimeterRejection(code)) {
+      return perimeterGuard.terminateOnPerimeterDenial(workItem, tenantAdmission);
+    }
+    LOG.warnf("Skipping async execution work item tenant=%s executionId=%s: %s",
+        workItem.tenantId(), workItem.executionId(), tenantAdmission.decision().reason());
     return Uni.createFrom().voidItem();
   }
 
@@ -122,22 +147,27 @@ class QueueAsyncSegmentPipeline {
       AwaitItemContinuationHandler itemContinuationHandler,
       long claimedAtEpochMs) {
     ExecutionRecord<Object, Object> record = segment.record();
-    LOG.infof(
-        "Claimed async execution %s tenant=%s stepIndex=%d attempt=%d resultShape=%s awaitUnitId=%s",
-        record.executionId(),
-        record.tenantId(),
-        record.currentStepIndex(),
-        record.attempt(),
-        record.resultShape(),
-        record.awaitUnitId() == null ? "<none>" : record.awaitUnitId());
+    LOG.infof("Claimed async execution %s tenant=%s stepIndex=%d attempt=%d resultShape=%s awaitUnitId=%s",
+        record.executionId(), record.tenantId(), record.currentStepIndex(), record.attempt(),
+        record.resultShape(), record.awaitUnitId() == null ? "<none>" : record.awaitUnitId());
+    var maxStepsViolation = perimeterGuard.checkMaxStepsExceeded(record);
+    if (maxStepsViolation.isPresent()) {
+      return segmentCommitEffects.fail(segment, maxStepsViolation.get())
+          .chain(() -> perimeterGuard.recordRunawayBound(segment));
+    }
+    long startNanos = System.nanoTime();
+    AtomicLong requestBytes = new AtomicLong(0L);
     return segmentBoundaryLedger.get()
         .recordSegmentAttemptStarted(record, segment.transitionKey(), claimedAtEpochMs)
-        .chain(() -> executeTransition(segment, worker))
-        .chain(result -> commitTransition(segment, result, itemContinuationHandler))
+        .chain(() -> executeTransition(segment, worker, requestBytes))
+        .chain(result -> commitTransition(segment, result, itemContinuationHandler)
+            .chain(() -> perimeterGuard.recordResult(segment, result, startNanos, requestBytes.get())))
         .onFailure(AwaitThrowableSupport::containsAwaitSuspension)
         .recoverWithUni(failure -> suspendedPlan(segment, failure)
-            .onItem().transformToUni(plan -> segmentCommitEffects.commit(plan, itemContinuationHandler)))
-        .onFailure().recoverWithUni(failure -> segmentCommitEffects.fail(segment, failure));
+            .onItem().transformToUni(plan -> segmentCommitEffects.commit(plan, itemContinuationHandler))
+            .chain(() -> perimeterGuard.recordSuspended(segment, startNanos, requestBytes.get())))
+        .onFailure().recoverWithUni(failure -> segmentCommitEffects.fail(segment, failure)
+            .chain(() -> perimeterGuard.recordFailure(segment, failure, startNanos, requestBytes.get())));
   }
 
   private Uni<Void> commitTransition(ClaimedSegment segment, TransitionResultEnvelope result,
@@ -147,21 +177,24 @@ class QueueAsyncSegmentPipeline {
 
   private Uni<TransitionResultEnvelope> executeTransition(
       ClaimedSegment segment,
-      PipelineTransitionWorker worker) {
+      PipelineTransitionWorker worker,
+      AtomicLong requestBytesOut) {
     boolean atRootEnd = isCoordinatorTerminalMaterialization(segment);
     if (atRootEnd && !segment.resumesFromAwait()) {
       return Uni.createFrom().item(withRetainedPageCompletion(
           segment, TransitionResultEnvelope.completedTerminalInputPassthrough()));
     }
     return inputPayload(segment).chain(payload -> {
-      // The root cursor can be at the end while an invoked definition still has work.
       if (atRootEnd && !(payload instanceof ExecutionInputSnapshot snapshot
           && snapshot.invocationPath().filter(path -> !path.frames().isEmpty()).isPresent())) {
         Object output = payload instanceof ExecutionInputSnapshot snapshot ? snapshot.payload() : payload;
         return Uni.createFrom().item(withRetainedPageCompletion(segment,
             TransitionResultEnvelope.completedInProcess(terminalOutputItems(segment, output))));
       }
-      return transitionWorkerExecutor.execute(worker, segment.transitionCommand(payload, payloadCodec.get()))
+      TransitionCommandEnvelope command = segment.transitionCommand(payload, payloadCodec.get());
+      requestBytesOut.set(perimeterGuard.checkOutboundPayload(segment.record(), command));
+      return transitionWorkerExecutor.execute(worker, command)
+          .invoke(result -> perimeterGuard.checkReturnPayload(segment.record(), result))
           .chain(result -> normalizeTerminalAwaitResult(segment, result));
     });
   }
@@ -176,7 +209,7 @@ class QueueAsyncSegmentPipeline {
 
   private Uni<TransitionResultEnvelope> normalizeTerminalAwaitResult(
       ClaimedSegment segment, TransitionResultEnvelope result) {
-    if (result != null && result.outcome() == org.pipelineframework.orchestrator.TransitionWorkerOutcome.WAITING_EXTERNAL
+    if (result != null && result.outcome() == TransitionWorkerOutcome.WAITING_EXTERNAL
         && awaitCoordinator.requiresAuthoritativeSuspension()) {
       return awaitCoordinator.authoritativeSuspension(result.awaitSuspension()).map(TransitionResultEnvelope::waiting);
     }
@@ -187,8 +220,6 @@ class QueueAsyncSegmentPipeline {
       return Uni.createFrom().failure(new IllegalStateException(
           "Serialized Await requires the worker to return a canonical terminal result"));
     }
-    // The worker establishes the terminal cursor using its generated execution order.
-    // The authoritative completed Await value, not the execution's original input, is the result.
     return awaitCoordinator.loadResumePayload(segment.record().tenantId(), segment.record().awaitUnitId())
         .map(payload -> {
           TransitionResultEnvelope completed = TransitionResultEnvelope.completedInProcess(
@@ -205,16 +236,17 @@ class QueueAsyncSegmentPipeline {
     OptionalInt localCount = pipelineStepCount.apply(segment.record());
     return localCount.isPresent() && segment.record().currentStepIndex() == localCount.getAsInt();
   }
+
   private static List<?> terminalOutputItems(ClaimedSegment segment, Object payload) {
     if (segment.record().resultShape() == ExecutionResultShape.SINGLE) {
       return List.of(payload);
     }
     if (payload instanceof Iterable<?> items) {
-      return java.util.stream.StreamSupport
-          .stream(items.spliterator(), false).toList();
+      return java.util.stream.StreamSupport.stream(items.spliterator(), false).toList();
     }
     return List.of(payload);
   }
+
   private Uni<Object> inputPayload(ClaimedSegment segment) {
     if (!segment.resumesFromAwait()) {
       return Uni.createFrom().item(segment.record().inputPayload());
@@ -228,13 +260,7 @@ class QueueAsyncSegmentPipeline {
   }
 
   private ControlPlaneAdmissionRequest admissionRequest(ExecutionWorkItem workItem) {
-    return new ControlPlaneAdmissionRequest(
-        workItem.tenantId(),
-        ControlPlaneAdmissionOperation.PROCESS_WORK_ITEM,
-        null,
-        null,
-        workItem.executionId(),
-        "worker-dispatch",
-        true);
+    return new ControlPlaneAdmissionRequest(workItem.tenantId(), ControlPlaneAdmissionOperation.PROCESS_WORK_ITEM,
+        null, null, workItem.executionId(), "worker-dispatch", true);
   }
 }

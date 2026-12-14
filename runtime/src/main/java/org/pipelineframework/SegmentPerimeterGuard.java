@@ -1,0 +1,236 @@
+package org.pipelineframework;
+
+import java.nio.charset.StandardCharsets;
+import java.util.List;
+import java.util.Optional;
+import java.util.OptionalInt;
+
+import io.smallrye.mutiny.Uni;
+import org.jboss.logging.Logger;
+import org.pipelineframework.orchestrator.ControlPlaneAdmissionDecision;
+import org.pipelineframework.orchestrator.ControlPlaneAdmissionException;
+import org.pipelineframework.orchestrator.ControlPlaneRejectionCode;
+import org.pipelineframework.orchestrator.ControlPlaneTransitionAdmission;
+import org.pipelineframework.orchestrator.CoordinatorStepUsageRecorder;
+import org.pipelineframework.orchestrator.ExecutionRecord;
+import org.pipelineframework.orchestrator.ExecutionResultShape;
+import org.pipelineframework.orchestrator.ExecutionStateStore;
+import org.pipelineframework.orchestrator.ExecutionStatus;
+import org.pipelineframework.orchestrator.ExecutionWorkItem;
+import org.pipelineframework.orchestrator.RemoteTransitionOutcomeUnknownException;
+import org.pipelineframework.orchestrator.SerializedTransitionPayload;
+import org.pipelineframework.orchestrator.StepUsageStatus;
+import org.pipelineframework.orchestrator.TransitionCommandEnvelope;
+import org.pipelineframework.orchestrator.TransitionPayloadTooLargeException;
+import org.pipelineframework.orchestrator.TransitionResultEnvelope;
+import org.pipelineframework.orchestrator.TransitionWorkerOutcome;
+
+/**
+ * Focused collaborator encapsulating perimeter budget checks, payload byte caps, runaway step
+ * bounds, and authoritative {@link CoordinatorStepUsageRecorder} emission for async segments.
+ */
+final class SegmentPerimeterGuard {
+
+  private static final Logger LOG = Logger.getLogger(SegmentPerimeterGuard.class);
+
+  private final ExecutionStateStore executionStateStore;
+  private final CoordinatorStepUsageRecorder stepUsageRecorder;
+
+  SegmentPerimeterGuard(
+      ExecutionStateStore executionStateStore,
+      CoordinatorStepUsageRecorder stepUsageRecorder) {
+    this.executionStateStore = executionStateStore;
+    this.stepUsageRecorder = stepUsageRecorder;
+  }
+
+  Uni<Void> terminateOnPerimeterDenial(
+      ExecutionWorkItem workItem,
+      ControlPlaneTransitionAdmission tenantAdmission) {
+    String errorCode = tenantAdmission.decision().errorCode();
+    LOG.warnf(
+        "Terminating async execution due to perimeter denial tenant=%s executionId=%s code=%s reason=%s",
+        workItem.tenantId(), workItem.executionId(), errorCode, tenantAdmission.decision().reason());
+    return executionStateStore.getExecution(workItem.tenantId(), workItem.executionId())
+        .chain(found -> {
+          if (found.isEmpty() || found.get().status().terminal()) {
+            return Uni.createFrom().voidItem();
+          }
+          ExecutionRecord<Object, Object> current = found.get();
+          long now = System.currentTimeMillis();
+          String transitionKey = current.lastTransitionKey() == null
+              ? "perimeter-denial:" + current.version()
+              : current.lastTransitionKey() + ":denied:" + current.version();
+          StepUsageStatus status = ControlPlaneRejectionCode.THROTTLED_BUDGET_EXCEEDED.equals(errorCode)
+              ? StepUsageStatus.THROTTLED_BUDGET_EXCEEDED
+              : StepUsageStatus.RUNAWAY_BOUND_EXCEEDED;
+          return executionStateStore.markTerminalFailure(
+                  current.tenantId(), current.executionId(), current.version(), ExecutionStatus.FAILED,
+                  transitionKey, errorCode, tenantAdmission.decision().reason(), now)
+              .chain(() -> record(current, transitionKey, "perimeter-denial", 0L, 0L, 0L, status, 0L, now));
+        });
+  }
+
+  Optional<ControlPlaneAdmissionException> checkMaxStepsExceeded(ExecutionRecord<Object, Object> record) {
+    if (stepUsageRecorder == null) {
+      return Optional.empty();
+    }
+    OptionalInt maxSteps = stepUsageRecorder.effectiveMaxStepsPerExecution(record.tenantId());
+    if (maxSteps.isPresent() && record.executedTransitions() > maxSteps.getAsInt()) {
+      return Optional.of(new ControlPlaneAdmissionException(ControlPlaneAdmissionDecision.deny(
+          ControlPlaneRejectionCode.EXECUTION_MAX_STEPS_EXCEEDED,
+          "Execution '" + record.executionId() + "' exceeded maxStepsPerExecution " + maxSteps.getAsInt())));
+    }
+    return Optional.empty();
+  }
+
+  long checkOutboundPayload(ExecutionRecord<Object, Object> record, TransitionCommandEnvelope command) {
+    long bytes = command.payload() == null ? 0L : command.payload().getBytes(StandardCharsets.UTF_8).length;
+    if (stepUsageRecorder != null) {
+      int cap = stepUsageRecorder.effectiveMaxTransitionPayloadBytes(record.tenantId());
+      if (cap > 0 && bytes > cap) {
+        throw new TransitionPayloadTooLargeException("dispatch", bytes, cap);
+      }
+    }
+    return bytes;
+  }
+
+  void checkReturnPayload(ExecutionRecord<Object, Object> record, TransitionResultEnvelope result) {
+    if (stepUsageRecorder != null && result != null && result.outcome() == TransitionWorkerOutcome.COMPLETED) {
+      int cap = stepUsageRecorder.effectiveMaxTransitionPayloadBytes(record.tenantId());
+      if (cap > 0) {
+        long responseBytes = estimateResponsePayloadBytes(result);
+        if (responseBytes > cap) {
+          throw new TransitionPayloadTooLargeException("step-return", responseBytes, cap);
+        }
+      }
+    }
+  }
+
+  Uni<Void> recordResult(
+      ClaimedSegment segment,
+      TransitionResultEnvelope result,
+      long startNanos,
+      long requestBytes) {
+    long wallMs = CoordinatorStepUsageRecorder.elapsedWallMs(startNanos, System.nanoTime(), Optional.empty());
+    long responseBytes = estimateResponsePayloadBytes(result);
+    StepUsageStatus status = usageStatusForResult(result);
+    long finishedDelta = finishedItemDelta(segment, result);
+    return record(segment.record(), segment.transitionKey(), "step-return",
+        wallMs, requestBytes, responseBytes, status, finishedDelta, System.currentTimeMillis());
+  }
+
+  Uni<Void> recordSuspended(ClaimedSegment segment, long startNanos, long requestBytes) {
+    long wallMs = CoordinatorStepUsageRecorder.elapsedWallMs(startNanos, System.nanoTime(), Optional.empty());
+    return record(segment.record(), segment.transitionKey(), "step-return",
+        wallMs, requestBytes, 0L, StepUsageStatus.WAITING_EXTERNAL, 0L, System.currentTimeMillis());
+  }
+
+  Uni<Void> recordFailure(ClaimedSegment segment, Throwable failure, long startNanos, long requestBytes) {
+    long wallMs = CoordinatorStepUsageRecorder.elapsedWallMs(startNanos, System.nanoTime(), Optional.empty());
+    return record(segment.record(), segment.transitionKey(), "step-return",
+        wallMs, requestBytes, payloadTooLargeBytes(failure), usageStatusForFailure(failure), 0L,
+        System.currentTimeMillis());
+  }
+
+  Uni<Void> recordRunawayBound(ClaimedSegment segment) {
+    return record(segment.record(), segment.transitionKey(), "runaway-bound",
+        0L, 0L, 0L, StepUsageStatus.RUNAWAY_BOUND_EXCEEDED, 0L, System.currentTimeMillis());
+  }
+
+  private Uni<Void> record(
+      ExecutionRecord<Object, Object> record,
+      String transitionKey,
+      String phase,
+      long workerWallMs,
+      long requestPayloadBytes,
+      long responsePayloadBytes,
+      StepUsageStatus status,
+      long finishedItemDelta,
+      long timestampEpochMs) {
+    if (stepUsageRecorder == null) {
+      return Uni.createFrom().voidItem();
+    }
+    var input = new CoordinatorStepUsageRecorder.StepObservationInput(
+        record.tenantId(), record.pipelineId(), record.contractVersion(), record.releaseVersion(),
+        record.executionId(), Math.max(0, record.currentStepIndex()), Optional.empty(),
+        Math.max(0, record.attempt()), transitionKey, phase, 1, workerWallMs, OptionalInt.empty(),
+        requestPayloadBytes, responsePayloadBytes, status, finishedItemDelta, timestampEpochMs);
+    return stepUsageRecorder.recordStep(input)
+        .replaceWithVoid()
+        .onFailure().recoverWithUni(failure -> {
+          LOG.warnf(failure, "Failed to record StepUsageRecord execution=%s tenant=%s",
+              record.executionId(), record.tenantId());
+          return Uni.createFrom().voidItem();
+        });
+  }
+
+  private static StepUsageStatus usageStatusForResult(TransitionResultEnvelope result) {
+    if (result == null || result.outcome() == TransitionWorkerOutcome.FAILED) {
+      return StepUsageStatus.FAILED;
+    }
+    return result.outcome() == TransitionWorkerOutcome.WAITING_EXTERNAL
+        ? StepUsageStatus.WAITING_EXTERNAL
+        : StepUsageStatus.COMPLETED;
+  }
+
+  private static StepUsageStatus usageStatusForFailure(Throwable failure) {
+    Throwable current = failure;
+    while (current != null) {
+      if (current instanceof TransitionPayloadTooLargeException) {
+        return StepUsageStatus.PAYLOAD_TOO_LARGE;
+      }
+      if (current instanceof RemoteTransitionOutcomeUnknownException) {
+        return StepUsageStatus.TIMED_OUT;
+      }
+      if (current instanceof ControlPlaneAdmissionException admission) {
+        String code = admission.decision().errorCode();
+        if (ControlPlaneRejectionCode.THROTTLED_BUDGET_EXCEEDED.equals(code)) {
+          return StepUsageStatus.THROTTLED_BUDGET_EXCEEDED;
+        }
+        if (ControlPlaneRejectionCode.isNonRetryablePerimeterRejection(code)) {
+          return StepUsageStatus.RUNAWAY_BOUND_EXCEEDED;
+        }
+      }
+      current = current.getCause();
+    }
+    return StepUsageStatus.FAILED;
+  }
+
+  private static long payloadTooLargeBytes(Throwable failure) {
+    Throwable current = failure;
+    while (current != null) {
+      if (current instanceof TransitionPayloadTooLargeException tooLarge) {
+        return tooLarge.actualBytes();
+      }
+      current = current.getCause();
+    }
+    return 0L;
+  }
+
+  private static long finishedItemDelta(ClaimedSegment segment, TransitionResultEnvelope result) {
+    if (result == null || result.outcome() != TransitionWorkerOutcome.COMPLETED) {
+      return 0L;
+    }
+    if (result.pageCompletion().filter(page -> !page.exhausted()).isPresent()) {
+      return 0L;
+    }
+    List<?> outputs = result.coordinatorOutputItems();
+    if (outputs != null && !outputs.isEmpty()) {
+      return outputs.size();
+    }
+    return segment.record().resultShape() == ExecutionResultShape.SINGLE ? 1L : 0L;
+  }
+
+  private static long estimateResponsePayloadBytes(TransitionResultEnvelope result) {
+    if (result == null || result.outputPayloads() == null) {
+      return 0L;
+    }
+    long total = 0L;
+    for (SerializedTransitionPayload item : result.outputPayloads()) {
+      if (item != null && item.payload() != null) {
+        total += item.payload().getBytes(StandardCharsets.UTF_8).length;
+      }
+    }
+    return total;
+  }
+}

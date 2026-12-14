@@ -74,6 +74,7 @@ public class DynamoExecutionStateStore implements ExecutionStateStore, NativeExe
     private static final String VERSION = "version";
     private static final String CURRENT_STEP_INDEX = "current_step_index";
     private static final String ATTEMPT = "attempt";
+    private static final String EXECUTED_TRANSITIONS = "executed_transitions";
     private static final String LEASE_OWNER = "lease_owner";
     private static final String LEASE_EXPIRES_EPOCH_MS = "lease_expires_epoch_ms";
     private static final String NEXT_DUE_EPOCH_MS = "next_due_epoch_ms";
@@ -936,12 +937,14 @@ public class DynamoExecutionStateStore implements ExecutionStateStore, NativeExe
             "#leaseExpires", LEASE_EXPIRES_EPOCH_MS,
             "#version", VERSION,
             "#updated", UPDATED_AT_EPOCH_MS,
-            "#ttl", TTL_EPOCH_S);
+            "#ttl", TTL_EPOCH_S,
+            "#executedTransitions", EXECUTED_TRANSITIONS);
         Map<String, AttributeValue> values = Map.ofEntries(
             Map.entry(":now", avN(nowEpochMs)),
             Map.entry(":leaseOwner", avS(leaseOwner)),
             Map.entry(":leaseExpires", avN(nowEpochMs + leaseMs)),
             Map.entry(":running", avS(ExecutionStatus.RUNNING.name())),
+            Map.entry(":zero", avN(0)),
             Map.entry(":one", avN(1)),
             Map.entry(":succeeded", avS(ExecutionStatus.SUCCEEDED.name())),
             Map.entry(":waitingExternal", avS(ExecutionStatus.WAITING_EXTERNAL.name())),
@@ -962,7 +965,8 @@ public class DynamoExecutionStateStore implements ExecutionStateStore, NativeExe
                     "AND (attribute_not_exists(#ttl) OR #ttl > :nowSec)")
             .updateExpression(
                 "SET #status = :running, #leaseOwner = :leaseOwner, #leaseExpires = :leaseExpires, " +
-                    "#updated = :now, #version = #version + :one")
+                    "#updated = :now, #version = #version + :one, " +
+                    "#executedTransitions = if_not_exists(#executedTransitions, :zero) + :one")
             .expressionAttributeNames(names)
             .expressionAttributeValues(values)
             .returnValues(ReturnValue.ALL_NEW)
@@ -2613,7 +2617,8 @@ public class DynamoExecutionStateStore implements ExecutionStateStore, NativeExe
             redriveTargetCommandId,
             redriveReason,
             pagingState,
-            awaitOccurrenceCause, readDispatchPin(item));
+            awaitOccurrenceCause, readDispatchPin(item),
+            (int) Math.max(0L, readLong(item, EXECUTED_TRANSITIONS)));
         return withPayloads(stored, readInputPayload(stored, item), readResultPayload(stored, item));
     }
 
@@ -2625,7 +2630,7 @@ public class DynamoExecutionStateStore implements ExecutionStateStore, NativeExe
             stored.createdAtEpochMs(), stored.updatedAtEpochMs(), stored.ttlEpochS(), stored.firstCircuitDeferredAtEpochMs(),
             stored.circuitDeferralCount(), stored.circuitIdentity(), stored.redriveIntent(), stored.failedStepIndex(),
             stored.failedCommandId(), stored.redriveTargetCommandId(), stored.redriveReason(), stored.pagingState(),
-            stored.awaitOccurrenceCause(), stored.dispatchPin());
+            stored.awaitOccurrenceCause(), stored.dispatchPin(), stored.executedTransitions());
     }
 
     private ExecutionRecord<Object, Object> withCurrentStepIndex(ExecutionRecord<Object, Object> stored, int currentStepIndex) {
@@ -2636,7 +2641,8 @@ public class DynamoExecutionStateStore implements ExecutionStateStore, NativeExe
             stored.errorMessage(), stored.createdAtEpochMs(), stored.updatedAtEpochMs(), stored.ttlEpochS(),
             stored.firstCircuitDeferredAtEpochMs(), stored.circuitDeferralCount(), stored.circuitIdentity(),
             stored.redriveIntent(), stored.failedStepIndex(), stored.failedCommandId(),
-            stored.redriveTargetCommandId(), stored.redriveReason(), stored.pagingState(), stored.awaitOccurrenceCause(), stored.dispatchPin());
+            stored.redriveTargetCommandId(), stored.redriveReason(), stored.pagingState(), stored.awaitOccurrenceCause(),
+            stored.dispatchPin(), stored.executedTransitions());
     }
 
     private ExecutionRedriveIntent readRedriveIntent(Map<String, AttributeValue> item) {

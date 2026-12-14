@@ -489,6 +489,7 @@ class CanonicalFunctionHostCoordinatorTest {
             @Override public SqsConfig sqs() { return null; }
             @Override public TenancyConfig tenancy() { return null; }
             @Override public QuotaConfig quotas() { return null; }
+            @Override public BudgetsConfig budgets() { return null; }
             @Override public ControlPlaneConfig controlPlane() { return null; }
             @Override public AdminConfig admin() { return null; }
             @Override public ReleasesConfig releases() { return null; }
@@ -501,6 +502,8 @@ class CanonicalFunctionHostCoordinatorTest {
         new PipelineOrchestratorConfig.WorkerConfig() {
             @Override public PipelineOrchestratorConfig.WorkerAwaitAuthorityConfig awaitAuthority() { return null; }
             @Override public String targetingMode() { return "local"; }
+            @Override public String dispatchMode() { return "SYNC_REST"; }
+            @Override public Optional<String> asyncCallbackUrl() { return Optional.empty(); }
             @Override public Map<String, PipelineOrchestratorConfig.RegisteredRestTargetConfig> targets() { return Map.of(); }
             @Override public boolean allowLoopbackHttp() { return true; }
             @Override public TransitionWorkerExecutionMode executionMode() { return TransitionWorkerExecutionMode.SAME_THREAD; }

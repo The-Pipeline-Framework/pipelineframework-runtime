@@ -100,6 +100,14 @@ public class RestTransitionWorkerResource {
         if (!orchestratorConfig.workerRest().serverEnabled()) {
             return Uni.createFrom().item(Response.status(Response.Status.NOT_FOUND).build());
         }
+        int payloadCap = orchestratorConfig.budgets() == null
+            ? 0
+            : Math.max(0, orchestratorConfig.budgets().maxTransitionPayloadBytes());
+        if (payloadCap > 0 && body != null && body.length > payloadCap) {
+            return Uni.createFrom().item(Response.status(Response.Status.REQUEST_ENTITY_TOO_LARGE)
+                .entity(ControlPlaneRejectionCode.TRANSITION_PAYLOAD_TOO_LARGE)
+                .build());
+        }
         Response authFailure = authenticate(
             RestTransitionWorkerProtocol.EXECUTE_METHOD,
             RestTransitionWorkerProtocol.EXECUTE_PATH,
@@ -178,6 +186,14 @@ public class RestTransitionWorkerResource {
     ) {
         if (!orchestratorConfig.workerRest().serverEnabled()) {
             return Uni.createFrom().item(Response.status(Response.Status.NOT_FOUND).build());
+        }
+        int payloadCap = orchestratorConfig.budgets() == null
+            ? 0
+            : Math.max(0, orchestratorConfig.budgets().maxTransitionPayloadBytes());
+        if (payloadCap > 0 && body != null && body.length > payloadCap) {
+            return Uni.createFrom().item(Response.status(Response.Status.REQUEST_ENTITY_TOO_LARGE)
+                .entity(ControlPlaneRejectionCode.TRANSITION_PAYLOAD_TOO_LARGE)
+                .build());
         }
         Response authFailure = authenticate(RestTransitionWorkerProtocol.AWAIT_VALUE_OPERATION_METHOD,
             RestTransitionWorkerProtocol.AWAIT_VALUE_OPERATION_PATH, timestamp, nonce, signature, body);

@@ -250,6 +250,15 @@ class QueueAsyncSubmissionFlow {
       ExecutionInputSnapshot snapshot,
       long now,
       long ttlEpochS) {
+    int ingressCap = ingressPayloadCapBytes();
+    if (ingressCap > 0 && snapshot != null && snapshot.payload() != null) {
+      long payloadBytes = estimateIngressPayloadBytes(snapshot.payload());
+      if (payloadBytes > ingressCap) {
+        return Uni.createFrom().failure(
+            new org.pipelineframework.orchestrator.TransitionPayloadTooLargeException(
+                "ingress", payloadBytes, ingressCap));
+      }
+    }
     String executionKey;
     try {
       executionKey = executionInputPolicy.resolveExecutionKey(
@@ -301,6 +310,33 @@ class QueueAsyncSubmissionFlow {
     return decision.allowed()
         ? Optional.empty()
         : Optional.of(new ControlPlaneAdmissionException(decision));
+  }
+
+  private int ingressPayloadCapBytes() {
+    if (orchestratorConfig == null || orchestratorConfig.budgets() == null) {
+      return 0;
+    }
+    return Math.max(0, orchestratorConfig.budgets().maxTransitionPayloadBytes());
+  }
+
+  private static long estimateIngressPayloadBytes(Object payload) {
+    if (payload instanceof String text) {
+      return text.getBytes(java.nio.charset.StandardCharsets.UTF_8).length;
+    }
+    if (payload instanceof byte[] bytes) {
+      return bytes.length;
+    }
+    if (payload instanceof org.pipelineframework.orchestrator.SerializedTransitionPayload serialized) {
+      return serialized.payload() == null
+          ? 0L
+          : serialized.payload().getBytes(java.nio.charset.StandardCharsets.UTF_8).length;
+    }
+    try {
+      return org.pipelineframework.config.pipeline.PipelineJson.mapper()
+          .writeValueAsBytes(payload).length;
+    } catch (RuntimeException ignored) {
+      return String.valueOf(payload).getBytes(java.nio.charset.StandardCharsets.UTF_8).length;
+    }
   }
 
   private long ttlEpochS(long nowEpochMs) {

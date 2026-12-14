@@ -43,6 +43,9 @@ class ExecutionFailureHandler {
   @Inject
   SegmentBoundaryLedger segmentBoundaryLedger;
 
+  @Inject
+  org.pipelineframework.orchestrator.CoordinatorStepUsageRecorder stepUsageRecorder;
+
   Uni<Void> handleExecutionFailure(
       ExecutionRecord<Object, Object> record,
       String transitionKey,
@@ -66,12 +69,17 @@ class ExecutionFailureHandler {
           deadLetterPublisher, now);
     }
     int nextAttempt = record.attempt() + 1;
+    Optional<String> perimeterRejectionCode = perimeterRejectionCode(failure);
     FailureClassification classification = classifyFailure(failure);
     Throwable classifiedFailure = classification.classifiedThrowable();
     int failedStepIndex = failedStepIndex(failure);
     Optional<String> failedCommandId = failedCommandId(failure);
-    boolean retryableFailure = classification.retryable();
-    boolean retryAllowed = nextAttempt <= orchestratorConfig.maxRetries();
+    boolean retryableFailure = perimeterRejectionCode.isEmpty() && classification.retryable();
+    int regionalMaxRetries = orchestratorConfig == null ? 0 : orchestratorConfig.maxRetries();
+    int effectiveMaxRetries = stepUsageRecorder == null
+        ? regionalMaxRetries
+        : stepUsageRecorder.effectiveMaxRetriesPerStep(record.tenantId(), regionalMaxRetries);
+    boolean retryAllowed = nextAttempt <= effectiveMaxRetries;
 
     if (retryAllowed && retryableFailure) {
       long nextDue = now + retryDelayMillis(nextAttempt);
@@ -105,9 +113,31 @@ class ExecutionFailureHandler {
           });
     }
 
-    return terminalFailure(record, transitionKey, classifiedFailure.getClass().getSimpleName(),
+    String terminalCode = perimeterRejectionCode.orElseGet(() ->
+        (retryableFailure && effectiveMaxRetries < regionalMaxRetries)
+            ? org.pipelineframework.orchestrator.ControlPlaneRejectionCode.EXECUTION_MAX_RETRIES_EXCEEDED
+            : classifiedFailure.getClass().getSimpleName());
+    return terminalFailure(record, transitionKey, terminalCode,
         classifiedFailure.getMessage(), failedStepIndex, failedCommandId, retryableFailure,
         executionStateStore, deadLetterPublisher, now);
+  }
+
+  private static Optional<String> perimeterRejectionCode(Throwable failure) {
+    Throwable current = failure;
+    while (current != null) {
+      if (current instanceof org.pipelineframework.orchestrator.TransitionPayloadTooLargeException tooLarge) {
+        return Optional.of(tooLarge.errorCode());
+      }
+      if (current instanceof org.pipelineframework.orchestrator.ControlPlaneAdmissionException admission) {
+        String code = admission.decision().errorCode();
+        if (code != null && org.pipelineframework.orchestrator.ControlPlaneRejectionCode
+            .isNonRetryablePerimeterRejection(code)) {
+          return Optional.of(code);
+        }
+      }
+      current = current.getCause();
+    }
+    return Optional.empty();
   }
 
   private Uni<Void> terminalFailure(

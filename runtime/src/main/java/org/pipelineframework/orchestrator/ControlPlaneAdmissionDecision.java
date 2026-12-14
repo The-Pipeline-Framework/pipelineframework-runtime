@@ -14,9 +14,18 @@ public record ControlPlaneAdmissionDecision(
     String errorCode,
     String reason
 ) {
-    public static final String TENANT_REQUIRED = "TENANT_REQUIRED";
-    public static final String TENANT_NOT_ALLOWED = "TENANT_NOT_ALLOWED";
-    public static final String TENANT_TRANSITION_QUOTA_SATURATED = "TENANT_TRANSITION_QUOTA_SATURATED";
+    public static final String TENANT_REQUIRED = ControlPlaneRejectionCode.TENANT_REQUIRED;
+    public static final String TENANT_NOT_ALLOWED = ControlPlaneRejectionCode.TENANT_NOT_ALLOWED;
+    public static final String TENANT_TRANSITION_QUOTA_SATURATED =
+        ControlPlaneRejectionCode.TENANT_TRANSITION_QUOTA_SATURATED;
+    public static final String THROTTLED_BUDGET_EXCEEDED = ControlPlaneRejectionCode.THROTTLED_BUDGET_EXCEEDED;
+    public static final String TENANT_EXECUTION_PAUSED = ControlPlaneRejectionCode.TENANT_EXECUTION_PAUSED;
+    public static final String TENANT_CONSECUTIVE_FAILURE_PAUSED =
+        ControlPlaneRejectionCode.TENANT_CONSECUTIVE_FAILURE_PAUSED;
+    public static final String EXECUTION_MAX_STEPS_EXCEEDED = ControlPlaneRejectionCode.EXECUTION_MAX_STEPS_EXCEEDED;
+    public static final String EXECUTION_MAX_RETRIES_EXCEEDED =
+        ControlPlaneRejectionCode.EXECUTION_MAX_RETRIES_EXCEEDED;
+    public static final String TRANSITION_PAYLOAD_TOO_LARGE = ControlPlaneRejectionCode.TRANSITION_PAYLOAD_TOO_LARGE;
 
     public ControlPlaneAdmissionDecision {
         if (!allowed) {

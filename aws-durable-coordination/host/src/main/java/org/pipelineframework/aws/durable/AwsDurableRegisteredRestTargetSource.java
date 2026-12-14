@@ -151,7 +151,8 @@ public class AwsDurableRegisteredRestTargetSource implements RegisteredRestWorke
                 throw new IllegalArgumentException("Invalid registered REST routing property");
             }
             String name = key.substring(field + 1);
-            if (!FIELDS.contains(name) && !"protocol".equals(name)) {
+            if (!FIELDS.contains(name) && !"protocol".equals(name)
+                && !"memory-mb".equals(name) && !"lambda-function-arn".equals(name)) {
                 throw new IllegalArgumentException("Invalid registered REST routing property");
             }
             String group = key.substring(TARGET_PREFIX.length(), field);
@@ -165,10 +166,14 @@ public class AwsDurableRegisteredRestTargetSource implements RegisteredRestWorke
                 throw new IllegalArgumentException("Incomplete or unsupported REST routing entry");
             }
             credentialRequest(fields.get("shared-secret-ref"), parameterPrefix);
+            Optional<Integer> memoryMb = parseOptionalPositiveInt(fields.get("memory-mb"));
+            Optional<String> lambdaFunctionArn = Optional.ofNullable(fields.get("lambda-function-arn"))
+                .map(String::trim)
+                .filter(s -> !s.isEmpty());
             targets.put(id, new Target(Optional.of(fields.get("entry-id")), fields.get("tenant-id"),
                 fields.get("pipeline-id"), fields.get("contract-version"), fields.get("release-version"),
                 fields.get("worker-id"), protocol, fields.get("endpoint"), fields.get("shared-secret-ref"),
-                fields.get("artifact-id"), fields.get("artifact-digest")));
+                fields.get("artifact-id"), fields.get("artifact-digest"), memoryMb, lambdaFunctionArn));
         });
         return Map.copyOf(targets);
     }
@@ -235,8 +240,20 @@ public class AwsDurableRegisteredRestTargetSource implements RegisteredRestWorke
         if (parameters != null) parameters.close();
     }
 
+    private static Optional<Integer> parseOptionalPositiveInt(String raw) {
+        if (raw == null || raw.isBlank()) {
+            return Optional.empty();
+        }
+        int parsed = Integer.parseInt(raw.trim());
+        if (parsed <= 0) {
+            throw new IllegalArgumentException("memory-mb must be positive");
+        }
+        return Optional.of(parsed);
+    }
+
     private record Target(Optional<String> entryId, String tenantId, String pipelineId, String contractVersion,
                           String releaseVersion, String workerId, String protocol, String endpoint,
-                          String sharedSecretRef, String artifactId, String artifactDigest)
+                          String sharedSecretRef, String artifactId, String artifactDigest,
+                          Optional<Integer> memoryMb, Optional<String> lambdaFunctionArn)
         implements RegisteredRestTargetConfig {}
 }

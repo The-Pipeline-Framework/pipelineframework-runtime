@@ -1,21 +1,27 @@
 package org.pipelineframework.orchestrator;
 
 import org.pipelineframework.orchestrator.worker.PipelineWorkerCapability;
+import java.io.ByteArrayOutputStream;
 import java.io.IOException;
 import java.net.URI;
 import java.net.http.HttpClient;
 import java.net.http.HttpRequest;
 import java.net.http.HttpResponse;
 import java.net.http.HttpTimeoutException;
+import java.nio.ByteBuffer;
+import java.nio.charset.StandardCharsets;
 import java.time.Instant;
+import java.util.List;
 import java.util.Objects;
 import java.util.Optional;
 import java.util.UUID;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.CompletionException;
+import java.util.concurrent.CompletionStage;
 import java.util.concurrent.Executor;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
+import java.util.concurrent.Flow;
 import java.util.concurrent.ScheduledFuture;
 import java.util.concurrent.ScheduledThreadPoolExecutor;
 import java.util.concurrent.TimeUnit;
@@ -57,6 +63,9 @@ public class RestPipelineTransitionWorker implements PipelineTransitionWorker, T
 
     @Inject
     PipelineInvocationRuntime invocationRuntime;
+
+    @Inject
+    CoordinatorStepUsageRecorder stepUsageRecorder;
 
     private final ExecutorService blockingExecutor = Executors.newCachedThreadPool(task -> {
         Thread thread = new Thread(task, "rest-transition-worker-client-" + THREAD_SEQUENCE.incrementAndGet());
@@ -122,11 +131,12 @@ public class RestPipelineTransitionWorker implements PipelineTransitionWorker, T
         long deadlineMillis = Math.max(1L, orchestratorConfig.workerRest().requestTimeout().toMillis());
         long startedAtNanos = System.nanoTime();
         String target = workerTarget(endpoint);
+        int payloadCapBytes = effectivePayloadCapBytes(command == null ? null : command.tenantId());
         ScheduledFuture<?> warning = scheduleDeadlineWarning(command, target, deadlineMillis);
         return Uni.createFrom().completionStage(() -> CompletableFuture
-                .supplyAsync(() -> request(command, endpoint, secret), blockingExecutor)
-                .thenCompose(request -> httpClient().sendAsync(request, HttpResponse.BodyHandlers.ofString())
-                    .thenApplyAsync(response -> decodeResponse(response, command), blockingExecutor)))
+                .supplyAsync(() -> request(command, endpoint, secret, payloadCapBytes), blockingExecutor)
+                .thenCompose(request -> httpClient().sendAsync(request, boundedUtf8BodyHandler(payloadCapBytes))
+                    .thenApplyAsync(response -> decodeResponse(response, command, payloadCapBytes), blockingExecutor)))
             .emitOn(signalContext)
             .onItemOrFailure().invoke((ignored, failure) -> warning.cancel(false))
             .onFailure().transform(failure -> classifyFailure(failure, target, startedAtNanos, deadlineMillis));
@@ -337,15 +347,26 @@ public class RestPipelineTransitionWorker implements PipelineTransitionWorker, T
             });
     }
 
-    private TransitionResultEnvelope decodeResponse(HttpResponse<String> response, TransitionCommandEnvelope command) {
+    private TransitionResultEnvelope decodeResponse(
+        HttpResponse<String> response,
+        TransitionCommandEnvelope command,
+        int payloadCapBytes
+    ) {
         if (response.statusCode() < 200 || response.statusCode() >= 300) {
             throw new TransitionWorkerFailureException(
                 "REST transition worker returned HTTP " + response.statusCode()
                     + " for execution " + command.executionId()
                     + " with response body omitted");
         }
+        String body = response.body();
+        if (payloadCapBytes > 0 && body != null) {
+            long actualBytes = body.getBytes(StandardCharsets.UTF_8).length;
+            if (actualBytes > payloadCapBytes) {
+                throw new TransitionPayloadTooLargeException("step-return", actualBytes, payloadCapBytes);
+            }
+        }
         try {
-            TransitionWireResult result = JSON.readValue(response.body(), TransitionWireResult.class);
+            TransitionWireResult result = JSON.readValue(body, TransitionWireResult.class);
             if (result == null) {
                 throw new TransitionWorkerFailureException(
                     "REST transition worker returned an empty result for execution "
@@ -364,16 +385,139 @@ public class RestPipelineTransitionWorker implements PipelineTransitionWorker, T
         }
     }
 
-    private static byte[] requestBody(TransitionCommandEnvelope command) {
+    private int effectivePayloadCapBytes(String tenantId) {
+        if (stepUsageRecorder != null) {
+            return stepUsageRecorder.effectiveMaxTransitionPayloadBytes(tenantId);
+        }
+        if (orchestratorConfig != null && orchestratorConfig.budgets() != null) {
+            return Math.max(0, orchestratorConfig.budgets().maxTransitionPayloadBytes());
+        }
+        return 0;
+    }
+
+    static HttpResponse.BodyHandler<String> boundedUtf8BodyHandler(int maxBytes) {
+        if (maxBytes <= 0) {
+            return HttpResponse.BodyHandlers.ofString(StandardCharsets.UTF_8);
+        }
+        return responseInfo -> {
+            Optional<String> contentLength = responseInfo.headers().firstValue("Content-Length");
+            if (contentLength.isPresent()) {
+                try {
+                    long declared = Long.parseLong(contentLength.get().trim());
+                    if (declared > maxBytes) {
+                        return failingSubscriber(new TransitionPayloadTooLargeException(
+                            "step-return", declared, maxBytes));
+                    }
+                } catch (NumberFormatException ignored) {
+                    // Fall through to streaming byte enforcement.
+                }
+            }
+            return new BoundedUtf8BodySubscriber(maxBytes);
+        };
+    }
+
+    private static HttpResponse.BodySubscriber<String> failingSubscriber(RuntimeException failure) {
+        return new HttpResponse.BodySubscriber<>() {
+            private final CompletableFuture<String> result = CompletableFuture.failedFuture(failure);
+
+            @Override
+            public CompletionStage<String> getBody() {
+                return result;
+            }
+
+            @Override
+            public void onSubscribe(Flow.Subscription subscription) {
+                subscription.cancel();
+            }
+
+            @Override
+            public void onNext(List<ByteBuffer> item) {
+            }
+
+            @Override
+            public void onError(Throwable throwable) {
+            }
+
+            @Override
+            public void onComplete() {
+            }
+        };
+    }
+
+    private static final class BoundedUtf8BodySubscriber implements HttpResponse.BodySubscriber<String> {
+        private final int maxBytes;
+        private final ByteArrayOutputStream buffer = new ByteArrayOutputStream(1024);
+        private final CompletableFuture<String> completion = new CompletableFuture<>();
+        private Flow.Subscription subscription;
+        private long totalBytes;
+
+        private BoundedUtf8BodySubscriber(int maxBytes) {
+            this.maxBytes = maxBytes;
+        }
+
+        @Override
+        public CompletionStage<String> getBody() {
+            return completion;
+        }
+
+        @Override
+        public void onSubscribe(Flow.Subscription subscription) {
+            this.subscription = subscription;
+            subscription.request(Long.MAX_VALUE);
+        }
+
+        @Override
+        public void onNext(List<ByteBuffer> items) {
+            if (completion.isDone()) {
+                return;
+            }
+            for (ByteBuffer item : items) {
+                int remaining = item.remaining();
+                if (remaining <= 0) {
+                    continue;
+                }
+                totalBytes += remaining;
+                if (totalBytes > maxBytes) {
+                    if (subscription != null) {
+                        subscription.cancel();
+                    }
+                    completion.completeExceptionally(
+                        new TransitionPayloadTooLargeException("step-return", totalBytes, maxBytes));
+                    return;
+                }
+                byte[] chunk = new byte[remaining];
+                item.get(chunk);
+                buffer.write(chunk, 0, chunk.length);
+            }
+        }
+
+        @Override
+        public void onError(Throwable throwable) {
+            completion.completeExceptionally(throwable);
+        }
+
+        @Override
+        public void onComplete() {
+            if (!completion.isDone()) {
+                completion.complete(buffer.toString(StandardCharsets.UTF_8));
+            }
+        }
+    }
+
+    private static byte[] requestBody(TransitionCommandEnvelope command, int payloadCapBytes) {
         try {
-            return JSON.writeValueAsBytes(command);
+            byte[] encoded = JSON.writeValueAsBytes(command);
+            if (payloadCapBytes > 0 && encoded.length > payloadCapBytes) {
+                throw new TransitionPayloadTooLargeException("dispatch", encoded.length, payloadCapBytes);
+            }
+            return encoded;
         } catch (tools.jackson.core.JacksonException e) {
             throw new IllegalStateException("Failed encoding REST transition worker command", e);
         }
     }
 
-    private HttpRequest request(TransitionCommandEnvelope command, URI endpoint, String secret) {
-        byte[] body = requestBody(command);
+    private HttpRequest request(TransitionCommandEnvelope command, URI endpoint, String secret, int payloadCapBytes) {
+        byte[] body = requestBody(command, payloadCapBytes);
         URI uri = workerUri(endpoint, orchestratorConfig.workerRest().path());
         String timestamp = Instant.now().toString();
         String nonce = UUID.randomUUID().toString();
