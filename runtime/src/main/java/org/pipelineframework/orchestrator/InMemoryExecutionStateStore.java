@@ -23,7 +23,8 @@ import org.pipelineframework.awaitable.AwaitUnitReleaseAcknowledgement;
  * In-memory execution state store intended for development and tests.
  */
 @ApplicationScoped
-public class InMemoryExecutionStateStore implements ExecutionStateStore, NativeExecutionAdmissionStore {
+public class InMemoryExecutionStateStore
+    implements ExecutionStateStore, NativeExecutionAdmissionStore, ExecutionTransitionBudgetStore {
 
     private final Object lock = new Object();
     private final Map<String, ExecutionRecord<Object, Object>> executionsByScopedId = new HashMap<>();
@@ -1210,6 +1211,67 @@ public class InMemoryExecutionStateStore implements ExecutionStateStore, NativeE
         initialInputByScopedId.remove(scopedId);
         executionIdByScopedKey.remove(scopedExecutionKey(current.tenantId(), current.executionKey()));
         return null;
+    }
+
+    @Override
+    public Uni<Boolean> tryReserveWaitingExternalTransition(
+        String tenantId,
+        String executionId,
+        int maxTransitions,
+        long nowEpochMs) {
+        if (maxTransitions <= 0) {
+            return Uni.createFrom().item(Boolean.FALSE);
+        }
+        return Uni.createFrom().item(() -> {
+            synchronized (lock) {
+                String scopedId = scopedExecutionId(tenantId, executionId);
+                ExecutionRecord<Object, Object> current = getActiveRecord(scopedId, nowEpochMs);
+                if (current == null || current.status() != ExecutionStatus.WAITING_EXTERNAL) {
+                    return Boolean.FALSE;
+                }
+                if (current.executedTransitions() >= maxTransitions) {
+                    return Boolean.FALSE;
+                }
+                ExecutionRecord<Object, Object> updated = new ExecutionRecord<>(
+                    current.tenantId(),
+                    current.executionId(),
+                    current.executionKey(),
+                    current.pipelineId(),
+                    current.contractVersion(),
+                    current.releaseVersion(),
+                    current.resultShape(),
+                    current.status(),
+                    current.version(),
+                    current.currentStepIndex(),
+                    current.attempt(),
+                    current.leaseOwner(),
+                    current.leaseExpiresEpochMs(),
+                    current.nextDueEpochMs(),
+                    current.lastTransitionKey(),
+                    current.inputPayload(),
+                    current.awaitUnitId(),
+                    current.resultPayload(),
+                    current.errorCode(),
+                    current.errorMessage(),
+                    current.createdAtEpochMs(),
+                    nowEpochMs,
+                    current.ttlEpochS(),
+                    current.firstCircuitDeferredAtEpochMs(),
+                    current.circuitDeferralCount(),
+                    current.circuitIdentity(),
+                    current.redriveIntent(),
+                    current.failedStepIndex(),
+                    current.failedCommandId(),
+                    current.redriveTargetCommandId(),
+                    current.redriveReason(),
+                    current.pagingState(),
+                    current.awaitOccurrenceCause(),
+                    current.dispatchPin(),
+                    current.executedTransitions() + 1);
+                executionsByScopedId.put(scopedId, updated);
+                return Boolean.TRUE;
+            }
+        });
     }
 
     private static boolean awaitOccurrenceMatches(

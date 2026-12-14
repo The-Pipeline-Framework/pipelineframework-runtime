@@ -257,6 +257,92 @@ class AwsDurableBoundedWorkerAndAsyncHandoffTest {
     }
 
     @Test
+    void asyncDispatcherReleasesAdmissionReservationWhenReserveDispatchThrows() {
+        LambdaClient lambda = mock(LambdaClient.class);
+        org.pipelineframework.orchestrator.AsyncTransitionDispatchStore failingStore =
+            mock(org.pipelineframework.orchestrator.AsyncTransitionDispatchStore.class);
+        when(failingStore.reserveDispatch(any()))
+            .thenReturn(Uni.createFrom().failure(new IllegalStateException("dynamo write failed")));
+
+        org.pipelineframework.orchestrator.LocalControlPlaneAdmissionPolicy admissionPolicy =
+            mock(org.pipelineframework.orchestrator.LocalControlPlaneAdmissionPolicy.class);
+        var scope = new org.pipelineframework.awaitable.admission.AwaitAdmissionScope("p", "s", "t1");
+        var owner = new org.pipelineframework.awaitable.admission.AwaitAdmissionOwner("o1");
+        var reservation = new org.pipelineframework.awaitable.admission.AwaitAdmissionReservation(
+            scope, owner, 0, 200L);
+        when(admissionPolicy.acquireDecoupledDistributedReservation(any(), any(), any()))
+            .thenReturn(Optional.of(reservation));
+
+        AwsDurableAsyncTransitionDispatcher dispatcher =
+            new AwsDurableAsyncTransitionDispatcher(lambda, failingStore, null, admissionPolicy);
+        TransitionCommandEnvelope command = new TransitionCommandEnvelope(
+            "t1", "exec-fail", "orders", "1.0.0", "1.0.0-r1", 0, -1, 0,
+            ExecutionResultShape.SINGLE, 1L, "tk-fail", "trace-fail",
+            "OrderIn", "JSON", "{\"id\":1}", ExecutionRedriveIntent.REPLAY, -1, Optional.empty());
+
+        assertThrows(IllegalStateException.class, () -> dispatcher.dispatch(
+            command, "arn:aws:lambda:us-east-2:123456789012:function:w", "https://cb.example.com",
+            "w1", "e1", "secret", 10_000L, OptionalInt.of(512)).await().indefinitely());
+        verify(admissionPolicy, times(1)).releaseDecoupledDistributedReservation(reservation);
+    }
+
+    @Test
+    void asyncWorkerRetriesTransientCallbackFailureWithFreshNonceWithoutReexecutingTransition() throws Exception {
+        String secret = "async-worker-shared-secret";
+        PipelineOrchestratorConfig workerCfg = mock(PipelineOrchestratorConfig.class);
+        PipelineOrchestratorConfig.RestWorkerConfig restCfg = mock(PipelineOrchestratorConfig.RestWorkerConfig.class);
+        when(restCfg.sharedSecret()).thenReturn(Optional.of(secret));
+        when(restCfg.sharedSecretRef()).thenReturn(Optional.empty());
+        when(restCfg.signatureTolerance()).thenReturn(Duration.ofMinutes(2));
+        when(workerCfg.workerRest()).thenReturn(restCfg);
+
+        PipelineExecutionService executionService = mock(PipelineExecutionService.class);
+        when(executionService.executePortableTransition(any())).thenReturn(Uni.createFrom().item(
+            TransitionResultEnvelope.fromWireResult(new TransitionWireResult(
+                TransitionWorkerOutcome.COMPLETED,
+                List.of(new SerializedTransitionPayload("OrderOut", "JSON", "{\"done\":true}")),
+                null, null, false, false, null))));
+
+        HttpClient httpClient = mock(HttpClient.class);
+        @SuppressWarnings("unchecked")
+        HttpResponse<String> resp503 = mock(HttpResponse.class);
+        when(resp503.statusCode()).thenReturn(503);
+        @SuppressWarnings("unchecked")
+        HttpResponse<String> resp200 = mock(HttpResponse.class);
+        when(resp200.statusCode()).thenReturn(200);
+        when(httpClient.send(any(HttpRequest.class), any(HttpResponse.BodyHandler.class)))
+            .thenReturn(resp503)
+            .thenThrow(new java.io.IOException("transient reset"))
+            .thenReturn(resp200);
+
+        TransitionCommandEnvelope command = new TransitionCommandEnvelope(
+            "t1", "exec-retry-cb", "orders", "1.0.0", "1.0.0-r1", 0, -1, 0,
+            ExecutionResultShape.SINGLE, 1L, "tk-cb-1", "trace-cb",
+            "OrderIn", "JSON", "{\"id\":1}", ExecutionRedriveIntent.REPLAY, -1, Optional.empty());
+        byte[] commandBytes = PipelineJson.mapper().writeValueAsBytes(command);
+        String ts = Instant.now().toString();
+        String sig = TransitionWorkerSignature.sign(
+            secret, RestTransitionWorkerProtocol.EXECUTE_METHOD, RestTransitionWorkerProtocol.EXECUTE_PATH,
+            ts, "dispatch-nonce-1", commandBytes);
+        AsyncTransitionDispatchEnvelope envelope = new AsyncTransitionDispatchEnvelope(
+            1, "dispatch-1", "https://lifecycle.example.com" + RestTransitionWorkerProtocol.ASYNC_CALLBACK_PATH,
+            "w1", "e1", System.currentTimeMillis(), System.currentTimeMillis() + 30_000L,
+            ts, "dispatch-nonce-1", sig, command);
+
+        AwsDurableAsyncWorkerTransitionHandler workerHandler = new AwsDurableAsyncWorkerTransitionHandler(
+            workerCfg, new LocalControlPlaneSecretResolver(), executionService, null, httpClient);
+        assertEquals("DELIVERED", workerHandler.handleRequest(envelope, null));
+
+        verify(executionService, times(1)).executePortableTransition(any());
+        ArgumentCaptor<HttpRequest> sent = ArgumentCaptor.forClass(HttpRequest.class);
+        verify(httpClient, times(3)).send(sent.capture(), any(HttpResponse.BodyHandler.class));
+        String nonce1 = sent.getAllValues().get(0).headers().firstValue(TransitionWorkerSignature.NONCE_HEADER).orElseThrow();
+        String nonce2 = sent.getAllValues().get(1).headers().firstValue(TransitionWorkerSignature.NONCE_HEADER).orElseThrow();
+        String nonce3 = sent.getAllValues().get(2).headers().firstValue(TransitionWorkerSignature.NONCE_HEADER).orElseThrow();
+        assertTrue(!nonce1.equals(nonce2) && !nonce2.equals(nonce3) && !nonce1.equals(nonce3));
+    }
+
+    @Test
     void registeredRestTargetSourceParsesDeploymentOwnedMemoryMbAndLambdaArn() throws Exception {
         String prefix = "arn:aws:ssm:us-east-2:123456789012:parameter/tpf/worker-signing/r1/";
         String props = String.join("\n",

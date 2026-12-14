@@ -755,6 +755,10 @@ class QueueAsyncCoordinator {
     return awaitContinuations().releaseParentIfReady(parent, unit, aggregateStepIndex, nowEpochMs);
   }
 
+  org.pipelineframework.orchestrator.CoordinatorStepUsageRecorder stepUsageRecorder() {
+    return stepUsageRecorder;
+  }
+
   private AwaitBoundaryAdmission awaitBoundaryAdmission() {
     return new AwaitBoundaryAdmission(
         orchestratorConfig,

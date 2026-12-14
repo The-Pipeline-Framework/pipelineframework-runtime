@@ -284,6 +284,17 @@ public class SegmentBoundaryLedger {
             .orElseGet(() -> Uni.createFrom().voidItem());
     }
 
+    public Uni<Optional<ControlPlaneProjection>> loadProjection(String tenantId, String runId) {
+        if (tenantId == null || tenantId.isBlank() || runId == null || runId.isBlank()) {
+            return Uni.createFrom().item(Optional.empty());
+        }
+        return journal()
+            .map(j -> j.projection(tenantId, runId)
+                .map(Optional::ofNullable)
+                .onFailure().recoverWithItem(Optional.empty()))
+            .orElseGet(() -> Uni.createFrom().item(Optional.empty()));
+    }
+
     public static String segmentId(ExecutionRecord<Object, Object> record) {
         return SegmentBoundaryFactFactory.segmentId(record);
     }

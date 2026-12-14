@@ -47,6 +47,8 @@ import tools.jackson.databind.ObjectMapper;
 public final class AwsDurableAsyncWorkerTransitionHandler {
 
     private static final ObjectMapper JSON = PipelineJson.mapper();
+    private static final int CALLBACK_MAX_ATTEMPTS = 3;
+    private static final long CALLBACK_RETRY_BASE_DELAY_MS = 100L;
 
     @Inject
     PipelineOrchestratorConfig orchestratorConfig;
@@ -121,7 +123,7 @@ public final class AwsDurableAsyncWorkerTransitionHandler {
             dispatch.workerId(),
             dispatch.entryId(),
             result.toWireResult());
-        postSignedCallback(dispatch.callbackUrl(), callback, secret);
+        postSignedCallback(dispatch.callbackUrl(), callback, secret, dispatch.deadlineEpochMs());
         return "DELIVERED";
     }
 
@@ -150,40 +152,72 @@ public final class AwsDurableAsyncWorkerTransitionHandler {
         }
     }
 
-    private void postSignedCallback(String callbackUrl, AsyncTransitionCallbackEnvelope callback, String secret) {
+    private void postSignedCallback(
+        String callbackUrl,
+        AsyncTransitionCallbackEnvelope callback,
+        String secret,
+        long deadlineEpochMs
+    ) {
         byte[] body = encodeJson(callback);
-        String timestamp = Instant.now().toString();
-        String nonce = UUID.randomUUID().toString();
-        String signature = TransitionWorkerSignature.sign(
-            secret,
-            RestTransitionWorkerProtocol.ASYNC_CALLBACK_METHOD,
-            RestTransitionWorkerProtocol.ASYNC_CALLBACK_PATH,
-            timestamp,
-            nonce,
-            body);
-        HttpRequest.Builder builder = HttpRequest.newBuilder(URI.create(callbackUrl))
-            .timeout(Duration.ofSeconds(15))
-            .header("Content-Type", "application/json")
-            .header("Accept", "application/json")
-            .header(TransitionWorkerSignature.TIMESTAMP_HEADER, timestamp)
-            .header(TransitionWorkerSignature.NONCE_HEADER, nonce)
-            .header(TransitionWorkerSignature.SIGNATURE_HEADER, signature)
-            .POST(HttpRequest.BodyPublishers.ofByteArray(body));
-        HttpRequest request = WorkerRestRequestSigner.finish(requestSigner, builder, body);
-        try {
-            HttpResponse<String> response = httpClient.send(request, HttpResponse.BodyHandlers.ofString());
-            if (response.statusCode() < 200 || response.statusCode() >= 300) {
-                if (response.statusCode() == 409) {
+        for (int attempt = 1; attempt <= CALLBACK_MAX_ATTEMPTS; attempt++) {
+            String timestamp = Instant.now().toString();
+            String nonce = UUID.randomUUID().toString();
+            String signature = TransitionWorkerSignature.sign(
+                secret,
+                RestTransitionWorkerProtocol.ASYNC_CALLBACK_METHOD,
+                RestTransitionWorkerProtocol.ASYNC_CALLBACK_PATH,
+                timestamp,
+                nonce,
+                body);
+            HttpRequest.Builder builder = HttpRequest.newBuilder(URI.create(callbackUrl))
+                .timeout(Duration.ofSeconds(15))
+                .header("Content-Type", "application/json")
+                .header("Accept", "application/json")
+                .header(TransitionWorkerSignature.TIMESTAMP_HEADER, timestamp)
+                .header(TransitionWorkerSignature.NONCE_HEADER, nonce)
+                .header(TransitionWorkerSignature.SIGNATURE_HEADER, signature)
+                .POST(HttpRequest.BodyPublishers.ofByteArray(body));
+            HttpRequest request = WorkerRestRequestSigner.finish(requestSigner, builder, body);
+            try {
+                HttpResponse<String> response = httpClient.send(request, HttpResponse.BodyHandlers.ofString());
+                int status = response.statusCode();
+                if (status >= 200 && status < 300) {
+                    return;
+                }
+                if (status == 409) {
                     // Stale/cancelled execution version rejected cleanly by Coordinator CAS.
                     return;
                 }
-                throw new IllegalStateException("Coordinator async callback returned HTTP " + response.statusCode());
+                boolean transientStatus = status >= 500 || status == 429;
+                if (!transientStatus || !sleepBeforeCallbackRetry(attempt, deadlineEpochMs)) {
+                    throw new IllegalStateException("Coordinator async callback returned HTTP " + status);
+                }
+            } catch (InterruptedException interrupted) {
+                Thread.currentThread().interrupt();
+                throw new IllegalStateException("Interrupted delivering signed async transition callback", interrupted);
+            } catch (IOException failure) {
+                if (!sleepBeforeCallbackRetry(attempt, deadlineEpochMs)) {
+                    throw new IllegalStateException("Failed delivering signed async transition callback", failure);
+                }
             }
+        }
+    }
+
+    private static boolean sleepBeforeCallbackRetry(int attempt, long deadlineEpochMs) {
+        if (attempt >= CALLBACK_MAX_ATTEMPTS) {
+            return false;
+        }
+        long remainingMs = deadlineEpochMs - System.currentTimeMillis();
+        long backoffMs = CALLBACK_RETRY_BASE_DELAY_MS << (attempt - 1);
+        if (remainingMs <= backoffMs + 50L) {
+            return false;
+        }
+        try {
+            Thread.sleep(backoffMs);
+            return true;
         } catch (InterruptedException interrupted) {
             Thread.currentThread().interrupt();
-            throw new IllegalStateException("Interrupted delivering signed async transition callback", interrupted);
-        } catch (IOException failure) {
-            throw new IllegalStateException("Failed delivering signed async transition callback", failure);
+            return false;
         }
     }
 

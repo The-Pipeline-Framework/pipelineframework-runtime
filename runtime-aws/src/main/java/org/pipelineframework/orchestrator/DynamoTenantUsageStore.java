@@ -62,10 +62,13 @@ public class DynamoTenantUsageStore implements TenantUsageStore {
     static final String FINISHED_ITEMS = "finished_items";
     static final String CONSECUTIVE_FAILURES = "consecutive_failures";
     static final String AUTO_PAUSED_UNTIL_EPOCH_MS = "auto_paused_until_epoch_ms";
+    static final String PAUSE_GENERATION = "pause_generation";
+    static final String SUMMARY_REV = "summary_rev";
     static final String UPDATED_AT_EPOCH_MS = "updated_at_epoch_ms";
     static final String TTL_EPOCH_S = "ttl_epoch_s";
 
     private static final Duration DEFAULT_AUTO_PAUSE_DURATION = Duration.ofMinutes(15);
+    private static final int MAX_LEDGER_CAS_ATTEMPTS = 8;
 
     @Inject
     PipelineOrchestratorConfig orchestratorConfig;
@@ -142,19 +145,25 @@ public class DynamoTenantUsageStore implements TenantUsageStore {
     }
 
     private TenantUsageSnapshot getWindowUsageBlocking(String tenantId, String usageWindowKey) {
-        Map<String, AttributeValue> item = dynamoClient().getItem(GetItemRequest.builder()
-            .tableName(tableName())
-            .key(summaryKey(tenantId, usageWindowKey))
-            .consistentRead(true)
-            .build()).item();
+        Map<String, AttributeValue> item = getSummaryAttributesBlocking(tenantId, usageWindowKey);
         if (item == null || item.isEmpty()) {
             return TenantUsageSnapshot.empty(tenantId, usageWindowKey);
         }
         return fromSummaryItem(tenantId, usageWindowKey, item);
     }
 
+    private Map<String, AttributeValue> getSummaryAttributesBlocking(String tenantId, String usageWindowKey) {
+        Map<String, AttributeValue> item = dynamoClient().getItem(GetItemRequest.builder()
+            .tableName(tableName())
+            .key(summaryKey(tenantId, usageWindowKey))
+            .consistentRead(true)
+            .build()).item();
+        return item == null ? Map.of() : item;
+    }
+
     private TenantUsageRecordResult recordRollupOnlyBlocking(StepUsageRecord record, TenantBudgetPolicy policy) {
-        SummaryUpdateSpec spec = buildSummaryUpdate(record);
+        long baseTtl = ttlEpochS(record.timestampEpochMs(), record.usageWindowKey(), OptionalLong.empty());
+        SummaryUpdateSpec spec = buildSummaryUpdate(record, baseTtl, OptionalLong.empty());
         Map<String, AttributeValue> updated = dynamoClient().updateItem(UpdateItemRequest.builder()
             .tableName(tableName())
             .key(summaryKey(record.tenantId(), record.usageWindowKey()))
@@ -162,15 +171,25 @@ public class DynamoTenantUsageStore implements TenantUsageStore {
             .expressionAttributeValues(spec.values())
             .returnValues(ReturnValue.ALL_NEW)
             .build()).attributes();
-        TenantUsageSnapshot snapshot = fromSummaryItem(record.tenantId(), record.usageWindowKey(), updated);
-        return maybeActivateAutoPause(record, policy, snapshot, true);
+        Map<String, AttributeValue> attrs = updated == null ? Map.of() : updated;
+        TenantUsageSnapshot snapshot = fromSummaryItem(record.tenantId(), record.usageWindowKey(), attrs);
+        long pauseGen = readLong(attrs, PAUSE_GENERATION, 0L);
+        TenantUsageRecordResult result = maybeActivateAutoPause(record, policy, snapshot, pauseGen, true);
+        if (!result.autoPauseTriggered()) {
+            ensurePauseTtlFloorBlocking(record, result.snapshot(), baseTtl);
+        }
+        return result;
     }
 
     private TenantUsageRecordResult recordWithLedgerBlocking(StepUsageRecord record, TenantBudgetPolicy policy) {
-        SummaryUpdateSpec spec = buildSummaryUpdate(record);
+        if (record.status().countsAsConsecutiveFailure() && policy.maxConsecutiveFailures().isPresent()) {
+            return recordWithLedgerFailureCasBlocking(record, policy);
+        }
+        long baseTtl = ttlEpochS(record.timestampEpochMs(), record.usageWindowKey(), OptionalLong.empty());
+        SummaryUpdateSpec spec = buildSummaryUpdate(record, baseTtl, OptionalLong.empty());
         Put putStep = Put.builder()
             .tableName(tableName())
-            .item(toStepLedgerItem(record))
+            .item(toStepLedgerItem(record, baseTtl))
             .conditionExpression("attribute_not_exists(pk)")
             .build();
         Update updateSummary = Update.builder()
@@ -187,19 +206,103 @@ public class DynamoTenantUsageStore implements TenantUsageStore {
                 .build());
         } catch (TransactionCanceledException canceled) {
             if (isDuplicateStepLedgerCancellation(canceled)) {
-                TenantUsageSnapshot existing = getWindowUsageBlocking(record.tenantId(), record.usageWindowKey());
-                return maybeActivateAutoPause(record, policy, existing, false);
+                Map<String, AttributeValue> attrs = getSummaryAttributesBlocking(
+                    record.tenantId(), record.usageWindowKey());
+                TenantUsageSnapshot existing = attrs.isEmpty()
+                    ? TenantUsageSnapshot.empty(record.tenantId(), record.usageWindowKey())
+                    : fromSummaryItem(record.tenantId(), record.usageWindowKey(), attrs);
+                long pauseGen = readLong(attrs, PAUSE_GENERATION, 0L);
+                return maybeActivateAutoPause(record, policy, existing, pauseGen, false);
             }
             throw canceled;
         }
         TenantUsageSnapshot snapshot = getWindowUsageBlocking(record.tenantId(), record.usageWindowKey());
-        return maybeActivateAutoPause(record, policy, snapshot, true);
+        ensurePauseTtlFloorBlocking(record, snapshot, baseTtl);
+        return new TenantUsageRecordResult(true, snapshot, false);
+    }
+
+    private TenantUsageRecordResult recordWithLedgerFailureCasBlocking(
+        StepUsageRecord record,
+        TenantBudgetPolicy policy
+    ) {
+        int threshold = policy.maxConsecutiveFailures().getAsInt();
+        for (int attempt = 0; attempt < MAX_LEDGER_CAS_ATTEMPTS; attempt++) {
+            Map<String, AttributeValue> attrs = getSummaryAttributesBlocking(record.tenantId(), record.usageWindowKey());
+            TenantUsageSnapshot existing = attrs.isEmpty()
+                ? TenantUsageSnapshot.empty(record.tenantId(), record.usageWindowKey())
+                : fromSummaryItem(record.tenantId(), record.usageWindowKey(), attrs);
+            long rev = readLong(attrs, SUMMARY_REV, 0L);
+            boolean crossesThreshold = existing.consecutiveFailures() + 1 >= threshold;
+            OptionalLong pauseUntil = crossesThreshold
+                ? computePendingPauseUntil(record, policy, existing)
+                : OptionalLong.empty();
+            OptionalLong floorPause = pauseUntil.isPresent() ? pauseUntil : existing.autoPausedUntilEpochMs();
+            long effectiveTtl = ttlEpochS(record.timestampEpochMs(), record.usageWindowKey(), floorPause);
+            SummaryUpdateSpec spec = buildSummaryUpdate(record, effectiveTtl, pauseUntil);
+            Map<String, AttributeValue> updateValues = new HashMap<>(spec.values());
+            updateValues.put(":expectedRev", avN(rev));
+            String summaryCondition = rev == 0L
+                ? "attribute_not_exists(" + SUMMARY_REV + ") OR " + SUMMARY_REV + " = :expectedRev"
+                : SUMMARY_REV + " = :expectedRev";
+
+            Put putStep = Put.builder()
+                .tableName(tableName())
+                .item(toStepLedgerItem(record, effectiveTtl))
+                .conditionExpression("attribute_not_exists(pk)")
+                .build();
+            Update updateSummary = Update.builder()
+                .tableName(tableName())
+                .key(summaryKey(record.tenantId(), record.usageWindowKey()))
+                .conditionExpression(summaryCondition)
+                .updateExpression(spec.expression())
+                .expressionAttributeValues(updateValues)
+                .build();
+            try {
+                dynamoClient().transactWriteItems(TransactWriteItemsRequest.builder()
+                    .transactItems(
+                        TransactWriteItem.builder().put(putStep).build(),
+                        TransactWriteItem.builder().update(updateSummary).build())
+                    .build());
+                TenantUsageSnapshot after = getWindowUsageBlocking(record.tenantId(), record.usageWindowKey());
+                return new TenantUsageRecordResult(true, after, pauseUntil.isPresent());
+            } catch (TransactionCanceledException canceled) {
+                if (isDuplicateStepLedgerCancellation(canceled)) {
+                    Map<String, AttributeValue> latestAttrs = getSummaryAttributesBlocking(
+                        record.tenantId(), record.usageWindowKey());
+                    TenantUsageSnapshot latest = latestAttrs.isEmpty()
+                        ? TenantUsageSnapshot.empty(record.tenantId(), record.usageWindowKey())
+                        : fromSummaryItem(record.tenantId(), record.usageWindowKey(), latestAttrs);
+                    long pauseGen = readLong(latestAttrs, PAUSE_GENERATION, 0L);
+                    return maybeActivateAutoPause(record, policy, latest, pauseGen, false);
+                }
+                if (isSummaryCasCancellation(canceled) && attempt + 1 < MAX_LEDGER_CAS_ATTEMPTS) {
+                    continue;
+                }
+                throw canceled;
+            }
+        }
+        throw new IllegalStateException("Exhausted CAS attempts recording step usage ledger for tenant " + record.tenantId());
+    }
+
+    private OptionalLong computePendingPauseUntil(
+        StepUsageRecord record,
+        TenantBudgetPolicy policy,
+        TenantUsageSnapshot snapshot
+    ) {
+        Duration pauseDuration = policy.consecutiveFailurePauseDuration().orElse(DEFAULT_AUTO_PAUSE_DURATION);
+        long pauseUntil = record.timestampEpochMs() + pauseDuration.toMillis();
+        if (snapshot.autoPausedUntilEpochMs().isPresent()
+            && snapshot.autoPausedUntilEpochMs().getAsLong() >= pauseUntil) {
+            return OptionalLong.empty();
+        }
+        return OptionalLong.of(pauseUntil);
     }
 
     private TenantUsageRecordResult maybeActivateAutoPause(
         StepUsageRecord record,
         TenantBudgetPolicy policy,
         TenantUsageSnapshot snapshot,
+        long pauseGeneration,
         boolean applied
     ) {
         if (!record.status().countsAsConsecutiveFailure()
@@ -207,26 +310,30 @@ public class DynamoTenantUsageStore implements TenantUsageStore {
             || snapshot.consecutiveFailures() < policy.maxConsecutiveFailures().getAsInt()) {
             return new TenantUsageRecordResult(applied, snapshot, false);
         }
-        int threshold = policy.maxConsecutiveFailures().getAsInt();
-        Duration pauseDuration = policy.consecutiveFailurePauseDuration().orElse(DEFAULT_AUTO_PAUSE_DURATION);
-        long pauseUntil = record.timestampEpochMs() + pauseDuration.toMillis();
-        if (snapshot.autoPausedUntilEpochMs().isPresent()
-            && snapshot.autoPausedUntilEpochMs().getAsLong() >= pauseUntil) {
+        OptionalLong pendingPauseUntil = computePendingPauseUntil(record, policy, snapshot);
+        if (pendingPauseUntil.isEmpty()) {
             return new TenantUsageRecordResult(applied, snapshot, false);
         }
+        long pauseUntil = pendingPauseUntil.getAsLong();
+        long pauseTtl = ttlEpochS(record.timestampEpochMs(), record.usageWindowKey(), OptionalLong.of(pauseUntil));
+        String genCondition = pauseGeneration == 0L
+            ? "(attribute_not_exists(" + PAUSE_GENERATION + ") OR " + PAUSE_GENERATION + " = :expectedGen)"
+            : PAUSE_GENERATION + " = :expectedGen";
         try {
             Map<String, AttributeValue> attrs = dynamoClient().updateItem(UpdateItemRequest.builder()
                 .tableName(tableName())
                 .key(summaryKey(record.tenantId(), record.usageWindowKey()))
-                .conditionExpression(CONSECUTIVE_FAILURES + " >= :threshold AND ("
+                .conditionExpression(genCondition + " AND ("
                     + "attribute_not_exists(" + AUTO_PAUSED_UNTIL_EPOCH_MS + ") OR "
                     + AUTO_PAUSED_UNTIL_EPOCH_MS + " < :pauseUntil)")
                 .updateExpression("SET " + AUTO_PAUSED_UNTIL_EPOCH_MS + " = :pauseUntil, "
-                    + UPDATED_AT_EPOCH_MS + " = :now")
+                    + UPDATED_AT_EPOCH_MS + " = :now, "
+                    + TTL_EPOCH_S + " = :ttl")
                 .expressionAttributeValues(Map.of(
-                    ":threshold", avN(threshold),
+                    ":expectedGen", avN(pauseGeneration),
                     ":pauseUntil", avN(pauseUntil),
-                    ":now", avN(record.timestampEpochMs())))
+                    ":now", avN(record.timestampEpochMs()),
+                    ":ttl", avN(pauseTtl)))
                 .returnValues(ReturnValue.ALL_NEW)
                 .build()).attributes();
             return new TenantUsageRecordResult(
@@ -241,33 +348,73 @@ public class DynamoTenantUsageStore implements TenantUsageStore {
         }
     }
 
+    private void ensurePauseTtlFloorBlocking(
+        StepUsageRecord record,
+        TenantUsageSnapshot snapshot,
+        long writtenTtlEpochS
+    ) {
+        if (snapshot.autoPausedUntilEpochMs().isEmpty()) {
+            return;
+        }
+        long activePauseUntil = snapshot.autoPausedUntilEpochMs().getAsLong();
+        long minPauseTtl = ttlEpochS(record.timestampEpochMs(), record.usageWindowKey(), OptionalLong.of(activePauseUntil));
+        if (minPauseTtl <= writtenTtlEpochS) {
+            return;
+        }
+        try {
+            dynamoClient().updateItem(UpdateItemRequest.builder()
+                .tableName(tableName())
+                .key(summaryKey(record.tenantId(), record.usageWindowKey()))
+                .conditionExpression(AUTO_PAUSED_UNTIL_EPOCH_MS + " = :activePause AND ("
+                    + "attribute_not_exists(" + TTL_EPOCH_S + ") OR " + TTL_EPOCH_S + " < :minTtl)")
+                .updateExpression("SET " + TTL_EPOCH_S + " = :minTtl")
+                .expressionAttributeValues(Map.of(
+                    ":activePause", avN(activePauseUntil),
+                    ":minTtl", avN(minPauseTtl)))
+                .build());
+        } catch (ConditionalCheckFailedException ignored) {
+            // Concurrent clear or longer TTL extension already superseded this write.
+        }
+    }
+
     private void clearAutoPauseBlocking(String tenantId, String usageWindowKey, long nowEpochMs) {
         dynamoClient().updateItem(UpdateItemRequest.builder()
             .tableName(tableName())
             .key(summaryKey(tenantId, usageWindowKey))
-            .updateExpression("SET " + CONSECUTIVE_FAILURES + " = :zero, "
+            .updateExpression("ADD " + PAUSE_GENERATION + " :one, " + SUMMARY_REV + " :one "
+                + "SET " + CONSECUTIVE_FAILURES + " = :zero, "
                 + UPDATED_AT_EPOCH_MS + " = :now REMOVE " + AUTO_PAUSED_UNTIL_EPOCH_MS)
             .expressionAttributeValues(Map.of(
+                ":one", avN(1L),
                 ":zero", avN(0L),
                 ":now", avN(nowEpochMs)))
             .build());
     }
 
-    private SummaryUpdateSpec buildSummaryUpdate(StepUsageRecord record) {
-        long ttlEpochS = ttlEpochS(record.timestampEpochMs(), record.usageWindowKey());
+    private SummaryUpdateSpec buildSummaryUpdate(
+        StepUsageRecord record,
+        long ttlEpochS,
+        OptionalLong pauseUntilEpochMs
+    ) {
         Map<String, AttributeValue> values = new HashMap<>();
         values.put(":wall", avN(record.workerWallMs()));
         values.put(":mbMs", avN(record.workerMbMs()));
         values.put(":tr", avN(record.transitions()));
         values.put(":items", avN(record.finishedItemDelta()));
+        values.put(":oneRev", avN(1L));
         values.put(":now", avN(record.timestampEpochMs()));
         values.put(":ttl", avN(ttlEpochS));
 
         String addClause = "ADD " + WORKER_WALL_MS + " :wall, "
             + WORKER_MB_MS + " :mbMs, "
             + TRANSITIONS + " :tr, "
-            + FINISHED_ITEMS + " :items";
+            + FINISHED_ITEMS + " :items, "
+            + SUMMARY_REV + " :oneRev";
         String setClause = " SET " + UPDATED_AT_EPOCH_MS + " = :now, " + TTL_EPOCH_S + " = :ttl";
+        if (pauseUntilEpochMs.isPresent()) {
+            values.put(":pauseUntil", avN(pauseUntilEpochMs.getAsLong()));
+            setClause = setClause + ", " + AUTO_PAUSED_UNTIL_EPOCH_MS + " = :pauseUntil";
+        }
 
         if (record.status().resetsConsecutiveFailureStreak()) {
             values.put(":zero", avN(0L));
@@ -279,7 +426,7 @@ public class DynamoTenantUsageStore implements TenantUsageStore {
         return new SummaryUpdateSpec(addClause + setClause, values);
     }
 
-    private Map<String, AttributeValue> toStepLedgerItem(StepUsageRecord record) {
+    private Map<String, AttributeValue> toStepLedgerItem(StepUsageRecord record, long ttlEpochS) {
         Map<String, AttributeValue> item = new HashMap<>();
         item.put(PK, avS(partitionKey(record.tenantId(), record.usageWindowKey())));
         item.put(SK, avS(STEP_SK_PREFIX + record.idempotencyKey()));
@@ -306,7 +453,7 @@ public class DynamoTenantUsageStore implements TenantUsageStore {
         item.put(FINISHED_ITEMS, avN(record.finishedItemDelta()));
         item.put("usage_window_key", avS(record.usageWindowKey()));
         item.put("timestamp_epoch_ms", avN(record.timestampEpochMs()));
-        item.put(TTL_EPOCH_S, avN(ttlEpochS(record.timestampEpochMs(), record.usageWindowKey())));
+        item.put(TTL_EPOCH_S, avN(ttlEpochS));
         return item;
     }
 
@@ -314,6 +461,12 @@ public class DynamoTenantUsageStore implements TenantUsageStore {
         List<CancellationReason> reasons = canceled.cancellationReasons();
         return reasons != null && !reasons.isEmpty()
             && "ConditionalCheckFailed".equals(reasons.get(0).code());
+    }
+
+    private static boolean isSummaryCasCancellation(TransactionCanceledException canceled) {
+        List<CancellationReason> reasons = canceled.cancellationReasons();
+        return reasons != null && reasons.size() > 1
+            && "ConditionalCheckFailed".equals(reasons.get(1).code());
     }
 
     private static TenantUsageSnapshot fromSummaryItem(
@@ -361,13 +514,16 @@ public class DynamoTenantUsageStore implements TenantUsageStore {
             SK, avS(SUMMARY_SK));
     }
 
-    private long ttlEpochS(long nowEpochMs, String usageWindowKey) {
+    private long ttlEpochS(long nowEpochMs, String usageWindowKey, OptionalLong pauseUntilEpochMs) {
         int ttlDays = budgetsConfig != null
             ? Math.max(1, budgetsConfig.usageTtlDays())
             : 90;
         long configuredExpiry = Instant.ofEpochMilli(nowEpochMs).plus(Duration.ofDays(ttlDays)).getEpochSecond();
         long minWindowExpiry = minimumWindowExpiryEpochS(usageWindowKey);
-        return Math.max(configuredExpiry, minWindowExpiry);
+        long pauseExpiry = pauseUntilEpochMs.isPresent()
+            ? Math.floorDiv(Math.max(0L, pauseUntilEpochMs.getAsLong()) + 999L, 1_000L)
+            : 0L;
+        return Math.max(Math.max(configuredExpiry, minWindowExpiry), pauseExpiry);
     }
 
     private static long minimumWindowExpiryEpochS(String usageWindowKey) {

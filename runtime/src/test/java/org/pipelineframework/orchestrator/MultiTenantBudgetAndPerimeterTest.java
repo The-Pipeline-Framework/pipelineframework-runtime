@@ -394,6 +394,56 @@ class MultiTenantBudgetAndPerimeterTest {
         }
     }
 
+    @Test
+    void localInFlightPermitConcurrencyRemainsAtomicAcrossCounterRemovalAndDuplicateClose() throws Exception {
+        TenantBudgetPolicy concPolicy = TenantBudgetPolicy.builder("t-conc")
+            .maxInFlightTransitions(1)
+            .build();
+        TenantBudgetPolicyProvider provider = (t, s) -> Uni.createFrom().item(concPolicy);
+        InMemoryTenantUsageStore store = new InMemoryTenantUsageStore();
+        CoordinatorStepUsageRecorder recorder =
+            new CoordinatorStepUsageRecorder(null, provider, store, new NoopStepUsageSink(), FIXED_CLOCK);
+        PipelineOrchestratorConfig config = mockOrchestratorConfig(0, false, 65_536);
+        LocalControlPlaneAdmissionPolicy admission =
+            new LocalControlPlaneAdmissionPolicy(config, null, recorder, FIXED_CLOCK, 1_000L);
+
+        ControlPlaneAdmissionRequest req = new ControlPlaneAdmissionRequest(
+            "t-conc", ControlPlaneAdmissionOperation.PROCESS_WORK_ITEM, null, null, "exec-1", "step-0", true);
+        java.util.concurrent.atomic.AtomicInteger concurrentActive = new java.util.concurrent.atomic.AtomicInteger();
+        java.util.concurrent.atomic.AtomicInteger maxObserved = new java.util.concurrent.atomic.AtomicInteger();
+        int threads = 8;
+        int iterations = 150;
+        java.util.concurrent.ExecutorService pool = java.util.concurrent.Executors.newFixedThreadPool(threads);
+        try {
+            java.util.List<java.util.concurrent.Future<?>> futures = new java.util.ArrayList<>();
+            for (int t = 0; t < threads; t++) {
+                futures.add(pool.submit(() -> {
+                    for (int i = 0; i < iterations; i++) {
+                        ControlPlaneTransitionAdmission result = admission.admitTransition(req);
+                        if (result.decision().allowed()) {
+                            int nowActive = concurrentActive.incrementAndGet();
+                            maxObserved.accumulateAndGet(nowActive, Math::max);
+                            Thread.yield();
+                            concurrentActive.decrementAndGet();
+                            result.permit().close();
+                            result.permit().close(); // Duplicate close must be idempotent
+                        }
+                    }
+                }));
+            }
+            for (var f : futures) {
+                f.get(10, java.util.concurrent.TimeUnit.SECONDS);
+            }
+            assertEquals(1, maxObserved.get(), "Concurrency cap of 1 must never be exceeded");
+            assertEquals(0, concurrentActive.get());
+            ControlPlaneTransitionAdmission finalCheck = admission.admitTransition(req);
+            assertTrue(finalCheck.decision().allowed());
+            finalCheck.permit().close();
+        } finally {
+            pool.shutdownNow();
+        }
+    }
+
     private static HttpResponse.ResponseInfo responseInfo(Map<String, List<String>> headers) {
         return new HttpResponse.ResponseInfo() {
             @Override

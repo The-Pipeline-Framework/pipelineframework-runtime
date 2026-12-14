@@ -117,11 +117,11 @@ public final class AwsDurableAsyncTransitionDispatcher {
                 reservation,
                 false,
                 Optional.empty());
-            return dispatchStore.reserveDispatch(record).chain(reserved -> {
+            return dispatchStore.reserveDispatch(record)
+                .onFailure().invoke(() -> releaseReservationIfPresent(reservation))
+                .chain(reserved -> {
                 if (!reserved) {
-                    if (admissionPolicy != null && reservation.isPresent()) {
-                        admissionPolicy.releaseDecoupledDistributedReservation(reservation.get());
-                    }
+                    releaseReservationIfPresent(reservation);
                     return Uni.createFrom().failure(new RemoteTransitionOutcomeUnknownException(
                         "lambda-async",
                         workerFunctionArn,
@@ -166,6 +166,12 @@ public final class AwsDurableAsyncTransitionDispatcher {
                 return Uni.createFrom().item(record);
             });
         });
+    }
+
+    private void releaseReservationIfPresent(Optional<AwaitAdmissionReservation> reservation) {
+        if (admissionPolicy != null && reservation != null && reservation.isPresent()) {
+            admissionPolicy.releaseDecoupledDistributedReservation(reservation.get());
+        }
     }
 
     private static byte[] encodeJson(Object value) {

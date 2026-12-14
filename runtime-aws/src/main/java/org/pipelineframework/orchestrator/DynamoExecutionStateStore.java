@@ -58,7 +58,8 @@ import software.amazon.awssdk.services.dynamodb.model.UpdateItemRequest;
  * DynamoDB-backed async execution state store.
  */
 @ApplicationScoped
-public class DynamoExecutionStateStore implements ExecutionStateStore, NativeExecutionAdmissionStore {
+public class DynamoExecutionStateStore
+    implements ExecutionStateStore, NativeExecutionAdmissionStore, ExecutionTransitionBudgetStore {
     private static final Logger LOG = Logger.getLogger(DynamoExecutionStateStore.class);
     private static final Logger QUEUE_TRACE = Logger.getLogger("org.pipelineframework.diagnostics.queue");
 
@@ -3199,6 +3200,56 @@ public class DynamoExecutionStateStore implements ExecutionStateStore, NativeExe
                 client = builder.build();
             }
             return client;
+        }
+    }
+
+    @Override
+    public Uni<Boolean> tryReserveWaitingExternalTransition(
+        String tenantId,
+        String executionId,
+        int maxTransitions,
+        long nowEpochMs
+    ) {
+        if (maxTransitions <= 0) {
+            return Uni.createFrom().item(Boolean.FALSE);
+        }
+        return blocking(() -> tryReserveWaitingExternalTransitionBlocking(
+            tenantId, executionId, maxTransitions, nowEpochMs));
+    }
+
+    private boolean tryReserveWaitingExternalTransitionBlocking(
+        String tenantId,
+        String executionId,
+        int maxTransitions,
+        long nowEpochMs
+    ) {
+        UpdateItemRequest request = UpdateItemRequest.builder()
+            .tableName(executionTable())
+            .key(executionPrimaryKey(tenantId, executionId))
+            .conditionExpression(
+                "#status = :waitingExternal " +
+                    "AND (attribute_not_exists(#ttl) OR #ttl > :nowSec) " +
+                    "AND (attribute_not_exists(#executedTransitions) OR #executedTransitions < :maxTransitions)")
+            .updateExpression(
+                "SET #executedTransitions = if_not_exists(#executedTransitions, :zero) + :one, #updated = :now")
+            .expressionAttributeNames(Map.of(
+                "#status", STATUS,
+                "#ttl", TTL_EPOCH_S,
+                "#executedTransitions", EXECUTED_TRANSITIONS,
+                "#updated", UPDATED_AT_EPOCH_MS))
+            .expressionAttributeValues(Map.of(
+                ":waitingExternal", avS(ExecutionStatus.WAITING_EXTERNAL.name()),
+                ":nowSec", avN(Instant.ofEpochMilli(nowEpochMs).getEpochSecond()),
+                ":maxTransitions", avN(maxTransitions),
+                ":zero", avN(0),
+                ":one", avN(1),
+                ":now", avN(nowEpochMs)))
+            .build();
+        try {
+            dynamoClient().updateItem(request);
+            return true;
+        } catch (ConditionalCheckFailedException ignored) {
+            return false;
         }
     }
 

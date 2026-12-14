@@ -103,11 +103,18 @@ final class SegmentPerimeterGuard {
   }
 
   Uni<Long> checkOutboundPayloadAsync(ExecutionRecord<Object, Object> record, TransitionCommandEnvelope command) {
+    return checkOutboundPayloadAsync(stepUsageRecorder, record, command);
+  }
+
+  static Uni<Long> checkOutboundPayloadAsync(
+      CoordinatorStepUsageRecorder recorder,
+      ExecutionRecord<Object, Object> record,
+      TransitionCommandEnvelope command) {
     long bytes = command.payload() == null ? 0L : command.payload().getBytes(StandardCharsets.UTF_8).length;
-    if (stepUsageRecorder == null) {
+    if (recorder == null || record == null) {
       return Uni.createFrom().item(bytes);
     }
-    return stepUsageRecorder.effectiveMaxTransitionPayloadBytesAsync(record.tenantId())
+    return recorder.effectiveMaxTransitionPayloadBytesAsync(record.tenantId())
         .map(cap -> {
           if (cap > 0 && bytes > cap) {
             throw new TransitionPayloadTooLargeException("dispatch", bytes, cap);
@@ -119,10 +126,17 @@ final class SegmentPerimeterGuard {
   Uni<TransitionResultEnvelope> checkReturnPayloadAsync(
       ExecutionRecord<Object, Object> record,
       TransitionResultEnvelope result) {
-    if (stepUsageRecorder == null || result == null || result.outcome() != TransitionWorkerOutcome.COMPLETED) {
+    return checkReturnPayloadAsync(stepUsageRecorder, record, result);
+  }
+
+  static Uni<TransitionResultEnvelope> checkReturnPayloadAsync(
+      CoordinatorStepUsageRecorder recorder,
+      ExecutionRecord<Object, Object> record,
+      TransitionResultEnvelope result) {
+    if (recorder == null || record == null || result == null || result.outcome() != TransitionWorkerOutcome.COMPLETED) {
       return Uni.createFrom().item(result);
     }
-    return stepUsageRecorder.effectiveMaxTransitionPayloadBytesAsync(record.tenantId())
+    return recorder.effectiveMaxTransitionPayloadBytesAsync(record.tenantId())
         .map(cap -> {
           if (cap > 0) {
             long responseBytes = estimateResponsePayloadBytes(result);
@@ -253,7 +267,7 @@ final class SegmentPerimeterGuard {
     return StepUsageStatus.FAILED;
   }
 
-  private static long payloadTooLargeBytes(Throwable failure) {
+  static long payloadTooLargeBytes(Throwable failure) {
     Throwable current = failure;
     while (current != null) {
       if (current instanceof TransitionPayloadTooLargeException tooLarge) {

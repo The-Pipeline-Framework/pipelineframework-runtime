@@ -76,51 +76,82 @@ class ExecutionFailureHandler {
     Optional<String> failedCommandId = failedCommandId(failure);
     boolean retryableFailure = perimeterRejectionCode.isEmpty() && classification.retryable();
     int regionalMaxRetries = orchestratorConfig == null ? 0 : orchestratorConfig.maxRetries();
-    Uni<Integer> effectiveMaxRetriesUni = (retryableFailure && stepUsageRecorder != null)
-        ? stepUsageRecorder.effectiveMaxRetriesPerStepAsync(record.tenantId(), regionalMaxRetries)
-        : Uni.createFrom().item(regionalMaxRetries);
-    return effectiveMaxRetriesUni.chain(effectiveMaxRetries -> {
-      boolean retryAllowed = nextAttempt <= effectiveMaxRetries;
-
-      if (retryAllowed && retryableFailure) {
-        long nextDue = now + retryDelayMillis(nextAttempt);
-        LOG.warnf(
-            classifiedFailure,
-            "Scheduling async execution retry execution=%s tenant=%s transition=%s nextAttempt=%d delayMs=%d error=%s",
-            record.executionId(),
-            record.tenantId(),
-            transitionKey,
-            nextAttempt,
-            Math.max(0L, nextDue - now),
-            classifiedFailure.getMessage());
-        return executionStateStore.scheduleRetry(
-                record.tenantId(),
-                record.executionId(),
-                record.version(),
-                nextAttempt,
-                nextDue,
-                transitionKey,
-                classifiedFailure.getClass().getSimpleName(),
-                classifiedFailure.getMessage(),
-                now)
-            .onItem().transformToUni(updated -> {
-              if (updated.isEmpty()) {
-                return Uni.createFrom().voidItem();
-              }
-              Duration delay = Duration.ofMillis(Math.max(0L, nextDue - System.currentTimeMillis()));
-              return workDispatcher.enqueueDelayed(
-                  new ExecutionWorkItem(record.tenantId(), record.executionId()),
-                  delay);
-            });
-      }
-
-      String terminalCode = perimeterRejectionCode.orElseGet(() ->
-          (retryableFailure && effectiveMaxRetries < regionalMaxRetries)
-              ? org.pipelineframework.orchestrator.ControlPlaneRejectionCode.EXECUTION_MAX_RETRIES_EXCEEDED
-              : classifiedFailure.getClass().getSimpleName());
+    if (!retryableFailure || nextAttempt > regionalMaxRetries) {
+      String terminalCode = perimeterRejectionCode.orElseGet(() -> classifiedFailure.getClass().getSimpleName());
       return terminalFailure(record, transitionKey, terminalCode,
           classifiedFailure.getMessage(), failedStepIndex, failedCommandId, retryableFailure,
           executionStateStore, deadLetterPublisher, now);
+    }
+    Uni<Integer> effectiveMaxRetriesUni = stepUsageRecorder != null
+        ? stepUsageRecorder.effectiveMaxRetriesPerStepAsync(record.tenantId(), regionalMaxRetries)
+        : Uni.createFrom().item(regionalMaxRetries);
+    Uni<Integer> stepAttemptCountUni = resolveStepAttemptCountUni(record, nextAttempt);
+    return Uni.combine().all().unis(effectiveMaxRetriesUni, stepAttemptCountUni).asTuple()
+        .chain(tuple -> {
+          int effectiveMaxRetries = tuple.getItem1();
+          int stepAttemptCount = tuple.getItem2();
+          boolean retryAllowed = stepAttemptCount <= effectiveMaxRetries;
+
+          if (retryAllowed) {
+            long nextDue = now + retryDelayMillis(nextAttempt);
+            LOG.warnf(
+                classifiedFailure,
+                "Scheduling async execution retry execution=%s tenant=%s transition=%s nextAttempt=%d stepAttempt=%d delayMs=%d error=%s",
+                record.executionId(),
+                record.tenantId(),
+                transitionKey,
+                nextAttempt,
+                stepAttemptCount,
+                Math.max(0L, nextDue - now),
+                classifiedFailure.getMessage());
+            return executionStateStore.scheduleRetry(
+                    record.tenantId(),
+                    record.executionId(),
+                    record.version(),
+                    nextAttempt,
+                    nextDue,
+                    transitionKey,
+                    classifiedFailure.getClass().getSimpleName(),
+                    classifiedFailure.getMessage(),
+                    now)
+                .onItem().transformToUni(updated -> {
+                  if (updated.isEmpty()) {
+                    return Uni.createFrom().voidItem();
+                  }
+                  Duration delay = Duration.ofMillis(Math.max(0L, nextDue - System.currentTimeMillis()));
+                  return workDispatcher.enqueueDelayed(
+                      new ExecutionWorkItem(record.tenantId(), record.executionId()),
+                      delay);
+                });
+          }
+
+          String terminalCode = effectiveMaxRetries < regionalMaxRetries
+              ? org.pipelineframework.orchestrator.ControlPlaneRejectionCode.EXECUTION_MAX_RETRIES_EXCEEDED
+              : classifiedFailure.getClass().getSimpleName();
+          return terminalFailure(record, transitionKey, terminalCode,
+              classifiedFailure.getMessage(), failedStepIndex, failedCommandId, retryableFailure,
+              executionStateStore, deadLetterPublisher, now);
+        });
+  }
+
+  private Uni<Integer> resolveStepAttemptCountUni(ExecutionRecord<Object, Object> record, int fallbackAttempt) {
+    if (segmentBoundaryLedger == null) {
+      return Uni.createFrom().item(fallbackAttempt);
+    }
+    Uni<Optional<org.pipelineframework.orchestrator.controlplane.ControlPlaneProjection>> projectionUni =
+        segmentBoundaryLedger.loadProjection(record.tenantId(), record.executionId());
+    if (projectionUni == null) {
+      return Uni.createFrom().item(fallbackAttempt);
+    }
+    String segmentId = SegmentBoundaryLedger.segmentId(record);
+    return projectionUni.map(found -> {
+      if (found.isEmpty()) {
+        return fallbackAttempt;
+      }
+      int matching = (int) found.get().attempts().values().stream()
+          .filter(attempt -> segmentId.equals(attempt.segmentId()))
+          .count();
+      return matching > 0 ? matching : fallbackAttempt;
     });
   }
 

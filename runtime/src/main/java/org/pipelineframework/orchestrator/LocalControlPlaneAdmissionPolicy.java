@@ -10,7 +10,6 @@ import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
-import java.util.concurrent.atomic.AtomicInteger;
 
 import jakarta.enterprise.context.ApplicationScoped;
 import jakarta.enterprise.inject.Instance;
@@ -58,7 +57,7 @@ public class LocalControlPlaneAdmissionPolicy implements ControlPlaneAdmissionPo
     private final CoordinatorStepUsageRecorder directStepUsageRecorder;
     private final Clock clock;
     private final long distributedIoTimeoutMs;
-    private final ConcurrentHashMap<String, AtomicInteger> activeTransitionsByTenant = new ConcurrentHashMap<>();
+    private final ConcurrentHashMap<String, Integer> activeTransitionsByTenant = new ConcurrentHashMap<>();
 
     public LocalControlPlaneAdmissionPolicy() {
         this(null, null, null, Clock.systemUTC(), DISTRIBUTED_IO_TIMEOUT_MS);
@@ -208,19 +207,27 @@ public class LocalControlPlaneAdmissionPolicy implements ControlPlaneAdmissionPo
     }
 
     private ControlPlaneTransitionAdmission acquireLocalInFlightPermit(String tenantId, int maxInFlight) {
-        AtomicInteger counter = activeTransitionsByTenant.computeIfAbsent(tenantId, ignored -> new AtomicInteger());
-        while (true) {
-            int current = counter.get();
-            if (current >= maxInFlight) {
-                return ControlPlaneTransitionAdmission.denied(ControlPlaneAdmissionDecision.deny(
-                    ControlPlaneAdmissionDecision.TENANT_TRANSITION_QUOTA_SATURATED,
-                    "Tenant '" + tenantId + "' has reached max in-flight transitions "
-                        + maxInFlight));
+        AtomicBoolean acquired = new AtomicBoolean(false);
+        activeTransitionsByTenant.compute(tenantId, (ignored, current) -> {
+            int active = current == null ? 0 : current;
+            if (active >= maxInFlight) {
+                return current;
             }
-            if (counter.compareAndSet(current, current + 1)) {
-                return ControlPlaneTransitionAdmission.admitted(() -> releasePermit(tenantId));
-            }
+            acquired.set(true);
+            return active + 1;
+        });
+        if (!acquired.get()) {
+            return ControlPlaneTransitionAdmission.denied(ControlPlaneAdmissionDecision.deny(
+                ControlPlaneAdmissionDecision.TENANT_TRANSITION_QUOTA_SATURATED,
+                "Tenant '" + tenantId + "' has reached max in-flight transitions "
+                    + maxInFlight));
         }
+        AtomicBoolean permitReleased = new AtomicBoolean(false);
+        return ControlPlaneTransitionAdmission.admitted(() -> {
+            if (permitReleased.compareAndSet(false, true)) {
+                releasePermit(tenantId);
+            }
+        });
     }
 
     private Uni<ControlPlaneTransitionAdmission> admitDistributedTransitionAsync(
@@ -549,10 +556,7 @@ public class LocalControlPlaneAdmissionPolicy implements ControlPlaneAdmissionPo
     }
 
     private void releasePermit(String tenantId) {
-        activeTransitionsByTenant.computeIfPresent(tenantId, (ignored, activeCounter) -> {
-            int remaining = activeCounter.updateAndGet(value -> Math.max(0, value - 1));
-            return remaining == 0 ? null : activeCounter;
-        });
+        activeTransitionsByTenant.computeIfPresent(tenantId, (ignored, active) -> active <= 1 ? null : active - 1);
     }
 
     private String effectiveTenantId(ControlPlaneAdmissionRequest request) {
