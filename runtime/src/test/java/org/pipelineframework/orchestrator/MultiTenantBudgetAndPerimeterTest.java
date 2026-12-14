@@ -436,9 +436,21 @@ class MultiTenantBudgetAndPerimeterTest {
             }
             assertEquals(1, maxObserved.get(), "Concurrency cap of 1 must never be exceeded");
             assertEquals(0, concurrentActive.get());
-            ControlPlaneTransitionAdmission finalCheck = admission.admitTransition(req);
-            assertTrue(finalCheck.decision().allowed());
-            finalCheck.permit().close();
+            ControlPlaneTransitionAdmission permitA = admission.admitTransition(req);
+            assertTrue(permitA.decision().allowed());
+            permitA.permit().close();
+
+            ControlPlaneTransitionAdmission permitB = admission.admitTransition(req);
+            assertTrue(permitB.decision().allowed());
+            // Stale duplicate close on permitA must not release permitB's active slot
+            permitA.permit().close();
+            ControlPlaneTransitionAdmission deniedC = admission.admitTransition(req);
+            assertFalse(deniedC.decision().allowed());
+            permitB.permit().close();
+
+            ControlPlaneTransitionAdmission allowedC = admission.admitTransition(req);
+            assertTrue(allowedC.decision().allowed());
+            allowedC.permit().close();
         } finally {
             pool.shutdownNow();
         }

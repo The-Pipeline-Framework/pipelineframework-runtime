@@ -32,6 +32,7 @@ public class InMemoryExecutionStateStore
     private final Map<String, Object> initialInputByScopedId = new HashMap<>();
     private final Map<String, NativeExecutionAdmission> admissions = new HashMap<>();
     private final Map<AwaitReleaseKey, AwaitUnitReleaseAcknowledgement> awaitReleaseAcknowledgements = new HashMap<>();
+    private final Map<String, Integer> stepRetriesByScopedId = new HashMap<>();
 
     @Override
     public Uni<Optional<ExecutionAdmissionResult>> inspectExistingAdmission(ExecutionAdmissionIntent intent) {
@@ -400,6 +401,7 @@ public class InMemoryExecutionStateStore
                     current.failedCommandId(), current.redriveTargetCommandId(), current.redriveReason(), current.pagingState(),
                     current.awaitOccurrenceCause(), current.dispatchPin(), current.executedTransitions());
                 executionsByScopedId.put(scopedId, updated);
+                stepRetriesByScopedId.remove(scopedId);
                 return Optional.of(updated);
             }
         });
@@ -440,6 +442,7 @@ public class InMemoryExecutionStateStore
                     Optional.empty(), Optional.empty(), Optional.of(nextPage), current.awaitOccurrenceCause(), current.dispatchPin(),
                     current.executedTransitions());
                 executionsByScopedId.put(scopedId, updated);
+                stepRetriesByScopedId.remove(scopedId);
                 return Optional.of(updated);
             }
         });
@@ -566,6 +569,7 @@ public class InMemoryExecutionStateStore
                     current.awaitOccurrenceCause(), current.dispatchPin(), current.executedTransitions());
                 retainAwaitRelease(current, updated, awaitUnitId, AwaitReleaseDisposition.CONTINUATION_QUEUED, nowEpochMs);
                 executionsByScopedId.put(scopedId, updated);
+                stepRetriesByScopedId.remove(scopedId);
                 return Optional.of(updated);
             }
         });
@@ -625,6 +629,7 @@ public class InMemoryExecutionStateStore
                     current.awaitOccurrenceCause(), current.dispatchPin(), current.executedTransitions());
                 retainAwaitRelease(current, updated, awaitUnitId, AwaitReleaseDisposition.CONTINUATION_QUEUED, nowEpochMs);
                 executionsByScopedId.put(scopedId, updated);
+                stepRetriesByScopedId.remove(scopedId);
                 return Optional.of(updated);
             }
         });
@@ -749,6 +754,7 @@ public class InMemoryExecutionStateStore
                     current.failedCommandId(), current.redriveTargetCommandId(), current.redriveReason(), current.pagingState(),
                     current.awaitOccurrenceCause(), current.dispatchPin(), current.executedTransitions());
                 executionsByScopedId.put(scopedId, updated);
+                stepRetriesByScopedId.merge(scopedId, 1, Integer::sum);
                 return Optional.of(updated);
             }
         });
@@ -939,6 +945,7 @@ public class InMemoryExecutionStateStore
                     retainAwaitRelease(current, updated, current.awaitUnitId(), AwaitReleaseDisposition.TERMINAL_FAILED, nowEpochMs);
                 }
                 executionsByScopedId.put(scopedId, updated);
+                stepRetriesByScopedId.remove(scopedId);
                 return Optional.of(updated);
             }
         });
@@ -1065,6 +1072,7 @@ public class InMemoryExecutionStateStore
                             retainedTarget.orElseThrow()))
                         : current.awaitOccurrenceCause(), current.dispatchPin(), current.executedTransitions());
                 executionsByScopedId.put(scopedId, updated);
+                stepRetriesByScopedId.remove(scopedId);
                 return Optional.of(updated);
             }
         });
@@ -1270,6 +1278,16 @@ public class InMemoryExecutionStateStore
                     current.executedTransitions() + 1);
                 executionsByScopedId.put(scopedId, updated);
                 return Boolean.TRUE;
+            }
+        });
+    }
+
+    @Override
+    public Uni<Integer> nextStepRetryAttempt(String tenantId, String executionId) {
+        return Uni.createFrom().item(() -> {
+            synchronized (lock) {
+                String scopedId = scopedExecutionId(tenantId, executionId);
+                return stepRetriesByScopedId.getOrDefault(scopedId, 0) + 1;
             }
         });
     }

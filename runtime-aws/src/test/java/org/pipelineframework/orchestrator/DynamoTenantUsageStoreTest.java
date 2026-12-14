@@ -149,6 +149,7 @@ class DynamoTenantUsageStoreTest {
         assertTrue(pauseReq.conditionExpression().contains(DynamoTenantUsageStore.PAUSE_GENERATION));
         assertFalse(pauseReq.conditionExpression().contains("consecutive_failures >="));
         assertTrue(pauseReq.updateExpression().contains(DynamoTenantUsageStore.TTL_EPOCH_S));
+        assertTrue(pauseReq.updateExpression().contains(DynamoTenantUsageStore.SUMMARY_REV));
     }
 
     @Test

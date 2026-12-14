@@ -145,8 +145,9 @@ class MultiTenantFailureAndItemContinuationTest {
         .await().indefinitely().orElseThrow();
     assertEquals(1, step2Running.attempt()); // Execution-wide attempt preserved across await
 
-    ledger.recordSegmentAttemptStarted(step2Running, step2Running.executionId() + ":2:1", now + 2)
-        .await().indefinitely();
+    // Verify step-local retry allowance still enforces limit cleanly even with no SegmentBoundaryLedger facts
+    ledger = new SegmentBoundaryLedger(new InMemoryControlPlaneJournal());
+    handler.segmentBoundaryLedger = ledger;
 
     WorkDispatcher workDispatcher = mock(WorkDispatcher.class);
     when(workDispatcher.enqueueDelayed(any(), any())).thenReturn(Uni.createFrom().voidItem());
@@ -163,11 +164,9 @@ class MultiTenantFailureAndItemContinuationTest {
     assertEquals(ExecutionStatus.WAIT_RETRY, afterRetry.status());
     assertEquals(2, afterRetry.attempt());
 
-    // Record step 2's second attempt in SegmentBoundaryLedger -> second failure exceeds maxRetriesPerStep=1
+    // Record step 2's second attempt -> second failure exceeds maxRetriesPerStep=1 without relying on journal
     var step2Attempt2 = stateStore.claimLease("tenant-1", afterRetry.executionId(), "w1", afterRetry.nextDueEpochMs(), 5_000L)
         .await().indefinitely().orElseThrow();
-    ledger.recordSegmentAttemptStarted(step2Attempt2, step2Attempt2.executionId() + ":2:2", afterRetry.nextDueEpochMs())
-        .await().indefinitely();
     handler.handleExecutionFailure(
             step2Attempt2, step2Attempt2.executionId() + ":2:2", new RuntimeException("step2-err2"),
             stateStore, workDispatcher, dlq)
@@ -407,6 +406,55 @@ class MultiTenantFailureAndItemContinuationTest {
         null, null, false, false, null));
     assertThrows(TransitionPayloadTooLargeException.class,
         () -> SegmentPerimeterGuard.checkReturnPayloadAsync(recorder, rec, oversizedRet).await().indefinitely());
+
+    Object unserializable = new Object() {
+      @SuppressWarnings("unused")
+      public String getBoom() {
+        throw new IllegalStateException("unserializable");
+      }
+
+      @Override
+      public String toString() {
+        return "short";
+      }
+    };
+    TransitionResultEnvelope unserializableRet = TransitionResultEnvelope.completedInProcess(List.of(unserializable));
+    assertThrows(TransitionPayloadTooLargeException.class,
+        () -> SegmentPerimeterGuard.checkReturnPayloadWithCap(unserializableRet, 64));
+  }
+
+  @Test
+  void failedTenantPolicyLookupSettlesExecutionDurablyWithoutRerunningWorker() {
+    PipelineOrchestratorConfig config = mock(PipelineOrchestratorConfig.class);
+    when(config.maxRetries()).thenReturn(3);
+    CoordinatorStepUsageRecorder failingRecorder = mock(CoordinatorStepUsageRecorder.class);
+    when(failingRecorder.effectiveMaxRetriesPerStepAsync(anyString(), anyInt()))
+        .thenReturn(Uni.createFrom().failure(new IllegalStateException("policy store offline")));
+
+    ExecutionFailureHandler handler = new ExecutionFailureHandler();
+    handler.orchestratorConfig = config;
+    handler.stepUsageRecorder = failingRecorder;
+
+    InMemoryExecutionStateStore stateStore = new InMemoryExecutionStateStore();
+    long now = System.currentTimeMillis();
+    var created = stateStore.createOrGetExecution(
+        new ExecutionCreateCommand("tenant-1", "k-pol-err", "in", ExecutionResultShape.SINGLE, now, now / 1000L + 3600L))
+        .await().indefinitely().record();
+    var running = stateStore.claimLease("tenant-1", created.executionId(), "w1", now, 5_000L)
+        .await().indefinitely().orElseThrow();
+
+    WorkDispatcher workDispatcher = mock(WorkDispatcher.class);
+    DeadLetterPublisher dlq = mock(DeadLetterPublisher.class);
+    when(dlq.publish(any())).thenReturn(Uni.createFrom().voidItem());
+
+    handler.handleExecutionFailure(running, "tk-pol-err", new RuntimeException("transient"), stateStore, workDispatcher, dlq)
+        .await().indefinitely();
+
+    ExecutionRecord<Object, Object> settled = stateStore.getExecution("tenant-1", running.executionId())
+        .await().indefinitely().orElseThrow();
+    assertEquals(ExecutionStatus.FAILED, settled.status());
+    assertEquals("TENANT_POLICY_UNAVAILABLE", settled.errorCode());
+    verify(workDispatcher, never()).enqueueDelayed(any(), any());
   }
 
   private static TransitionWorkerExecutor workerExecutor(int maxInFlight) {

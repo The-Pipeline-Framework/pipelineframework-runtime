@@ -160,6 +160,12 @@ public final class AwsDurableAsyncWorkerTransitionHandler {
     ) {
         byte[] body = encodeJson(callback);
         for (int attempt = 1; attempt <= CALLBACK_MAX_ATTEMPTS; attempt++) {
+            long remainingMs = deadlineEpochMs - System.currentTimeMillis();
+            if (remainingMs <= 0L) {
+                throw new IllegalStateException("Async transition dispatch " + callback.dispatchId()
+                    + " expired before delivering signed async transition callback");
+            }
+            long requestTimeoutMs = Math.min(15_000L, remainingMs);
             String timestamp = Instant.now().toString();
             String nonce = UUID.randomUUID().toString();
             String signature = TransitionWorkerSignature.sign(
@@ -170,7 +176,7 @@ public final class AwsDurableAsyncWorkerTransitionHandler {
                 nonce,
                 body);
             HttpRequest.Builder builder = HttpRequest.newBuilder(URI.create(callbackUrl))
-                .timeout(Duration.ofSeconds(15))
+                .timeout(Duration.ofMillis(requestTimeoutMs))
                 .header("Content-Type", "application/json")
                 .header("Accept", "application/json")
                 .header(TransitionWorkerSignature.TIMESTAMP_HEADER, timestamp)

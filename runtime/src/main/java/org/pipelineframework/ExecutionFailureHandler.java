@@ -85,7 +85,7 @@ class ExecutionFailureHandler {
     Uni<Integer> effectiveMaxRetriesUni = stepUsageRecorder != null
         ? stepUsageRecorder.effectiveMaxRetriesPerStepAsync(record.tenantId(), regionalMaxRetries)
         : Uni.createFrom().item(regionalMaxRetries);
-    Uni<Integer> stepAttemptCountUni = resolveStepAttemptCountUni(record, nextAttempt);
+    Uni<Integer> stepAttemptCountUni = resolveStepAttemptCountUni(record, executionStateStore, nextAttempt);
     return Uni.combine().all().unis(effectiveMaxRetriesUni, stepAttemptCountUni).asTuple()
         .chain(tuple -> {
           int effectiveMaxRetries = tuple.getItem1();
@@ -131,28 +131,38 @@ class ExecutionFailureHandler {
           return terminalFailure(record, transitionKey, terminalCode,
               classifiedFailure.getMessage(), failedStepIndex, failedCommandId, retryableFailure,
               executionStateStore, deadLetterPublisher, now);
+        })
+        .onFailure().recoverWithUni(policyOrRetryFailure -> {
+          LOG.warnf(
+              policyOrRetryFailure,
+              "Failed resolving tenant retry limit for execution=%s tenant=%s; settling terminal failure without re-running worker",
+              record.executionId(),
+              record.tenantId());
+          return terminalFailure(
+              record,
+              transitionKey,
+              "TENANT_POLICY_UNAVAILABLE",
+              classifiedFailure.getMessage(),
+              failedStepIndex,
+              failedCommandId,
+              false,
+              executionStateStore,
+              deadLetterPublisher,
+              now);
         });
   }
 
-  private Uni<Integer> resolveStepAttemptCountUni(ExecutionRecord<Object, Object> record, int fallbackAttempt) {
-    if (segmentBoundaryLedger == null) {
-      return Uni.createFrom().item(fallbackAttempt);
-    }
-    Uni<Optional<org.pipelineframework.orchestrator.controlplane.ControlPlaneProjection>> projectionUni =
-        segmentBoundaryLedger.loadProjection(record.tenantId(), record.executionId());
-    if (projectionUni == null) {
-      return Uni.createFrom().item(fallbackAttempt);
-    }
-    String segmentId = SegmentBoundaryLedger.segmentId(record);
-    return projectionUni.map(found -> {
-      if (found.isEmpty()) {
-        return fallbackAttempt;
+  private Uni<Integer> resolveStepAttemptCountUni(
+      ExecutionRecord<Object, Object> record,
+      ExecutionStateStore executionStateStore,
+      int fallbackAttempt) {
+    if (executionStateStore instanceof org.pipelineframework.orchestrator.ExecutionTransitionBudgetStore retryStore) {
+      Uni<Integer> attemptUni = retryStore.nextStepRetryAttempt(record.tenantId(), record.executionId());
+      if (attemptUni != null) {
+        return attemptUni;
       }
-      int matching = (int) found.get().attempts().values().stream()
-          .filter(attempt -> segmentId.equals(attempt.segmentId()))
-          .count();
-      return matching > 0 ? matching : fallbackAttempt;
-    });
+    }
+    return Uni.createFrom().item(fallbackAttempt);
   }
 
   private static Optional<String> perimeterRejectionCode(Throwable failure) {

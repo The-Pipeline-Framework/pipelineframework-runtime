@@ -106,6 +106,33 @@ final class SegmentPerimeterGuard {
     return checkOutboundPayloadAsync(stepUsageRecorder, record, command);
   }
 
+  static Uni<Integer> resolveMaxTransitionPayloadBytesAsync(
+      CoordinatorStepUsageRecorder recorder,
+      ExecutionRecord<Object, Object> record) {
+    if (recorder == null || record == null) {
+      return Uni.createFrom().item(0);
+    }
+    return recorder.effectiveMaxTransitionPayloadBytesAsync(record.tenantId());
+  }
+
+  static long checkOutboundPayloadWithCap(TransitionCommandEnvelope command, int cap) {
+    long bytes = command.payload() == null ? 0L : command.payload().getBytes(StandardCharsets.UTF_8).length;
+    if (cap > 0 && bytes > cap) {
+      throw new TransitionPayloadTooLargeException("dispatch", bytes, cap);
+    }
+    return bytes;
+  }
+
+  static TransitionResultEnvelope checkReturnPayloadWithCap(TransitionResultEnvelope result, int cap) {
+    if (cap > 0 && result != null && result.outcome() == TransitionWorkerOutcome.COMPLETED) {
+      long responseBytes = measureResponsePayloadBytesStrict(result, cap);
+      if (responseBytes > cap) {
+        throw new TransitionPayloadTooLargeException("step-return", responseBytes, cap);
+      }
+    }
+    return result;
+  }
+
   static Uni<Long> checkOutboundPayloadAsync(
       CoordinatorStepUsageRecorder recorder,
       ExecutionRecord<Object, Object> record,
@@ -137,15 +164,7 @@ final class SegmentPerimeterGuard {
       return Uni.createFrom().item(result);
     }
     return recorder.effectiveMaxTransitionPayloadBytesAsync(record.tenantId())
-        .map(cap -> {
-          if (cap > 0) {
-            long responseBytes = estimateResponsePayloadBytes(result);
-            if (responseBytes > cap) {
-              throw new TransitionPayloadTooLargeException("step-return", responseBytes, cap);
-            }
-          }
-          return result;
-        });
+        .map(cap -> checkReturnPayloadWithCap(result, cap));
   }
 
   Uni<Void> recordResult(
@@ -267,15 +286,21 @@ final class SegmentPerimeterGuard {
     return StepUsageStatus.FAILED;
   }
 
-  static long payloadTooLargeBytes(Throwable failure) {
+  static Optional<TransitionPayloadTooLargeException> payloadTooLargeException(Throwable failure) {
     Throwable current = failure;
     while (current != null) {
       if (current instanceof TransitionPayloadTooLargeException tooLarge) {
-        return tooLarge.actualBytes();
+        return Optional.of(tooLarge);
       }
       current = current.getCause();
     }
-    return 0L;
+    return Optional.empty();
+  }
+
+  static long payloadTooLargeBytes(Throwable failure) {
+    return payloadTooLargeException(failure)
+        .map(TransitionPayloadTooLargeException::actualBytes)
+        .orElse(0L);
   }
 
   private static long finishedItemDelta(ClaimedSegment segment, TransitionResultEnvelope result) {
@@ -317,6 +342,32 @@ final class SegmentPerimeterGuard {
       count++;
     }
     return count;
+  }
+
+  private static long measureResponsePayloadBytesStrict(TransitionResultEnvelope result, int cap) {
+    if (result == null) {
+      return 0L;
+    }
+    if (result.outputPayloads() != null && !result.outputPayloads().isEmpty()) {
+      long total = 0L;
+      for (SerializedTransitionPayload item : result.outputPayloads()) {
+        if (item != null && item.payload() != null) {
+          total += item.payload().getBytes(StandardCharsets.UTF_8).length;
+        }
+      }
+      return total;
+    }
+    List<?> decoded = result.coordinatorOutputItems();
+    if (decoded == null || decoded.isEmpty()) {
+      return 0L;
+    }
+    try {
+      return PipelineJson.mapper().writeValueAsBytes(decoded).length;
+    } catch (RuntimeException unserializable) {
+      var tooLarge = new TransitionPayloadTooLargeException("step-return", cap + 1L, cap);
+      tooLarge.initCause(unserializable);
+      throw tooLarge;
+    }
   }
 
   private static long estimateResponsePayloadBytes(TransitionResultEnvelope result) {

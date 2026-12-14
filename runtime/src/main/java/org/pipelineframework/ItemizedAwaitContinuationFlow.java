@@ -1,9 +1,11 @@
 package org.pipelineframework;
 
+import java.time.Duration;
 import java.util.List;
 import java.util.ArrayList;
 import java.util.Optional;
 import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicReference;
 import java.util.function.Consumer;
 import java.util.function.Supplier;
@@ -503,54 +505,75 @@ class ItemizedAwaitContinuationFlow {
         }
         tenantPermitRef.set(tenantAdmission.permit());
         long startNanos = System.nanoTime();
-        Uni<Integer> maxAttemptsUni = stepUsageRecorder == null
-            ? Uni.createFrom().item(MAX_ATTEMPTS)
-            : stepUsageRecorder.effectiveMaxRetriesPerStepAsync(record.tenantId(), MAX_ATTEMPTS - 1)
-                .map(retries -> Math.max(1, Math.min(MAX_ATTEMPTS, retries + 1)));
-        Uni<java.util.OptionalInt> maxStepsUni = stepUsageRecorder == null
-            ? Uni.createFrom().item(java.util.OptionalInt.empty())
-            : stepUsageRecorder.effectiveMaxStepsPerExecutionAsync(record.tenantId());
-        return Uni.combine().all().unis(maxAttemptsUni, maxStepsUni).asTuple().chain(limits -> {
-          int effectiveMaxAttempts = limits.getItem1();
-          java.util.OptionalInt maxSteps = limits.getItem2();
-          Uni<Optional<AwaitItemContinuationResult>> stepGate = reserveParentTransitionIfBounded(
-              parent, maxSteps, command);
-          Uni<AwaitItemContinuationResult> continuation = stepGate.chain(earlyResult -> {
-            if (earlyResult.isPresent()) {
-              return Uni.createFrom().item(earlyResult.orElseThrow());
-            }
-            return itemContinuationHandler.continueAwaitItem(
-                    record, unit, record.stepIndex() + 1, Optional.of(parent), command.nowEpochMs())
-                .chain(() -> recordItemStepUsage(
-                    parent, record, unit, command, startNanos,
-                    org.pipelineframework.orchestrator.StepUsageStatus.COMPLETED, 0L))
-                .replaceWith(AwaitItemContinuationResult.completed(command));
-          });
-          Uni<AwaitItemContinuationResult> bounded = tenantAdmission.permit().maxActiveDuration()
-              .map(limit -> continuation.ifNoItem().after(limit).failWith(() -> new IllegalStateException(
-                  "Await item continuation exceeded distributed admission lease limit " + limit
-                      + " for execution " + record.executionId())))
-              .orElse(continuation);
-          return bounded.onFailure().recoverWithUni(failure -> {
-            boolean nonRetryable = failure instanceof org.pipelineframework.orchestrator.TransitionPayloadTooLargeException
-                || failure instanceof org.pipelineframework.orchestrator.ControlPlaneAdmissionException;
-            org.pipelineframework.orchestrator.StepUsageStatus failStatus = itemFailureStatus(failure);
-            long responsePayloadBytes = SegmentPerimeterGuard.payloadTooLargeBytes(failure);
-            Uni<Void> recordUsage = executionStateStore.getExecution(record.tenantId(), record.executionId())
-                .onFailure().recoverWithItem(Optional.empty())
-                .chain(parentOpt -> parentOpt.or(() -> Optional.of(parent))
-                    .map(p -> recordItemStepUsage(p, record, unit, command, startNanos, failStatus, responsePayloadBytes))
-                    .orElseGet(() -> Uni.createFrom().voidItem()))
-                .onFailure().recoverWithItem((Void) null);
-            return recordUsage.chain(() -> (!nonRetryable && command.attempt() < effectiveMaxAttempts)
-                ? Uni.createFrom().item(AwaitItemContinuationResult.retry(
-                    command, command.nowEpochMs() + retryDelayMs(command.attempt()), failure))
-                : failParentAfterContinuationError(
-                    new AwaitContinuationPlan.FailParent(record, failure, command.attempt()),
-                    command.nowEpochMs())
-                    .replaceWith(AwaitItemContinuationResult.terminalFailure(command, failure)));
+        AtomicInteger effectiveMaxAttemptsRef = new AtomicInteger(MAX_ATTEMPTS);
+        Uni<AwaitItemContinuationResult> executeContinuation = Uni.createFrom().deferred(() -> {
+          Uni<Integer> maxAttemptsUni = stepUsageRecorder == null
+              ? Uni.createFrom().item(MAX_ATTEMPTS)
+              : stepUsageRecorder.effectiveMaxRetriesPerStepAsync(record.tenantId(), MAX_ATTEMPTS - 1)
+                  .map(retries -> Math.max(1, Math.min(MAX_ATTEMPTS, retries + 1)));
+          Uni<java.util.OptionalInt> maxStepsUni = stepUsageRecorder == null
+              ? Uni.createFrom().item(java.util.OptionalInt.empty())
+              : stepUsageRecorder.effectiveMaxStepsPerExecutionAsync(record.tenantId());
+          return Uni.combine().all().unis(maxAttemptsUni, maxStepsUni).asTuple().chain(limits -> {
+            int effectiveMaxAttempts = limits.getItem1();
+            effectiveMaxAttemptsRef.set(effectiveMaxAttempts);
+            java.util.OptionalInt maxSteps = limits.getItem2();
+            return reserveParentTransitionIfBounded(parent, maxSteps, command).chain(earlyResult -> {
+              if (earlyResult.isPresent()) {
+                return Uni.createFrom().item(earlyResult.orElseThrow());
+              }
+              return itemContinuationHandler.continueAwaitItem(
+                      record, unit, record.stepIndex() + 1, Optional.of(parent), command.nowEpochMs())
+                  .replaceWith(AwaitItemContinuationResult.completed(command));
+            });
           });
         });
+        Uni<AwaitItemContinuationResult> boundedWork = tenantAdmission.permit().maxActiveDuration()
+            .map(limit -> executeContinuation.ifNoItem().after(limit).failWith(() -> new IllegalStateException(
+                "Await item continuation exceeded distributed admission lease limit " + limit
+                    + " for execution " + record.executionId())))
+            .orElse(executeContinuation);
+        return boundedWork
+            .chain(result -> {
+              if (!result.successful()) {
+                return Uni.createFrom().item(result);
+              }
+              return recordItemStepUsage(
+                      parent, record, unit, command, startNanos,
+                      org.pipelineframework.orchestrator.StepUsageStatus.COMPLETED, 0L, 0L)
+                  .ifNoItem().after(Duration.ofSeconds(5)).recoverWithItem((Void) null)
+                  .replaceWith(result);
+            })
+            .onFailure().recoverWithUni(failure -> {
+              boolean nonRetryable = failure instanceof org.pipelineframework.orchestrator.TransitionPayloadTooLargeException
+                  || failure instanceof org.pipelineframework.orchestrator.ControlPlaneAdmissionException;
+              org.pipelineframework.orchestrator.StepUsageStatus failStatus = itemFailureStatus(failure);
+              var tooLarge = SegmentPerimeterGuard.payloadTooLargeException(failure);
+              long requestPayloadBytes = tooLarge
+                  .filter(ex -> "dispatch".equals(ex.boundary()))
+                  .map(org.pipelineframework.orchestrator.TransitionPayloadTooLargeException::actualBytes)
+                  .orElse(0L);
+              long responsePayloadBytes = tooLarge
+                  .filter(ex -> !"dispatch".equals(ex.boundary()))
+                  .map(org.pipelineframework.orchestrator.TransitionPayloadTooLargeException::actualBytes)
+                  .orElse(0L);
+              Uni<Void> recordUsage = executionStateStore.getExecution(record.tenantId(), record.executionId())
+                  .onFailure().recoverWithItem(Optional.empty())
+                  .chain(parentOpt -> parentOpt.or(() -> Optional.of(parent))
+                      .map(p -> recordItemStepUsage(
+                          p, record, unit, command, startNanos, failStatus, requestPayloadBytes, responsePayloadBytes))
+                      .orElseGet(() -> Uni.createFrom().voidItem()))
+                  .ifNoItem().after(Duration.ofSeconds(5)).recoverWithItem((Void) null)
+                  .onFailure().recoverWithItem((Void) null);
+              int effectiveMaxAttempts = effectiveMaxAttemptsRef.get();
+              return recordUsage.chain(() -> (!nonRetryable && command.attempt() < effectiveMaxAttempts)
+                  ? Uni.createFrom().item(AwaitItemContinuationResult.retry(
+                      command, command.nowEpochMs() + retryDelayMs(command.attempt()), failure))
+                  : failParentAfterContinuationError(
+                      new AwaitContinuationPlan.FailParent(record, failure, command.attempt()),
+                      command.nowEpochMs())
+                      .replaceWith(AwaitItemContinuationResult.terminalFailure(command, failure)));
+            });
       });
     }).onTermination().invoke(() -> {
       permit.close();
@@ -624,6 +647,7 @@ class ItemizedAwaitContinuationFlow {
       AwaitItemContinuationCommand command,
       long startNanos,
       org.pipelineframework.orchestrator.StepUsageStatus status,
+      long requestPayloadBytes,
       long responsePayloadBytes) {
     if (stepUsageRecorder == null) {
       return Uni.createFrom().voidItem();
@@ -645,7 +669,7 @@ class ItemizedAwaitContinuationFlow {
         1,
         wallMs,
         java.util.OptionalInt.empty(),
-        0L,
+        requestPayloadBytes,
         responsePayloadBytes,
         status,
         0L,

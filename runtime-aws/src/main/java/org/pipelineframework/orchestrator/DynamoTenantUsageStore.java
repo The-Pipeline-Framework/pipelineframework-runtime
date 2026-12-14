@@ -326,10 +326,12 @@ public class DynamoTenantUsageStore implements TenantUsageStore {
                 .conditionExpression(genCondition + " AND ("
                     + "attribute_not_exists(" + AUTO_PAUSED_UNTIL_EPOCH_MS + ") OR "
                     + AUTO_PAUSED_UNTIL_EPOCH_MS + " < :pauseUntil)")
-                .updateExpression("SET " + AUTO_PAUSED_UNTIL_EPOCH_MS + " = :pauseUntil, "
+                .updateExpression("ADD " + SUMMARY_REV + " :oneRev "
+                    + "SET " + AUTO_PAUSED_UNTIL_EPOCH_MS + " = :pauseUntil, "
                     + UPDATED_AT_EPOCH_MS + " = :now, "
                     + TTL_EPOCH_S + " = :ttl")
                 .expressionAttributeValues(Map.of(
+                    ":oneRev", avN(1L),
                     ":expectedGen", avN(pauseGeneration),
                     ":pauseUntil", avN(pauseUntil),
                     ":now", avN(record.timestampEpochMs()),

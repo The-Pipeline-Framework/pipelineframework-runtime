@@ -24,4 +24,14 @@ public interface ExecutionTransitionBudgetStore {
         String executionId,
         int maxTransitions,
         long nowEpochMs);
+
+    /**
+     * Returns the 1-based retry attempt count for the current step of an execution, scoped to the
+     * active step and reset when advancing across steps or Await boundaries.
+     *
+     * @param tenantId tenant identifier
+     * @param executionId execution identifier
+     * @return 1-based step-local retry attempt count ({@code 1} before the first retry on the step)
+     */
+    Uni<Integer> nextStepRetryAttempt(String tenantId, String executionId);
 }

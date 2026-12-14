@@ -392,9 +392,15 @@ public class PipelineExecutionService implements PipelineTransitionWorker {
             transitionKey,
             payloadCodec().encode(continuationInput));
         var recorder = queueAsyncCoordinator == null ? null : queueAsyncCoordinator.stepUsageRecorder();
-        return SegmentPerimeterGuard.checkOutboundPayloadAsync(recorder, parentRecord, envelope)
-            .chain(() -> transitionWorkerExecutor().execute(selectedWorker, envelope))
-            .chain(result -> SegmentPerimeterGuard.checkReturnPayloadAsync(recorder, parentRecord, result))
+        return SegmentPerimeterGuard.resolveMaxTransitionPayloadBytesAsync(recorder, parentRecord)
+            .chain(payloadCap -> {
+              SegmentPerimeterGuard.checkOutboundPayloadWithCap(envelope, payloadCap);
+              return transitionWorkerExecutor().execute(selectedWorker, envelope)
+                  .chain(result -> {
+                    SegmentPerimeterGuard.checkReturnPayloadWithCap(result, payloadCap);
+                    return Uni.createFrom().item(result);
+                  });
+            })
             .onItem().transformToUni(result -> {
               if (result.outcome() != TransitionWorkerOutcome.COMPLETED) {
                 return Uni.createFrom().failure(new IllegalStateException(

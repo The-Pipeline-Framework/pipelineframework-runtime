@@ -75,6 +75,7 @@ public class DynamoExecutionStateStore
     private static final String VERSION = "version";
     private static final String CURRENT_STEP_INDEX = "current_step_index";
     private static final String ATTEMPT = "attempt";
+    private static final String STEP_RETRIES = "step_retries";
     private static final String EXECUTED_TRANSITIONS = "executed_transitions";
     private static final String LEASE_OWNER = "lease_owner";
     private static final String LEASE_EXPIRES_EPOCH_MS = "lease_expires_epoch_ms";
@@ -1122,6 +1123,7 @@ public class DynamoExecutionStateStore
             Map.entry("#version", VERSION),
             Map.entry("#step", CURRENT_STEP_INDEX),
             Map.entry("#attempt", ATTEMPT),
+            Map.entry("#stepRetries", STEP_RETRIES),
             Map.entry("#transition", LAST_TRANSITION_KEY),
             Map.entry("#pageIndex", PAGE_INDEX),
             Map.entry("#pageIdentity", PAGE_SOURCE_IDENTITY),
@@ -1168,7 +1170,7 @@ public class DynamoExecutionStateStore
             .conditionExpression("#version = :expected AND #status = :running AND #pageIndex = :previousPageIndex "
                 + "AND (attribute_not_exists(#ttl) OR #ttl > :nowSec)")
             .updateExpression("SET #status = :queued, #version = #version + :one, "
-                + "#step = :zero, #attempt = :zero, #transition = :transition, "
+                + "#step = :zero, #attempt = :zero, #stepRetries = :zero, #transition = :transition, "
                 + "#pageIndex = :pageIndex, #pageIdentity = :pageIdentity, "
                 + "#pageCheckpoint = :pageCheckpoint, #pageMax = :pageMax, "
                 + "#leaseExpires = :zero, #nextDue = :now, #updated = :now, "
@@ -1313,6 +1315,7 @@ public class DynamoExecutionStateStore
             Map.entry("#status", STATUS),
             Map.entry("#version", VERSION),
             Map.entry("#step", CURRENT_STEP_INDEX),
+            Map.entry("#stepRetries", STEP_RETRIES),
             Map.entry("#nextDue", NEXT_DUE_EPOCH_MS),
             Map.entry("#transition", LAST_TRANSITION_KEY),
             Map.entry("#awaitUnit", AWAIT_UNIT_ID),
@@ -1408,6 +1411,7 @@ public class DynamoExecutionStateStore
             Map.entry("#status", STATUS),
             Map.entry("#version", VERSION),
             Map.entry("#step", CURRENT_STEP_INDEX),
+            Map.entry("#stepRetries", STEP_RETRIES),
             Map.entry("#nextDue", NEXT_DUE_EPOCH_MS),
             Map.entry("#awaitUnit", AWAIT_UNIT_ID),
             Map.entry("#result", RESULT_PAYLOAD_JSON),
@@ -1437,7 +1441,7 @@ public class DynamoExecutionStateStore
                     "AND (attribute_not_exists(#awaitUnit) OR #awaitUnit = :awaitUnit) " +
                     "AND (attribute_not_exists(#ttl) OR #ttl > :nowSec)")
             .updateExpression(
-                "SET #status = :queued, #version = #version + :one, #step = :step, #nextDue = :now, " +
+                "SET #status = :queued, #version = #version + :one, #step = :step, #stepRetries = :zero, #nextDue = :now, " +
                     "#awaitUnit = :awaitUnit, #leaseExpires = :zero, #updated = :now " +
                     "REMOVE #result, #resultReference, #errorCode, #errorMessage, #leaseOwner, #redriveIntent")
             .expressionAttributeNames(names)
@@ -1460,6 +1464,7 @@ public class DynamoExecutionStateStore
             Map.entry("#status", STATUS),
             Map.entry("#version", VERSION),
             Map.entry("#step", CURRENT_STEP_INDEX),
+            Map.entry("#stepRetries", STEP_RETRIES),
             Map.entry("#nextDue", NEXT_DUE_EPOCH_MS),
             Map.entry("#awaitUnit", AWAIT_UNIT_ID),
             Map.entry("#inputPayload", INPUT_PAYLOAD_JSON),
@@ -1526,13 +1531,13 @@ public class DynamoExecutionStateStore
                 "#status = :waitingExternal AND #awaitUnit = :awaitUnit " +
                     "AND (attribute_not_exists(#ttl) OR #ttl > :nowSec)")
             .updateExpression(storedInput.inlinePayload().isPresent()
-                ? "SET #status = :queued, #version = #version + :one, #step = :step, #nextDue = :now, " +
+                ? "SET #status = :queued, #version = #version + :one, #step = :step, #stepRetries = :zero, #nextDue = :now, " +
                     "#inputPayload = :inputPayload, #inputShape = :inputShape, "
                     + "#inputPayloadTypeId = :inputPayloadTypeId, "
                     + "#inputPayloadEncoding = :inputPayloadEncoding, "
                     + "#leaseExpires = :zero, #updated = :now "
                     + "REMOVE #inputPayloadReference, #inputPayloadDigest, #result, #resultReference, #errorCode, #errorMessage, #leaseOwner, #awaitUnit"
-                : "SET #status = :queued, #version = #version + :one, #step = :step, #nextDue = :now, " +
+                : "SET #status = :queued, #version = #version + :one, #step = :step, #stepRetries = :zero, #nextDue = :now, " +
                     "#inputPayloadReference = :inputPayloadReference, #inputPayloadDigest = :inputPayloadDigest, #inputShape = :inputShape, "
                     + "#inputPayloadTypeId = :inputPayloadTypeId, "
                     + "#inputPayloadEncoding = :inputPayloadEncoding, "
@@ -1561,6 +1566,7 @@ public class DynamoExecutionStateStore
             Map.entry("#status", STATUS),
             Map.entry("#version", VERSION),
             Map.entry("#attempt", ATTEMPT),
+            Map.entry("#stepRetries", STEP_RETRIES),
             Map.entry("#nextDue", NEXT_DUE_EPOCH_MS),
             Map.entry("#transition", LAST_TRANSITION_KEY),
             Map.entry("#errorCode", ERROR_CODE),
@@ -1590,7 +1596,8 @@ public class DynamoExecutionStateStore
             .key(executionPrimaryKey(tenantId, executionId))
             .conditionExpression("#version = :expected AND (attribute_not_exists(#ttl) OR #ttl > :nowSec)")
             .updateExpression(
-                "SET #status = :retry, #version = #version + :one, #attempt = :attempt, #nextDue = :nextDue, " +
+                "SET #status = :retry, #version = #version + :one, #attempt = :attempt, " +
+                    "#stepRetries = if_not_exists(#stepRetries, :zero) + :one, #nextDue = :nextDue, " +
                     "#transition = :transition, #errorCode = :errorCode, #errorMessage = :errorMessage, " +
                 "#leaseExpires = :zero, #updated = :now REMOVE #result, #resultReference, #leaseOwner, #redriveIntent")
             .expressionAttributeNames(names)
@@ -1805,6 +1812,7 @@ public class DynamoExecutionStateStore
             Map.entry("#status", STATUS),
             Map.entry("#version", VERSION),
             Map.entry("#attempt", ATTEMPT),
+            Map.entry("#stepRetries", STEP_RETRIES),
             Map.entry("#nextDue", NEXT_DUE_EPOCH_MS),
             Map.entry("#transition", LAST_TRANSITION_KEY),
             Map.entry("#errorCode", ERROR_CODE),
@@ -1880,7 +1888,7 @@ public class DynamoExecutionStateStore
                     + " AND (attribute_not_exists(#ttl) OR #ttl > :nowSec)")
             .updateExpression(
                 "SET #status = :queued, #version = #version + :one, #attempt = #attempt + :one, " +
-                    "#nextDue = :now, #transition = :transition, #redriveIntent = :redriveIntent, " +
+                    "#stepRetries = :zero, #nextDue = :now, #transition = :transition, #redriveIntent = :redriveIntent, " +
                     reissueSet +
                     "#leaseExpires = :zero, #updated = :now " +
                     "REMOVE " + String.join(", ", removeAttributes))
@@ -3251,6 +3259,17 @@ public class DynamoExecutionStateStore
         } catch (ConditionalCheckFailedException ignored) {
             return false;
         }
+    }
+
+    @Override
+    public Uni<Integer> nextStepRetryAttempt(String tenantId, String executionId) {
+        return blocking(() -> {
+            Map<String, AttributeValue> item = readExecutionItem(tenantId, executionId);
+            if (item == null || item.isEmpty() || !item.containsKey(STEP_RETRIES)) {
+                return 1;
+            }
+            return (int) Math.min(Integer.MAX_VALUE, readLong(item, STEP_RETRIES) + 1L);
+        });
     }
 
     private static <T> Uni<T> blocking(Supplier<T> supplier) {
