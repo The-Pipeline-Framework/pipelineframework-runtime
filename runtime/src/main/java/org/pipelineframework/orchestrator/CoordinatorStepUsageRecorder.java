@@ -165,8 +165,21 @@ public class CoordinatorStepUsageRecorder {
      * @return effective max transition payload bytes (or 0 if disabled)
      */
     public int effectiveMaxTransitionPayloadBytes(String tenantId) {
+        return clampPayloadCap(regionalPayloadCapBytes(), resolvePolicyBlocking(tenantId));
+    }
+
+    /**
+     * Reactive counterpart of {@link #effectiveMaxTransitionPayloadBytes(String)} safe for event-loop threads.
+     *
+     * @param tenantId tenant identifier
+     * @return effective max transition payload bytes (or 0 if disabled)
+     */
+    public Uni<Integer> effectiveMaxTransitionPayloadBytesAsync(String tenantId) {
         int regionalCap = regionalPayloadCapBytes();
-        TenantBudgetPolicy policy = resolvePolicyBlocking(tenantId);
+        return resolvePolicy(tenantId).map(policy -> clampPayloadCap(regionalCap, policy));
+    }
+
+    private static int clampPayloadCap(int regionalCap, TenantBudgetPolicy policy) {
         if (policy.maxTransitionPayloadBytes().isPresent()) {
             int tenantCap = policy.maxTransitionPayloadBytes().getAsInt();
             return regionalCap > 0 ? Math.min(regionalCap, tenantCap) : tenantCap;
@@ -185,6 +198,16 @@ public class CoordinatorStepUsageRecorder {
     }
 
     /**
+     * Reactive counterpart of {@link #effectiveMaxStepsPerExecution(String)} safe for event-loop threads.
+     *
+     * @param tenantId tenant identifier
+     * @return optional max steps per execution
+     */
+    public Uni<OptionalInt> effectiveMaxStepsPerExecutionAsync(String tenantId) {
+        return resolvePolicy(tenantId).map(TenantBudgetPolicy::maxStepsPerExecution);
+    }
+
+    /**
      * Resolves the effective per-step max retries for a tenant, clamped to regional max-retries.
      *
      * @param tenantId tenant identifier
@@ -192,8 +215,23 @@ public class CoordinatorStepUsageRecorder {
      * @return effective max retries
      */
     public int effectiveMaxRetriesPerStep(String tenantId, int regionalMaxRetries) {
+        return clampMaxRetries(regionalMaxRetries, resolvePolicyBlocking(tenantId));
+    }
+
+    /**
+     * Reactive counterpart of {@link #effectiveMaxRetriesPerStep(String, int)} safe for event-loop threads.
+     *
+     * @param tenantId tenant identifier
+     * @param regionalMaxRetries regional orchestrator max retries
+     * @return effective max retries
+     */
+    public Uni<Integer> effectiveMaxRetriesPerStepAsync(String tenantId, int regionalMaxRetries) {
+        return resolvePolicy(tenantId).map(policy -> clampMaxRetries(regionalMaxRetries, policy));
+    }
+
+    private static int clampMaxRetries(int regionalMaxRetries, TenantBudgetPolicy policy) {
         int boundedRegional = Math.max(0, regionalMaxRetries);
-        OptionalInt tenantCap = resolvePolicyBlocking(tenantId).maxRetriesPerStep();
+        OptionalInt tenantCap = policy.maxRetriesPerStep();
         return tenantCap.isPresent() ? Math.min(boundedRegional, tenantCap.getAsInt()) : boundedRegional;
     }
 
@@ -206,10 +244,32 @@ public class CoordinatorStepUsageRecorder {
      * @return effective clamped timeout
      */
     public Duration effectiveMaxStepTimeout(String tenantId, Duration regionalTimeout) {
+        return clampStepTimeout(regionalTimeout, resolvePolicyBlocking(tenantId));
+    }
+
+    /**
+     * Reactive counterpart of {@link #effectiveMaxStepTimeout(String, Duration)} safe for event-loop threads.
+     *
+     * @param tenantId tenant identifier
+     * @param regionalTimeout regional request timeout
+     * @return effective clamped timeout
+     */
+    public Uni<Duration> effectiveMaxStepTimeoutAsync(String tenantId, Duration regionalTimeout) {
+        return resolvePolicy(tenantId).map(policy -> clampStepTimeout(regionalTimeout, policy));
+    }
+
+    /**
+     * Clamps {@code regionalTimeout} to any positive {@code maxStepTimeout} on {@code policy}.
+     *
+     * @param regionalTimeout regional request timeout
+     * @param policy resolved tenant budget policy
+     * @return effective clamped timeout
+     */
+    public static Duration clampStepTimeout(Duration regionalTimeout, TenantBudgetPolicy policy) {
         Duration base = regionalTimeout == null || regionalTimeout.isNegative() || regionalTimeout.isZero()
             ? Duration.ofSeconds(30)
             : regionalTimeout;
-        Optional<Duration> tenantCap = resolvePolicyBlocking(tenantId).maxStepTimeout();
+        Optional<Duration> tenantCap = policy == null ? Optional.empty() : policy.maxStepTimeout();
         if (tenantCap.isPresent() && !tenantCap.get().isZero() && !tenantCap.get().isNegative()
             && tenantCap.get().compareTo(base) < 0) {
             return tenantCap.get();

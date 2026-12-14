@@ -108,27 +108,24 @@ class QueueAsyncSegmentPipeline {
         return workDispatcher.enqueueDelayed(workItem, saturatedDelay.get());
       }
       TransitionWorkerExecutor.TransitionAdmission transitionPermit = admission.get();
-      ControlPlaneTransitionAdmission tenantAdmission;
-      try {
-        tenantAdmission = admissionPolicy.admitTransition(admissionRequest(workItem));
-      } catch (RuntimeException lookupFailure) {
-        transitionPermit.close();
-        return Uni.createFrom().failure(lookupFailure);
-      }
-      if (!tenantAdmission.decision().allowed()) {
-        transitionPermit.close();
-        return handleDeniedAdmission(workItem, tenantAdmission);
-      }
-      Uni<Void> execution = executionLease.run(workItem,
-          (segment, claimedAt) -> runClaimed(segment, worker, itemContinuationHandler, claimedAt));
-      Uni<Void> bounded = tenantAdmission.permit().maxActiveDuration()
-          .map(limit -> execution.ifNoItem().after(limit).failWith(() -> new IllegalStateException(
-              "Transition exceeded distributed admission lease limit " + limit + " for execution " + workItem.executionId())))
-          .orElse(execution);
-      return bounded.onTermination().invoke(() -> {
-        transitionPermit.close();
-        tenantAdmission.permit().close();
-      });
+      return ControlPlaneAdmissionPolicy.admitTransitionOrFallback(admissionPolicy, admissionRequest(workItem))
+          .onFailure().invoke(failure -> transitionPermit.close())
+          .chain(tenantAdmission -> {
+            if (!tenantAdmission.decision().allowed()) {
+              transitionPermit.close();
+              return handleDeniedAdmission(workItem, tenantAdmission);
+            }
+            Uni<Void> execution = executionLease.run(workItem,
+                (segment, claimedAt) -> runClaimed(segment, worker, itemContinuationHandler, claimedAt));
+            Uni<Void> bounded = tenantAdmission.permit().maxActiveDuration()
+                .map(limit -> execution.ifNoItem().after(limit).failWith(() -> new IllegalStateException(
+                    "Transition exceeded distributed admission lease limit " + limit + " for execution " + workItem.executionId())))
+                .orElse(execution);
+            return bounded.onTermination().invoke(() -> {
+              transitionPermit.close();
+              tenantAdmission.permit().close();
+            });
+          });
     });
   }
 
@@ -156,26 +153,27 @@ class QueueAsyncSegmentPipeline {
     LOG.infof("Claimed async execution %s tenant=%s stepIndex=%d attempt=%d resultShape=%s awaitUnitId=%s",
         record.executionId(), record.tenantId(), record.currentStepIndex(), record.attempt(),
         record.resultShape(), record.awaitUnitId() == null ? "<none>" : record.awaitUnitId());
-    var maxStepsViolation = perimeterGuard.checkMaxStepsExceeded(record);
-    if (maxStepsViolation.isPresent()) {
-      return segmentCommitEffects.fail(segment, maxStepsViolation.get())
-          .chain(() -> perimeterGuard.recordRunawayBound(segment));
-    }
-    long startNanos = System.nanoTime();
-    AtomicLong workerEndNanos = new AtomicLong(0L);
-    AtomicLong requestBytes = new AtomicLong(0L);
-    return segmentBoundaryLedger.get()
-        .recordSegmentAttemptStarted(record, segment.transitionKey(), claimedAtEpochMs)
-        .chain(() -> executeTransition(segment, worker, requestBytes)
-            .onTermination().invoke(() -> workerEndNanos.compareAndSet(0L, System.nanoTime())))
-        .chain(result -> commitTransition(segment, result, itemContinuationHandler)
-            .chain(() -> perimeterGuard.recordResult(segment, worker, result, startNanos, workerEndNanos.get(), requestBytes.get())))
-        .onFailure(AwaitThrowableSupport::containsAwaitSuspension)
-        .recoverWithUni(failure -> suspendedPlan(segment, failure)
-            .onItem().transformToUni(plan -> segmentCommitEffects.commit(plan, itemContinuationHandler))
-            .chain(() -> perimeterGuard.recordSuspended(segment, worker, startNanos, workerEndNanos.get(), requestBytes.get())))
-        .onFailure().recoverWithUni(failure -> segmentCommitEffects.fail(segment, failure)
-            .chain(() -> perimeterGuard.recordFailure(segment, worker, failure, startNanos, workerEndNanos.get(), requestBytes.get())));
+    return perimeterGuard.checkMaxStepsExceededAsync(record).chain(maxStepsViolation -> {
+      if (maxStepsViolation.isPresent()) {
+        return segmentCommitEffects.fail(segment, maxStepsViolation.get())
+            .chain(() -> perimeterGuard.recordRunawayBound(segment));
+      }
+      long startNanos = System.nanoTime();
+      AtomicLong workerEndNanos = new AtomicLong(0L);
+      AtomicLong requestBytes = new AtomicLong(0L);
+      return segmentBoundaryLedger.get()
+          .recordSegmentAttemptStarted(record, segment.transitionKey(), claimedAtEpochMs)
+          .chain(() -> executeTransition(segment, worker, requestBytes)
+              .onTermination().invoke(() -> workerEndNanos.compareAndSet(0L, System.nanoTime())))
+          .chain(result -> commitTransition(segment, result, itemContinuationHandler)
+              .chain(() -> perimeterGuard.recordResult(segment, worker, result, startNanos, workerEndNanos.get(), requestBytes.get())))
+          .onFailure(AwaitThrowableSupport::containsAwaitSuspension)
+          .recoverWithUni(failure -> suspendedPlan(segment, failure)
+              .onItem().transformToUni(plan -> segmentCommitEffects.commit(plan, itemContinuationHandler))
+              .chain(() -> perimeterGuard.recordSuspended(segment, worker, startNanos, workerEndNanos.get(), requestBytes.get())))
+          .onFailure().recoverWithUni(failure -> segmentCommitEffects.fail(segment, failure)
+              .chain(() -> perimeterGuard.recordFailure(segment, worker, failure, startNanos, workerEndNanos.get(), requestBytes.get())));
+    });
   }
 
   private Uni<Void> commitTransition(ClaimedSegment segment, TransitionResultEnvelope result,
@@ -200,9 +198,10 @@ class QueueAsyncSegmentPipeline {
             TransitionResultEnvelope.completedInProcess(terminalOutputItems(segment, output))));
       }
       TransitionCommandEnvelope command = segment.transitionCommand(payload, payloadCodec.get());
-      requestBytesOut.set(perimeterGuard.checkOutboundPayload(segment.record(), command));
-      return transitionWorkerExecutor.execute(worker, command)
-          .invoke(result -> perimeterGuard.checkReturnPayload(segment.record(), result))
+      return perimeterGuard.checkOutboundPayloadAsync(segment.record(), command)
+          .invoke(requestBytesOut::set)
+          .chain(() -> transitionWorkerExecutor.execute(worker, command))
+          .chain(result -> perimeterGuard.checkReturnPayloadAsync(segment.record(), result))
           .chain(result -> normalizeTerminalAwaitResult(segment, result));
     });
   }

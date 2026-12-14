@@ -132,21 +132,26 @@ public class RestPipelineTransitionWorker implements PipelineTransitionWorker, T
     private Uni<TransitionResultEnvelope> executeRequest(TransitionCommandEnvelope command, URI endpoint, String secret,
                                                        Executor signalContext) {
         java.time.Duration regionalTimeout = orchestratorConfig.workerRest().requestTimeout();
-        java.time.Duration effectiveTimeout = stepUsageRecorder != null && command != null
-            ? stepUsageRecorder.effectiveMaxStepTimeout(command.tenantId(), regionalTimeout)
-            : regionalTimeout;
-        long deadlineMillis = Math.max(1L, effectiveTimeout.toMillis());
-        long startedAtNanos = System.nanoTime();
-        String target = workerTarget(endpoint);
-        int payloadCapBytes = effectivePayloadCapBytes(command == null ? null : command.tenantId());
-        ScheduledFuture<?> warning = scheduleDeadlineWarning(command, target, deadlineMillis);
-        return Uni.createFrom().completionStage(() -> CompletableFuture
-                .supplyAsync(() -> request(command, endpoint, secret, payloadCapBytes, effectiveTimeout), blockingExecutor)
-                .thenCompose(request -> httpClient().sendAsync(request, boundedUtf8BodyHandler(payloadCapBytes))
-                    .thenApplyAsync(response -> decodeResponse(response, command, payloadCapBytes), blockingExecutor)))
-            .emitOn(signalContext)
-            .onItemOrFailure().invoke((ignored, failure) -> warning.cancel(false))
-            .onFailure().transform(failure -> classifyFailure(failure, target, startedAtNanos, deadlineMillis));
+        String tenantId = command == null ? null : command.tenantId();
+        Uni<java.time.Duration> timeoutUni = stepUsageRecorder != null
+            ? stepUsageRecorder.effectiveMaxStepTimeoutAsync(tenantId, regionalTimeout)
+            : Uni.createFrom().item(regionalTimeout);
+        Uni<Integer> payloadCapUni = effectivePayloadCapBytesAsync(tenantId);
+        return Uni.combine().all().unis(timeoutUni, payloadCapUni).asTuple().chain(tuple -> {
+            java.time.Duration effectiveTimeout = tuple.getItem1();
+            int payloadCapBytes = tuple.getItem2();
+            long deadlineMillis = Math.max(1L, effectiveTimeout.toMillis());
+            long startedAtNanos = System.nanoTime();
+            String target = workerTarget(endpoint);
+            ScheduledFuture<?> warning = scheduleDeadlineWarning(command, target, deadlineMillis);
+            return Uni.createFrom().completionStage(() -> CompletableFuture
+                    .supplyAsync(() -> request(command, endpoint, secret, payloadCapBytes, effectiveTimeout), blockingExecutor)
+                    .thenCompose(request -> httpClient().sendAsync(request, boundedUtf8BodyHandler(payloadCapBytes))
+                        .thenApplyAsync(response -> decodeResponse(response, command, payloadCapBytes), blockingExecutor)))
+                .emitOn(signalContext)
+                .onItemOrFailure().invoke((ignored, failure) -> warning.cancel(false))
+                .onFailure().transform(failure -> classifyFailure(failure, target, startedAtNanos, deadlineMillis));
+        });
     }
 
     private ScheduledFuture<?> scheduleDeadlineWarning(
@@ -398,14 +403,14 @@ public class RestPipelineTransitionWorker implements PipelineTransitionWorker, T
         }
     }
 
-    private int effectivePayloadCapBytes(String tenantId) {
+    private Uni<Integer> effectivePayloadCapBytesAsync(String tenantId) {
         if (stepUsageRecorder != null) {
-            return stepUsageRecorder.effectiveMaxTransitionPayloadBytes(tenantId);
+            return stepUsageRecorder.effectiveMaxTransitionPayloadBytesAsync(tenantId);
         }
         if (budgetsConfig != null) {
-            return Math.max(0, budgetsConfig.maxTransitionPayloadBytes());
+            return Uni.createFrom().item(Math.max(0, budgetsConfig.maxTransitionPayloadBytes()));
         }
-        return 0;
+        return Uni.createFrom().item(0);
     }
 
     static HttpResponse.BodyHandler<String> boundedUtf8BodyHandler(int maxBytes) {

@@ -192,18 +192,19 @@ class QueueAsyncSubmissionFlow {
           releaseVersion,
           idempotencyKey,
           outputStreaming);
-      Optional<RuntimeException> admissionFailure = admissionFailure(submission);
-      if (admissionFailure.isPresent()) {
-        return Uni.createFrom().failure(admissionFailure.get());
-      }
-      long now = System.currentTimeMillis();
-      long ttlEpochS = ttlEpochS(now);
-      return releaseActivation.apply(submission)
-          .chain(() -> executionInputPolicy.resolveExecutionInputPayload(executionInput, pipelineContext))
-          .onItem().transformToUni(snapshot -> createCommand(submission, snapshot, now, ttlEpochS))
-          .chain(command -> dispatchPin.apply(command))
-          .onItem().transformToUni(command -> executionStateStore.createOrGetExecution(command)
-              .onItem().transformToUni(created -> accept(created, command, now)));
+      return admissionFailureAsync(submission).chain(admissionFailure -> {
+        if (admissionFailure.isPresent()) {
+          return Uni.createFrom().failure(admissionFailure.get());
+        }
+        long now = System.currentTimeMillis();
+        long ttlEpochS = ttlEpochS(now);
+        return releaseActivation.apply(submission)
+            .chain(() -> executionInputPolicy.resolveExecutionInputPayload(executionInput, pipelineContext))
+            .onItem().transformToUni(snapshot -> createCommand(submission, snapshot, now, ttlEpochS))
+            .chain(command -> dispatchPin.apply(command))
+            .onItem().transformToUni(command -> executionStateStore.createOrGetExecution(command)
+                .onItem().transformToUni(created -> accept(created, command, now)));
+      });
     });
   }
 
@@ -231,25 +232,26 @@ class QueueAsyncSubmissionFlow {
       }
       var submission = new PipelineRunSubmission(intent.tenantId(), true, intent.pipelineId(),
           intent.contractVersion(), intent.releaseVersion(), intent.clientKey(), intent.outputStreaming());
-      var rejected = admissionFailure(submission);
-      if (rejected.isPresent()) {
-        return Uni.createFrom().failure(rejected.get());
-      }
-      long now = System.currentTimeMillis();
-      // Expected Release admission is not activation and must not execute the local activation hook.
-      return admittedInputSnapshot(input, context)
-          .flatMap(snapshot -> createCommand(submission, snapshot, now, ttlEpochS(now)))
-          .chain(command -> dispatchPin.apply(command))
-          .flatMap(command -> {
-            var wrapper = new org.pipelineframework.orchestrator.ExecutionAdmissionCreateCommand(command, intent,
-                evidence.metadataFingerprint(), evidence.primaryArtifactId(), evidence.primaryArtifactDigest());
-            return nativeStore.createOrGetNativeAdmittedExecution(wrapper, evidence).flatMap(result -> {
-              if (!result.newlyCreated()) {
-                return Uni.createFrom().item(result);
-              }
-              return accept(result.creation().orElseThrow(), command, now).replaceWith(result);
+      return admissionFailureAsync(submission).chain(rejected -> {
+        if (rejected.isPresent()) {
+          return Uni.createFrom().failure(rejected.get());
+        }
+        long now = System.currentTimeMillis();
+        // Expected Release admission is not activation and must not execute the local activation hook.
+        return admittedInputSnapshot(input, context)
+            .flatMap(snapshot -> createCommand(submission, snapshot, now, ttlEpochS(now)))
+            .chain(command -> dispatchPin.apply(command))
+            .flatMap(command -> {
+              var wrapper = new org.pipelineframework.orchestrator.ExecutionAdmissionCreateCommand(command, intent,
+                  evidence.metadataFingerprint(), evidence.primaryArtifactId(), evidence.primaryArtifactDigest());
+              return nativeStore.createOrGetNativeAdmittedExecution(wrapper, evidence).flatMap(result -> {
+                if (!result.newlyCreated()) {
+                  return Uni.createFrom().item(result);
+                }
+                return accept(result.creation().orElseThrow(), command, now).replaceWith(result);
+              });
             });
-          });
+      });
     });
   }
 
@@ -267,15 +269,24 @@ class QueueAsyncSubmissionFlow {
       ExecutionInputSnapshot snapshot,
       long now,
       long ttlEpochS) {
-    int ingressCap = ingressPayloadCapBytes(submission.tenantId());
-    if (ingressCap > 0 && snapshot != null && snapshot.payload() != null) {
-      long payloadBytes = estimateIngressPayloadBytes(snapshot.payload());
-      if (payloadBytes > ingressCap) {
-        return Uni.createFrom().failure(
-            new org.pipelineframework.orchestrator.TransitionPayloadTooLargeException(
-                "ingress", payloadBytes, ingressCap));
+    return ingressPayloadCapBytesAsync(submission.tenantId()).chain(ingressCap -> {
+      if (ingressCap > 0 && snapshot != null && snapshot.payload() != null) {
+        long payloadBytes = estimateIngressPayloadBytes(snapshot.payload());
+        if (payloadBytes > ingressCap) {
+          return Uni.createFrom().failure(
+              new org.pipelineframework.orchestrator.TransitionPayloadTooLargeException(
+                  "ingress", payloadBytes, ingressCap));
+        }
       }
-    }
+      return buildExecutionCommand(submission, snapshot, now, ttlEpochS);
+    });
+  }
+
+  private Uni<ExecutionCreateCommand> buildExecutionCommand(
+      PipelineRunSubmission submission,
+      ExecutionInputSnapshot snapshot,
+      long now,
+      long ttlEpochS) {
     String executionKey;
     try {
       executionKey = executionInputPolicy.resolveExecutionKey(
@@ -322,18 +333,19 @@ class QueueAsyncSubmissionFlow {
         .onItem().transform(ignored -> new RunAcceptance(created, now).toDto());
   }
 
-  private Optional<RuntimeException> admissionFailure(PipelineRunSubmission submission) {
-    ControlPlaneAdmissionDecision decision = admissionPolicy.admit(submission.admissionRequest());
-    return decision.allowed()
-        ? Optional.empty()
-        : Optional.of(new ControlPlaneAdmissionException(decision));
+  private Uni<Optional<RuntimeException>> admissionFailureAsync(PipelineRunSubmission submission) {
+    return ControlPlaneAdmissionPolicy.admitOrFallback(admissionPolicy, submission.admissionRequest())
+        .map(decision -> decision.allowed()
+            ? Optional.empty()
+            : Optional.of(new ControlPlaneAdmissionException(decision)));
   }
 
-  private int ingressPayloadCapBytes(String tenantId) {
+  private Uni<Integer> ingressPayloadCapBytesAsync(String tenantId) {
     if (stepUsageRecorder == null) {
-      return 0;
+      return Uni.createFrom().item(0);
     }
-    return Math.max(0, stepUsageRecorder.effectiveMaxTransitionPayloadBytes(tenantId));
+    return stepUsageRecorder.effectiveMaxTransitionPayloadBytesAsync(tenantId)
+        .map(cap -> Math.max(0, cap));
   }
 
   private static long estimateIngressPayloadBytes(Object payload) {

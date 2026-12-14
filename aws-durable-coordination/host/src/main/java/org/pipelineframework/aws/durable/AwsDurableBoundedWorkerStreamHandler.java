@@ -32,8 +32,12 @@ import com.amazonaws.services.lambda.runtime.RequestStreamHandler;
  * When the per-invocation budget is exhausted, exactly one {@value #TRUNCATION_MARKER_PREFIX}
  * line is emitted and remaining output for that invocation is suppressed; the budget resets
  * cleanly for every subsequent Lambda invocation.
+ *
+ * <p>Deliberately exposes the Lambda Java {@code Class::handleRequest} method signature without
+ * implementing {@link RequestStreamHandler} directly so Quarkus {@code amazon-lambda-http}
+ * deployments sharing the host dependency do not detect duplicate Lambda handlers.
  */
-public final class AwsDurableBoundedWorkerStreamHandler implements RequestStreamHandler {
+public final class AwsDurableBoundedWorkerStreamHandler {
 
     public static final String MAX_LOG_BYTES_ENV = "TPF_WORKER_MAX_LOG_BYTES_PER_INVOKE";
     public static final long DEFAULT_MAX_LOG_BYTES_PER_INVOKE = 65_536L;
@@ -89,7 +93,6 @@ public final class AwsDurableBoundedWorkerStreamHandler implements RequestStream
         }
     }
 
-    @Override
     public void handleRequest(InputStream input, OutputStream output, Context context) throws IOException {
         if (maxLogBytesPerInvoke <= 0L) {
             delegate.handleRequest(input, output, context);

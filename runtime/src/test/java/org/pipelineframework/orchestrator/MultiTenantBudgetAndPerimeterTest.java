@@ -343,6 +343,56 @@ class MultiTenantBudgetAndPerimeterTest {
             base.worker().targets().get("orders").lambdaFunctionArn());
     }
 
+    @Test
+    void admitAsyncAndEffectiveLimitsExecuteNonBlockinglyOnVertxEventLoop() throws Exception {
+        TenantBudgetPolicy delayedPolicy = TenantBudgetPolicy.builder("t-reactive")
+            .maxWindowTransitions(10L)
+            .maxStepsPerExecution(5)
+            .maxRetriesPerStep(2)
+            .maxStepTimeout(Duration.ofSeconds(10))
+            .maxTransitionPayloadBytes(4096)
+            .build();
+        TenantBudgetPolicyProvider asyncProvider = (tenant, scope) ->
+            Uni.createFrom().completionStage(() -> java.util.concurrent.CompletableFuture.supplyAsync(() -> delayedPolicy));
+        InMemoryTenantUsageStore store = new InMemoryTenantUsageStore();
+        CoordinatorStepUsageRecorder recorder =
+            new CoordinatorStepUsageRecorder(null, asyncProvider, store, new NoopStepUsageSink(), FIXED_CLOCK);
+        PipelineOrchestratorConfig config = mockOrchestratorConfig(0, false, 65_536);
+        LocalControlPlaneAdmissionPolicy admission =
+            new LocalControlPlaneAdmissionPolicy(config, null, recorder, FIXED_CLOCK, 1_000L);
+
+        io.vertx.core.Vertx vertx = io.vertx.core.Vertx.vertx();
+        try {
+            java.util.concurrent.CompletableFuture<Void> done = new java.util.concurrent.CompletableFuture<>();
+            vertx.runOnContext(ignored -> {
+                if (!io.vertx.core.Context.isOnEventLoopThread()) {
+                    done.completeExceptionally(new AssertionError("Expected Vert.x event-loop thread"));
+                    return;
+                }
+                ControlPlaneAdmissionRequest req = new ControlPlaneAdmissionRequest(
+                    "t-reactive", ControlPlaneAdmissionOperation.SUBMIT_EXECUTION, null, null, null, "eventloop", true);
+                ControlPlaneAdmissionPolicy.admitTransitionOrFallback(admission, req)
+                    .chain(transition -> recorder.effectiveMaxTransitionPayloadBytesAsync("t-reactive")
+                        .chain(cap -> recorder.effectiveMaxStepsPerExecutionAsync("t-reactive")
+                            .chain(steps -> recorder.effectiveMaxRetriesPerStepAsync("t-reactive", 5)
+                                .chain(retries -> recorder.effectiveMaxStepTimeoutAsync("t-reactive", Duration.ofSeconds(30))
+                                    .map(timeout -> {
+                                        assertTrue(transition.decision().allowed());
+                                        assertEquals(4096, cap);
+                                        assertEquals(OptionalInt.of(5), steps);
+                                        assertEquals(2, retries);
+                                        assertEquals(Duration.ofSeconds(10), timeout);
+                                        transition.permit().close();
+                                        return null;
+                                    })))))
+                    .subscribe().with(ok -> done.complete(null), done::completeExceptionally);
+            });
+            done.get(5, java.util.concurrent.TimeUnit.SECONDS);
+        } finally {
+            vertx.close().toCompletionStage().toCompletableFuture().get(5, java.util.concurrent.TimeUnit.SECONDS);
+        }
+    }
+
     private static HttpResponse.ResponseInfo responseInfo(Map<String, List<String>> headers) {
         return new HttpResponse.ResponseInfo() {
             @Override

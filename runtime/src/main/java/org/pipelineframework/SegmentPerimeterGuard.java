@@ -87,40 +87,51 @@ final class SegmentPerimeterGuard {
         });
   }
 
-  Optional<ControlPlaneAdmissionException> checkMaxStepsExceeded(ExecutionRecord<Object, Object> record) {
+  Uni<Optional<ControlPlaneAdmissionException>> checkMaxStepsExceededAsync(ExecutionRecord<Object, Object> record) {
     if (stepUsageRecorder == null) {
-      return Optional.empty();
+      return Uni.createFrom().item(Optional.empty());
     }
-    OptionalInt maxSteps = stepUsageRecorder.effectiveMaxStepsPerExecution(record.tenantId());
-    if (maxSteps.isPresent() && record.executedTransitions() > maxSteps.getAsInt()) {
-      return Optional.of(new ControlPlaneAdmissionException(ControlPlaneAdmissionDecision.deny(
-          ControlPlaneRejectionCode.EXECUTION_MAX_STEPS_EXCEEDED,
-          "Execution '" + record.executionId() + "' exceeded maxStepsPerExecution " + maxSteps.getAsInt())));
-    }
-    return Optional.empty();
+    return stepUsageRecorder.effectiveMaxStepsPerExecutionAsync(record.tenantId())
+        .map(maxSteps -> {
+          if (maxSteps.isPresent() && record.executedTransitions() > maxSteps.getAsInt()) {
+            return Optional.of(new ControlPlaneAdmissionException(ControlPlaneAdmissionDecision.deny(
+                ControlPlaneRejectionCode.EXECUTION_MAX_STEPS_EXCEEDED,
+                "Execution '" + record.executionId() + "' exceeded maxStepsPerExecution " + maxSteps.getAsInt())));
+          }
+          return Optional.empty();
+        });
   }
 
-  long checkOutboundPayload(ExecutionRecord<Object, Object> record, TransitionCommandEnvelope command) {
+  Uni<Long> checkOutboundPayloadAsync(ExecutionRecord<Object, Object> record, TransitionCommandEnvelope command) {
     long bytes = command.payload() == null ? 0L : command.payload().getBytes(StandardCharsets.UTF_8).length;
-    if (stepUsageRecorder != null) {
-      int cap = stepUsageRecorder.effectiveMaxTransitionPayloadBytes(record.tenantId());
-      if (cap > 0 && bytes > cap) {
-        throw new TransitionPayloadTooLargeException("dispatch", bytes, cap);
-      }
+    if (stepUsageRecorder == null) {
+      return Uni.createFrom().item(bytes);
     }
-    return bytes;
+    return stepUsageRecorder.effectiveMaxTransitionPayloadBytesAsync(record.tenantId())
+        .map(cap -> {
+          if (cap > 0 && bytes > cap) {
+            throw new TransitionPayloadTooLargeException("dispatch", bytes, cap);
+          }
+          return bytes;
+        });
   }
 
-  void checkReturnPayload(ExecutionRecord<Object, Object> record, TransitionResultEnvelope result) {
-    if (stepUsageRecorder != null && result != null && result.outcome() == TransitionWorkerOutcome.COMPLETED) {
-      int cap = stepUsageRecorder.effectiveMaxTransitionPayloadBytes(record.tenantId());
-      if (cap > 0) {
-        long responseBytes = estimateResponsePayloadBytes(result);
-        if (responseBytes > cap) {
-          throw new TransitionPayloadTooLargeException("step-return", responseBytes, cap);
-        }
-      }
+  Uni<TransitionResultEnvelope> checkReturnPayloadAsync(
+      ExecutionRecord<Object, Object> record,
+      TransitionResultEnvelope result) {
+    if (stepUsageRecorder == null || result == null || result.outcome() != TransitionWorkerOutcome.COMPLETED) {
+      return Uni.createFrom().item(result);
     }
+    return stepUsageRecorder.effectiveMaxTransitionPayloadBytesAsync(record.tenantId())
+        .map(cap -> {
+          if (cap > 0) {
+            long responseBytes = estimateResponsePayloadBytes(result);
+            if (responseBytes > cap) {
+              throw new TransitionPayloadTooLargeException("step-return", responseBytes, cap);
+            }
+          }
+          return result;
+        });
   }
 
   Uni<Void> recordResult(

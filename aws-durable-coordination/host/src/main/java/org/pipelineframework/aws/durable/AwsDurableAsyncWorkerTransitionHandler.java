@@ -13,10 +13,8 @@ import java.util.UUID;
 import jakarta.enterprise.context.ApplicationScoped;
 import jakarta.enterprise.inject.Instance;
 import jakarta.inject.Inject;
-import jakarta.inject.Named;
 
 import com.amazonaws.services.lambda.runtime.Context;
-import com.amazonaws.services.lambda.runtime.RequestHandler;
 import org.pipelineframework.PipelineExecutionService;
 import org.pipelineframework.config.pipeline.PipelineJson;
 import org.pipelineframework.orchestrator.AsyncTransitionCallbackEnvelope;
@@ -34,17 +32,19 @@ import tools.jackson.core.JacksonException;
 import tools.jackson.databind.ObjectMapper;
 
 /**
- * Worker-side asynchronous Lambda handler ({@code @Named("aws-durable-async-worker")}).
+ * Worker-side asynchronous Lambda transition processor.
  *
  * <p>Receives a signed {@link AsyncTransitionDispatchEnvelope} delivered via {@code Invoke(EVENT)},
  * authenticates the Coordinator HMAC signature and nonce replay fence, executes the pinned step
  * transition via {@link PipelineExecutionService#executePortableTransition}, and posts the signed
  * {@link AsyncTransitionCallbackEnvelope} back to {@code LifecycleFunction}.
+ *
+ * <p>Deliberately exposes the {@code handleRequest(AsyncTransitionDispatchEnvelope, Context)}
+ * Lambda method entrypoint without implementing {@code RequestHandler} directly so HTTP worker
+ * deployments using {@code quarkus-amazon-lambda-http} do not fail handler discovery.
  */
-@Named("aws-durable-async-worker")
 @ApplicationScoped
-public final class AwsDurableAsyncWorkerTransitionHandler
-    implements RequestHandler<AsyncTransitionDispatchEnvelope, String> {
+public final class AwsDurableAsyncWorkerTransitionHandler {
 
     private static final ObjectMapper JSON = PipelineJson.mapper();
 
@@ -85,7 +85,6 @@ public final class AwsDurableAsyncWorkerTransitionHandler
         this.httpClient = Objects.requireNonNull(httpClient, "httpClient must not be null");
     }
 
-    @Override
     public String handleRequest(AsyncTransitionDispatchEnvelope dispatch, Context context) {
         Objects.requireNonNull(dispatch, "dispatch must not be null");
         String secret = resolveSharedSecret();
