@@ -352,8 +352,9 @@ class MultiTenantBudgetAndPerimeterTest {
             .maxStepTimeout(Duration.ofSeconds(10))
             .maxTransitionPayloadBytes(4096)
             .build();
-        TenantBudgetPolicyProvider asyncProvider = (tenant, scope) ->
-            Uni.createFrom().completionStage(() -> java.util.concurrent.CompletableFuture.supplyAsync(() -> delayedPolicy));
+        io.vertx.core.Vertx vertx = io.vertx.core.Vertx.vertx();
+        TenantBudgetPolicyProvider asyncProvider = (tenant, scope) -> Uni.createFrom().emitter(emitter ->
+            vertx.setTimer(10L, ignored -> emitter.complete(delayedPolicy)));
         InMemoryTenantUsageStore store = new InMemoryTenantUsageStore();
         CoordinatorStepUsageRecorder recorder =
             new CoordinatorStepUsageRecorder(null, asyncProvider, store, new NoopStepUsageSink(), FIXED_CLOCK);
@@ -361,7 +362,6 @@ class MultiTenantBudgetAndPerimeterTest {
         LocalControlPlaneAdmissionPolicy admission =
             new LocalControlPlaneAdmissionPolicy(config, null, recorder, FIXED_CLOCK, 1_000L);
 
-        io.vertx.core.Vertx vertx = io.vertx.core.Vertx.vertx();
         try {
             java.util.concurrent.CompletableFuture<Void> done = new java.util.concurrent.CompletableFuture<>();
             vertx.runOnContext(ignored -> {
@@ -377,6 +377,7 @@ class MultiTenantBudgetAndPerimeterTest {
                             .chain(steps -> recorder.effectiveMaxRetriesPerStepAsync("t-reactive", 5)
                                 .chain(retries -> recorder.effectiveMaxStepTimeoutAsync("t-reactive", Duration.ofSeconds(30))
                                     .map(timeout -> {
+                                        assertTrue(io.vertx.core.Context.isOnEventLoopThread());
                                         assertTrue(transition.decision().allowed());
                                         assertEquals(4096, cap);
                                         assertEquals(OptionalInt.of(5), steps);
