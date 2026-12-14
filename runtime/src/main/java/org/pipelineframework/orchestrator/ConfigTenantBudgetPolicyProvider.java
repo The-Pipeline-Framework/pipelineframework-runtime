@@ -12,20 +12,20 @@ import jakarta.inject.Inject;
 import io.smallrye.mutiny.Uni;
 
 /**
- * Default {@link TenantBudgetPolicyProvider} backed by {@link PipelineOrchestratorConfig.BudgetsConfig}.
+ * Default {@link TenantBudgetPolicyProvider} backed by {@link PipelineOrchestratorBudgetsConfig}.
  * Combines regional defaults/hard ceilings with optional declarative per-tenant overrides.
  */
 @ApplicationScoped
 public class ConfigTenantBudgetPolicyProvider implements TenantBudgetPolicyProvider {
 
     @Inject
-    PipelineOrchestratorConfig orchestratorConfig;
+    PipelineOrchestratorBudgetsConfig budgetsConfig;
 
     public ConfigTenantBudgetPolicyProvider() {
     }
 
-    public ConfigTenantBudgetPolicyProvider(PipelineOrchestratorConfig orchestratorConfig) {
-        this.orchestratorConfig = orchestratorConfig;
+    public ConfigTenantBudgetPolicyProvider(PipelineOrchestratorBudgetsConfig budgetsConfig) {
+        this.budgetsConfig = budgetsConfig;
     }
 
     @Override
@@ -46,13 +46,12 @@ public class ConfigTenantBudgetPolicyProvider implements TenantBudgetPolicyProvi
     }
 
     TenantBudgetPolicy resolveSync(String tenantId, Optional<String> scopeId) {
-        PipelineOrchestratorConfig.BudgetsConfig budgets =
-            orchestratorConfig == null ? null : orchestratorConfig.budgets();
+        PipelineOrchestratorBudgetsConfig budgets = budgetsConfig;
         if (budgets == null) {
             return TenantBudgetPolicy.builder(tenantId).scopeId(scopeId).build();
         }
-        Map<String, PipelineOrchestratorConfig.TenantBudgetOverrideConfig> overrides = budgets.tenants();
-        PipelineOrchestratorConfig.TenantBudgetOverrideConfig override =
+        Map<String, PipelineOrchestratorBudgetsConfig.TenantBudgetOverrideConfig> overrides = budgets.tenants();
+        PipelineOrchestratorBudgetsConfig.TenantBudgetOverrideConfig override =
             overrides == null ? null : overrides.get(tenantId);
 
         TenantAdmissionState admissionState = override != null && override.admissionState() != null

@@ -67,14 +67,27 @@ public class DynamoTenantUsageStore implements TenantUsageStore {
     @Inject
     PipelineOrchestratorConfig orchestratorConfig;
 
+    @Inject
+    PipelineOrchestratorBudgetsConfig budgetsConfig;
+
+    @Inject
+    PipelineOrchestratorDynamoUsageConfig dynamoUsageConfig;
+
     private volatile DynamoDbClient client;
 
     public DynamoTenantUsageStore() {
     }
 
-    DynamoTenantUsageStore(DynamoDbClient client, PipelineOrchestratorConfig orchestratorConfig) {
+    DynamoTenantUsageStore(
+        DynamoDbClient client,
+        PipelineOrchestratorConfig orchestratorConfig,
+        PipelineOrchestratorBudgetsConfig budgetsConfig,
+        PipelineOrchestratorDynamoUsageConfig dynamoUsageConfig
+    ) {
         this.client = client;
         this.orchestratorConfig = orchestratorConfig;
+        this.budgetsConfig = budgetsConfig;
+        this.dynamoUsageConfig = dynamoUsageConfig;
     }
 
     @Override
@@ -92,7 +105,7 @@ public class DynamoTenantUsageStore implements TenantUsageStore {
         if (orchestratorConfig == null || orchestratorConfig.dynamo() == null) {
             return Optional.of("pipeline.orchestrator.dynamo configuration is required for DynamoTenantUsageStore.");
         }
-        String table = orchestratorConfig.dynamo().tenantUsageTable();
+        String table = tableName();
         if (table == null || table.isBlank()) {
             return Optional.of("pipeline.orchestrator.dynamo.tenant-usage-table must not be blank.");
         }
@@ -341,20 +354,18 @@ public class DynamoTenantUsageStore implements TenantUsageStore {
     }
 
     private long ttlEpochS(long nowEpochMs) {
-        int ttlDays = orchestratorConfig != null && orchestratorConfig.budgets() != null
-            ? Math.max(1, orchestratorConfig.budgets().usageTtlDays())
+        int ttlDays = budgetsConfig != null
+            ? Math.max(1, budgetsConfig.usageTtlDays())
             : 90;
         return Instant.ofEpochMilli(nowEpochMs).plus(Duration.ofDays(ttlDays)).getEpochSecond();
     }
 
     private boolean stepLedgerEnabled() {
-        return orchestratorConfig != null
-            && orchestratorConfig.budgets() != null
-            && orchestratorConfig.budgets().dynamoStepLedgerEnabled();
+        return budgetsConfig != null && budgetsConfig.dynamoStepLedgerEnabled();
     }
 
     private String tableName() {
-        return orchestratorConfig.dynamo().tenantUsageTable();
+        return dynamoUsageConfig == null ? "" : dynamoUsageConfig.tenantUsageTable();
     }
 
     private DynamoDbClient dynamoClient() {

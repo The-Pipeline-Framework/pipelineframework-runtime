@@ -41,8 +41,7 @@ class DynamoTenantUsageStoreTest {
     @Test
     void leanRollupOnlyDefaultPerformsSingleUpdateItemWithoutStepLedgerWrite() {
         DynamoDbClient ddb = mock(DynamoDbClient.class);
-        PipelineOrchestratorConfig config = mockConfig(false);
-        DynamoTenantUsageStore store = new DynamoTenantUsageStore(ddb, config);
+        DynamoTenantUsageStore store = newStore(ddb, false);
 
         when(ddb.updateItem(any(UpdateItemRequest.class))).thenReturn(UpdateItemResponse.builder()
             .attributes(Map.of(
@@ -68,8 +67,7 @@ class DynamoTenantUsageStoreTest {
     @Test
     void optInLedgerModeUsesConditionalPutTransactWriteAndDeduplicatesReplays() {
         DynamoDbClient ddb = mock(DynamoDbClient.class);
-        PipelineOrchestratorConfig config = mockConfig(true);
-        DynamoTenantUsageStore store = new DynamoTenantUsageStore(ddb, config);
+        DynamoTenantUsageStore store = newStore(ddb, true);
 
         when(ddb.transactWriteItems(any(TransactWriteItemsRequest.class)))
             .thenReturn(TransactWriteItemsResponse.builder().build())
@@ -108,8 +106,7 @@ class DynamoTenantUsageStoreTest {
     @Test
     void triggersAutoPauseUpdateWhenConsecutiveFailureThresholdIsReached() {
         DynamoDbClient ddb = mock(DynamoDbClient.class);
-        PipelineOrchestratorConfig config = mockConfig(false);
-        DynamoTenantUsageStore store = new DynamoTenantUsageStore(ddb, config);
+        DynamoTenantUsageStore store = newStore(ddb, false);
 
         long expectedPauseUntil = NOW_MS + Duration.ofMinutes(15).toMillis();
         when(ddb.updateItem(any(UpdateItemRequest.class)))
@@ -155,15 +152,15 @@ class DynamoTenantUsageStoreTest {
             status, finishedItems, "2026-12", NOW_MS);
     }
 
-    private static PipelineOrchestratorConfig mockConfig(boolean stepLedgerEnabled) {
+    private static DynamoTenantUsageStore newStore(DynamoDbClient ddb, boolean stepLedgerEnabled) {
         PipelineOrchestratorConfig config = mock(PipelineOrchestratorConfig.class);
         PipelineOrchestratorConfig.DynamoConfig dynamo = mock(PipelineOrchestratorConfig.DynamoConfig.class);
-        PipelineOrchestratorConfig.BudgetsConfig budgets = mock(PipelineOrchestratorConfig.BudgetsConfig.class);
-        when(dynamo.tenantUsageTable()).thenReturn("tpf_tenant_usage");
+        PipelineOrchestratorBudgetsConfig budgets = mock(PipelineOrchestratorBudgetsConfig.class);
+        PipelineOrchestratorDynamoUsageConfig dynamoUsage = mock(PipelineOrchestratorDynamoUsageConfig.class);
+        when(dynamoUsage.tenantUsageTable()).thenReturn("tpf_tenant_usage");
         when(budgets.dynamoStepLedgerEnabled()).thenReturn(stepLedgerEnabled);
         when(budgets.usageTtlDays()).thenReturn(90);
         when(config.dynamo()).thenReturn(dynamo);
-        when(config.budgets()).thenReturn(budgets);
-        return config;
+        return new DynamoTenantUsageStore(ddb, config, budgets, dynamoUsage);
     }
 }

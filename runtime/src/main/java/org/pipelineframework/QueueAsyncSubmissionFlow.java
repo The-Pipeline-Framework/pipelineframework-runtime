@@ -45,6 +45,7 @@ class QueueAsyncSubmissionFlow {
   private final Function<PipelineRunSubmission, Uni<Void>> releaseActivation;
   private final Function<PipelineRunSubmission, Uni<Optional<PipelinePagingPlan>>> pagingPlan;
   private final Function<ExecutionCreateCommand, Uni<ExecutionCreateCommand>> dispatchPin;
+  private final org.pipelineframework.orchestrator.CoordinatorStepUsageRecorder stepUsageRecorder;
 
   QueueAsyncSubmissionFlow(
       PipelineOrchestratorConfig orchestratorConfig,
@@ -116,7 +117,23 @@ class QueueAsyncSubmissionFlow {
       Function<PipelineRunSubmission, Uni<Void>> releaseActivation,
       Function<PipelineRunSubmission, Uni<Optional<PipelinePagingPlan>>> pagingPlan,
       Function<ExecutionCreateCommand, Uni<ExecutionCreateCommand>> dispatchPin) {
+    this(orchestratorConfig, executionInputPolicy, executionResultShapeResolver, executionStateStore,
+        workDispatcher, admissionPolicy, pipelineId, contractVersion, releaseVersion,
+        segmentBoundaryLedger, releaseActivation, pagingPlan, dispatchPin, null);
+  }
+
+  QueueAsyncSubmissionFlow(PipelineOrchestratorConfig orchestratorConfig,
+      ExecutionInputPolicy executionInputPolicy, ExecutionResultShapeResolver executionResultShapeResolver,
+      ExecutionStateStore executionStateStore, WorkDispatcher workDispatcher,
+      ControlPlaneAdmissionPolicy admissionPolicy, Supplier<String> pipelineId,
+      Supplier<String> contractVersion, Supplier<String> releaseVersion,
+      Supplier<SegmentBoundaryLedger> segmentBoundaryLedger,
+      Function<PipelineRunSubmission, Uni<Void>> releaseActivation,
+      Function<PipelineRunSubmission, Uni<Optional<PipelinePagingPlan>>> pagingPlan,
+      Function<ExecutionCreateCommand, Uni<ExecutionCreateCommand>> dispatchPin,
+      org.pipelineframework.orchestrator.CoordinatorStepUsageRecorder stepUsageRecorder) {
     this.dispatchPin = Objects.requireNonNull(dispatchPin, "dispatchPin");
+    this.stepUsageRecorder = stepUsageRecorder;
     this.orchestratorConfig = Objects.requireNonNull(orchestratorConfig, "orchestratorConfig must not be null");
     this.executionInputPolicy = Objects.requireNonNull(executionInputPolicy, "executionInputPolicy must not be null");
     this.executionResultShapeResolver =
@@ -250,7 +267,7 @@ class QueueAsyncSubmissionFlow {
       ExecutionInputSnapshot snapshot,
       long now,
       long ttlEpochS) {
-    int ingressCap = ingressPayloadCapBytes();
+    int ingressCap = ingressPayloadCapBytes(submission.tenantId());
     if (ingressCap > 0 && snapshot != null && snapshot.payload() != null) {
       long payloadBytes = estimateIngressPayloadBytes(snapshot.payload());
       if (payloadBytes > ingressCap) {
@@ -312,11 +329,11 @@ class QueueAsyncSubmissionFlow {
         : Optional.of(new ControlPlaneAdmissionException(decision));
   }
 
-  private int ingressPayloadCapBytes() {
-    if (orchestratorConfig == null || orchestratorConfig.budgets() == null) {
+  private int ingressPayloadCapBytes(String tenantId) {
+    if (stepUsageRecorder == null) {
       return 0;
     }
-    return Math.max(0, orchestratorConfig.budgets().maxTransitionPayloadBytes());
+    return Math.max(0, stepUsageRecorder.effectiveMaxTransitionPayloadBytes(tenantId));
   }
 
   private static long estimateIngressPayloadBytes(Object payload) {

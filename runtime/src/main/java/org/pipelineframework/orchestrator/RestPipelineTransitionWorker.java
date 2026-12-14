@@ -59,6 +59,9 @@ public class RestPipelineTransitionWorker implements PipelineTransitionWorker, T
     PipelineOrchestratorConfig orchestratorConfig;
 
     @Inject
+    PipelineOrchestratorBudgetsConfig budgetsConfig;
+
+    @Inject
     ControlPlaneSecretResolver secretResolver;
 
     @Inject
@@ -389,8 +392,8 @@ public class RestPipelineTransitionWorker implements PipelineTransitionWorker, T
         if (stepUsageRecorder != null) {
             return stepUsageRecorder.effectiveMaxTransitionPayloadBytes(tenantId);
         }
-        if (orchestratorConfig != null && orchestratorConfig.budgets() != null) {
-            return Math.max(0, orchestratorConfig.budgets().maxTransitionPayloadBytes());
+        if (budgetsConfig != null) {
+            return Math.max(0, budgetsConfig.maxTransitionPayloadBytes());
         }
         return 0;
     }

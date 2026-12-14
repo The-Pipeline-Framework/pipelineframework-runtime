@@ -568,7 +568,6 @@ class PolyglotConnectorProviderTest {
             @Override public SqsConfig sqs() { return null; }
             @Override public TenancyConfig tenancy() { return null; }
             @Override public QuotaConfig quotas() { return null; }
-            @Override public BudgetsConfig budgets() { return null; }
             @Override public ControlPlaneConfig controlPlane() { return null; }
             @Override public AdminConfig admin() { return null; }
             @Override public ReleasesConfig releases() { return null; }

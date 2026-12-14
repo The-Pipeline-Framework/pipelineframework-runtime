@@ -1,9 +1,12 @@
 package org.pipelineframework.orchestrator;
 
+import java.util.Comparator;
 import java.util.List;
+import java.util.Locale;
 import java.util.Objects;
 import java.util.Optional;
 import jakarta.enterprise.context.ApplicationScoped;
+import jakarta.enterprise.inject.Instance;
 import jakarta.inject.Inject;
 import jakarta.ws.rs.Consumes;
 import jakarta.ws.rs.HeaderParam;
@@ -44,16 +47,22 @@ public class RestAsyncTransitionCallbackResource {
     PipelineOrchestratorConfig orchestratorConfig;
 
     @Inject
+    PipelineOrchestratorBudgetsConfig budgetsConfig;
+
+    @Inject
+    PipelineOrchestratorWorkerDispatchConfig workerDispatchConfig;
+
+    @Inject
     ControlPlaneSecretResolver secretResolver;
 
     @Inject
     RegisteredRestWorkerTargets registeredTargets;
 
     @Inject
-    ExecutionStateStore executionStateStore;
+    Instance<ExecutionStateStore> executionStateStores;
 
     @Inject
-    AsyncTransitionDispatchStore dispatchStore;
+    Instance<AsyncTransitionDispatchStore> dispatchStores;
 
     @Inject
     CoordinatorStepUsageRecorder stepUsageRecorder;
@@ -61,13 +70,19 @@ public class RestAsyncTransitionCallbackResource {
     @Inject
     LocalControlPlaneAdmissionPolicy admissionPolicy;
 
+    private final ExecutionStateStore directExecutionStateStore;
+    private final AsyncTransitionDispatchStore directDispatchStore;
     private final TransitionWorkerNonceReplayGuard nonceReplayGuard = new TransitionWorkerNonceReplayGuard();
 
     public RestAsyncTransitionCallbackResource() {
+        this.directExecutionStateStore = null;
+        this.directDispatchStore = null;
     }
 
     RestAsyncTransitionCallbackResource(
         PipelineOrchestratorConfig orchestratorConfig,
+        PipelineOrchestratorBudgetsConfig budgetsConfig,
+        PipelineOrchestratorWorkerDispatchConfig workerDispatchConfig,
         ControlPlaneSecretResolver secretResolver,
         RegisteredRestWorkerTargets registeredTargets,
         ExecutionStateStore executionStateStore,
@@ -76,10 +91,12 @@ public class RestAsyncTransitionCallbackResource {
         LocalControlPlaneAdmissionPolicy admissionPolicy
     ) {
         this.orchestratorConfig = orchestratorConfig;
+        this.budgetsConfig = budgetsConfig;
+        this.workerDispatchConfig = workerDispatchConfig;
         this.secretResolver = secretResolver;
         this.registeredTargets = registeredTargets;
-        this.executionStateStore = executionStateStore;
-        this.dispatchStore = dispatchStore;
+        this.directExecutionStateStore = executionStateStore;
+        this.directDispatchStore = dispatchStore;
         this.stepUsageRecorder = stepUsageRecorder;
         this.admissionPolicy = admissionPolicy;
     }
@@ -136,14 +153,14 @@ public class RestAsyncTransitionCallbackResource {
      */
     public Uni<Boolean> settleTimedOutDispatch(AsyncTransitionDispatchRecord dispatch, long nowEpochMs) {
         Objects.requireNonNull(dispatch, "dispatch must not be null");
-        return dispatchStore.markSettled(dispatch.tenantId(), dispatch.executionId(), dispatch.transitionKey(), nowEpochMs)
+        return activeDispatchStore().markSettled(dispatch.tenantId(), dispatch.executionId(), dispatch.transitionKey(), nowEpochMs)
             .chain(firstSettlement -> {
                 if (!firstSettlement) {
                     return Uni.createFrom().item(false);
                 }
                 releaseReservation(dispatch);
                 long hardTimeoutMs = Math.max(0L, dispatch.deadlineEpochMs() - dispatch.dispatchedAtEpochMs());
-                return executionStateStore.markRemoteOutcomeUnknown(
+                return activeExecutionStateStore().markRemoteOutcomeUnknown(
                         dispatch.tenantId(),
                         dispatch.executionId(),
                         dispatch.executionVersion(),
@@ -165,7 +182,7 @@ public class RestAsyncTransitionCallbackResource {
 
     /** Sweeps expired unsettled async dispatches up to {@code limit}. */
     public Uni<Integer> sweepExpiredDispatches(long nowEpochMs, int limit) {
-        return dispatchStore.findExpiredUnsettled(nowEpochMs, limit)
+        return activeDispatchStore().findExpiredUnsettled(nowEpochMs, limit)
             .chain(expired -> {
                 Uni<Integer> chain = Uni.createFrom().item(0);
                 for (AsyncTransitionDispatchRecord dispatch : expired) {
@@ -178,7 +195,7 @@ public class RestAsyncTransitionCallbackResource {
 
     private Uni<Response> settleCallback(AsyncTransitionCallbackEnvelope callback, long callbackBytes) {
         long now = System.currentTimeMillis();
-        return dispatchStore.findDispatch(callback.tenantId(), callback.executionId(), callback.transitionKey())
+        return activeDispatchStore().findDispatch(callback.tenantId(), callback.executionId(), callback.transitionKey())
             .chain(found -> {
                 if (found.isEmpty()) {
                     return Uni.createFrom().item(Response.status(Response.Status.CONFLICT)
@@ -195,7 +212,7 @@ public class RestAsyncTransitionCallbackResource {
                         .entity("DISPATCH_IDENTITY_MISMATCH").build());
                 }
                 long wallMs = dispatch.boundedWorkerWallMs(now);
-                return dispatchStore.markSettled(
+                return activeDispatchStore().markSettled(
                         dispatch.tenantId(), dispatch.executionId(), dispatch.transitionKey(), now)
                     .chain(firstSettlement -> {
                         releaseReservation(dispatch);
@@ -227,7 +244,7 @@ public class RestAsyncTransitionCallbackResource {
             List<SerializedTransitionPayload> outputs = wire.outputPayloads() == null ? List.of() : wire.outputPayloads();
             Object persistedResult = outputs.size() == 1 ? outputs.get(0) : outputs;
             finishedItems = outputs.size();
-            stateCommit = executionStateStore.markSucceeded(
+            stateCommit = activeExecutionStateStore().markSucceeded(
                 dispatch.tenantId(),
                 dispatch.executionId(),
                 callback.executionVersion(),
@@ -240,7 +257,7 @@ public class RestAsyncTransitionCallbackResource {
                 return Uni.createFrom().item(Response.status(Response.Status.BAD_REQUEST)
                     .entity("MISSING_AWAIT_SUSPENSION").build());
             }
-            stateCommit = executionStateStore.markWaitingExternal(
+            stateCommit = activeExecutionStateStore().markWaitingExternal(
                 dispatch.tenantId(),
                 dispatch.executionId(),
                 callback.executionVersion(),
@@ -255,7 +272,7 @@ public class RestAsyncTransitionCallbackResource {
             String errorMessage = wire.failure() != null && wire.failure().message() != null
                 ? wire.failure().message()
                 : "Async worker transition failed";
-            stateCommit = executionStateStore.markTerminalFailure(
+            stateCommit = activeExecutionStateStore().markTerminalFailure(
                 dispatch.tenantId(),
                 dispatch.executionId(),
                 callback.executionVersion(),
@@ -411,17 +428,64 @@ public class RestAsyncTransitionCallbackResource {
     }
 
     private boolean isEnabled() {
-        return orchestratorConfig != null
-            && ((orchestratorConfig.controlPlane() != null && orchestratorConfig.controlPlane().enabled())
-                || (orchestratorConfig.worker() != null
-                    && "ASYNC_LAMBDA_CALLBACK".equalsIgnoreCase(orchestratorConfig.worker().dispatchMode())));
+        return (orchestratorConfig != null
+                && orchestratorConfig.controlPlane() != null
+                && orchestratorConfig.controlPlane().enabled())
+            || (workerDispatchConfig != null
+                && "ASYNC_LAMBDA_CALLBACK".equalsIgnoreCase(workerDispatchConfig.dispatchMode()));
     }
 
     private int regionalPayloadCapBytes() {
-        if (orchestratorConfig == null || orchestratorConfig.budgets() == null) {
+        if (budgetsConfig == null) {
             return 0;
         }
-        return Math.max(0, orchestratorConfig.budgets().maxTransitionPayloadBytes());
+        return Math.max(0, budgetsConfig.maxTransitionPayloadBytes());
+    }
+
+    private ExecutionStateStore activeExecutionStateStore() {
+        if (directExecutionStateStore != null) {
+            return directExecutionStateStore;
+        }
+        String provider = orchestratorConfig == null || orchestratorConfig.stateProvider() == null
+            ? "memory"
+            : orchestratorConfig.stateProvider().trim().toLowerCase(Locale.ROOT);
+        if (executionStateStores != null) {
+            Optional<ExecutionStateStore> matched = executionStateStores.stream()
+                .filter(store -> provider.equals(store.providerName().toLowerCase(Locale.ROOT)))
+                .max(Comparator.comparingInt(ExecutionStateStore::priority));
+            if (matched.isPresent()) {
+                return matched.get();
+            }
+            Optional<ExecutionStateStore> highest = executionStateStores.stream()
+                .max(Comparator.comparingInt(ExecutionStateStore::priority));
+            if (highest.isPresent()) {
+                return highest.get();
+            }
+        }
+        throw new IllegalStateException("No ExecutionStateStore available for provider '" + provider + "'");
+    }
+
+    private AsyncTransitionDispatchStore activeDispatchStore() {
+        if (directDispatchStore != null) {
+            return directDispatchStore;
+        }
+        String provider = orchestratorConfig == null || orchestratorConfig.stateProvider() == null
+            ? "memory"
+            : orchestratorConfig.stateProvider().trim().toLowerCase(Locale.ROOT);
+        if (dispatchStores != null) {
+            Optional<AsyncTransitionDispatchStore> matched = dispatchStores.stream()
+                .filter(store -> provider.equals(store.providerName().toLowerCase(Locale.ROOT)))
+                .max(Comparator.comparingInt(AsyncTransitionDispatchStore::priority));
+            if (matched.isPresent()) {
+                return matched.get();
+            }
+            Optional<AsyncTransitionDispatchStore> highest = dispatchStores.stream()
+                .max(Comparator.comparingInt(AsyncTransitionDispatchStore::priority));
+            if (highest.isPresent()) {
+                return highest.get();
+            }
+        }
+        throw new IllegalStateException("No AsyncTransitionDispatchStore available");
     }
 
     private String resolveLegacySharedSecret() {

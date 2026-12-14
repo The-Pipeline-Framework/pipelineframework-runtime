@@ -199,18 +199,21 @@ class MultiTenantBudgetAndPerimeterTest {
     void asyncSignedCallbackEnforcesAuthCasFencePayloadCapAndTimeoutSettlement() throws Exception {
         String secret = "super-secret-worker-key-for-hmac-v1";
         PipelineOrchestratorConfig config = mockOrchestratorConfigWithSecret(secret, 65_536);
+        PipelineOrchestratorBudgetsConfig budgets = mockBudgetsConfig(65_536);
+        PipelineOrchestratorWorkerDispatchConfig workerDispatch = mockWorkerDispatchConfig("ASYNC_LAMBDA_CALLBACK");
         InMemoryExecutionStateStore stateStore = new InMemoryExecutionStateStore();
         InMemoryAsyncTransitionDispatchStore dispatchStore = new InMemoryAsyncTransitionDispatchStore();
         InMemoryTenantUsageStore usageStore = new InMemoryTenantUsageStore();
         CoordinatorStepUsageRecorder recorder = new CoordinatorStepUsageRecorder(
             config,
+            budgets,
             (t, s) -> Uni.createFrom().item(TenantBudgetPolicy.builder(t).defaultWorkerMemoryMb(512).build()),
             usageStore,
             new NoopStepUsageSink(),
             FIXED_CLOCK);
 
         RestAsyncTransitionCallbackResource resource = new RestAsyncTransitionCallbackResource(
-            config, new LocalControlPlaneSecretResolver(), null, stateStore, dispatchStore, recorder, null);
+            config, budgets, workerDispatch, new LocalControlPlaneSecretResolver(), null, stateStore, dispatchStore, recorder, null);
 
         // Create and claim execution (version becomes 1, executedTransitions becomes 1)
         ExecutionRecord<Object, Object> created = stateStore.createOrGetExecution(new ExecutionCreateCommand(
@@ -288,6 +291,57 @@ class MultiTenantBudgetAndPerimeterTest {
         assertTrue(usageAfterTimeout.workerMbMs() >= 30_000L * 512L);
     }
 
+    @Test
+    void siblingConfigMappingsCoexistWithStrictUnknownPropertyValidation() {
+        io.smallrye.config.SmallRyeConfig smallRye = new io.smallrye.config.SmallRyeConfigBuilder()
+            .withMapping(PipelineOrchestratorConfig.class)
+            .withMapping(PipelineOrchestratorBudgetsConfig.class)
+            .withMapping(PipelineOrchestratorWorkerDispatchConfig.class)
+            .withMapping(PipelineOrchestratorDynamoUsageConfig.class)
+            .withValidateUnknown(true)
+            .withDefaultValue("pipeline.orchestrator.mode", "QUEUE_ASYNC")
+            .withDefaultValue("pipeline.orchestrator.budgets.usage-store", "dynamo")
+            .withDefaultValue("pipeline.orchestrator.budgets.dynamo-step-ledger-enabled", "true")
+            .withDefaultValue("pipeline.orchestrator.budgets.max-transition-payload-bytes", "32768")
+            .withDefaultValue("pipeline.orchestrator.budgets.tenants.acme.max-window-worker-mb-ms", "1024000")
+            .withDefaultValue("pipeline.orchestrator.dynamo.tenant-usage-table", "custom_usage_table")
+            .withDefaultValue("pipeline.orchestrator.worker.dispatch-mode", "ASYNC_LAMBDA_CALLBACK")
+            .withDefaultValue("pipeline.orchestrator.worker.async-callback-url", "https://coord.example/pipeline/coordinator/transitions/callback")
+            .withDefaultValue("pipeline.orchestrator.worker.targets.orders.tenant-id", "acme")
+            .withDefaultValue("pipeline.orchestrator.worker.targets.orders.pipeline-id", "orders")
+            .withDefaultValue("pipeline.orchestrator.worker.targets.orders.contract-version", "1.0.0")
+            .withDefaultValue("pipeline.orchestrator.worker.targets.orders.release-version", "1.0.0-r1")
+            .withDefaultValue("pipeline.orchestrator.worker.targets.orders.worker-id", "w1")
+            .withDefaultValue("pipeline.orchestrator.worker.targets.orders.endpoint", "https://worker.example")
+            .withDefaultValue("pipeline.orchestrator.worker.targets.orders.shared-secret-ref", "env:SECRET")
+            .withDefaultValue("pipeline.orchestrator.worker.targets.orders.artifact-id", "orders-worker")
+            .withDefaultValue("pipeline.orchestrator.worker.targets.orders.artifact-digest", "sha256:abc")
+            .withDefaultValue("pipeline.orchestrator.worker.targets.orders.memory-mb", "512")
+            .withDefaultValue("pipeline.orchestrator.worker.targets.orders.lambda-function-arn", "arn:aws:lambda:eu-west-1:123456789012:function:orders-worker:live")
+            .build();
+
+        PipelineOrchestratorConfig base = smallRye.getConfigMapping(PipelineOrchestratorConfig.class);
+        PipelineOrchestratorBudgetsConfig budgets = smallRye.getConfigMapping(PipelineOrchestratorBudgetsConfig.class);
+        PipelineOrchestratorWorkerDispatchConfig workerDispatch =
+            smallRye.getConfigMapping(PipelineOrchestratorWorkerDispatchConfig.class);
+        PipelineOrchestratorDynamoUsageConfig dynamoUsage =
+            smallRye.getConfigMapping(PipelineOrchestratorDynamoUsageConfig.class);
+
+        assertEquals("dynamo", budgets.usageStore());
+        assertTrue(budgets.dynamoStepLedgerEnabled());
+        assertEquals(32_768, budgets.maxTransitionPayloadBytes());
+        assertEquals(Optional.of(1_024_000L), budgets.tenants().get("acme").maxWindowWorkerMbMs());
+        assertEquals("custom_usage_table", dynamoUsage.tenantUsageTable());
+        assertEquals("ASYNC_LAMBDA_CALLBACK", workerDispatch.dispatchMode());
+        assertEquals(
+            Optional.of("https://coord.example/pipeline/coordinator/transitions/callback"),
+            workerDispatch.asyncCallbackUrl());
+        assertEquals(Optional.of(512), base.worker().targets().get("orders").memoryMb());
+        assertEquals(
+            Optional.of("arn:aws:lambda:eu-west-1:123456789012:function:orders-worker:live"),
+            base.worker().targets().get("orders").lambdaFunctionArn());
+    }
+
     private static HttpResponse.ResponseInfo responseInfo(Map<String, List<String>> headers) {
         return new HttpResponse.ResponseInfo() {
             @Override
@@ -315,20 +369,30 @@ class MultiTenantBudgetAndPerimeterTest {
         PipelineOrchestratorConfig config = mock(PipelineOrchestratorConfig.class);
         PipelineOrchestratorConfig.TenancyConfig tenancy = mock(PipelineOrchestratorConfig.TenancyConfig.class);
         PipelineOrchestratorConfig.QuotaConfig quotas = mock(PipelineOrchestratorConfig.QuotaConfig.class);
-        PipelineOrchestratorConfig.BudgetsConfig budgets = mock(PipelineOrchestratorConfig.BudgetsConfig.class);
         when(tenancy.allowedTenants()).thenReturn(List.of());
         when(tenancy.requireExplicitTenant()).thenReturn(false);
         when(quotas.maxInFlightTransitionsPerTenant()).thenReturn(maxInFlight);
         when(quotas.distributedTransitionAdmission()).thenReturn(distributed);
         when(quotas.transitionLeaseDuration()).thenReturn(Duration.ofMinutes(3));
         when(quotas.transitionAdmissionStore()).thenReturn(Optional.empty());
-        when(budgets.maxTransitionPayloadBytes()).thenReturn(payloadCapBytes);
-        when(budgets.defaultWorkerMemoryMb()).thenReturn(512);
         when(config.defaultTenant()).thenReturn("default");
         when(config.tenancy()).thenReturn(tenancy);
         when(config.quotas()).thenReturn(quotas);
-        when(config.budgets()).thenReturn(budgets);
         return config;
+    }
+
+    private static PipelineOrchestratorBudgetsConfig mockBudgetsConfig(int payloadCapBytes) {
+        PipelineOrchestratorBudgetsConfig budgets = mock(PipelineOrchestratorBudgetsConfig.class);
+        when(budgets.maxTransitionPayloadBytes()).thenReturn(payloadCapBytes);
+        when(budgets.defaultWorkerMemoryMb()).thenReturn(512);
+        return budgets;
+    }
+
+    private static PipelineOrchestratorWorkerDispatchConfig mockWorkerDispatchConfig(String mode) {
+        PipelineOrchestratorWorkerDispatchConfig workerDispatch = mock(PipelineOrchestratorWorkerDispatchConfig.class);
+        when(workerDispatch.dispatchMode()).thenReturn(mode);
+        when(workerDispatch.asyncCallbackUrl()).thenReturn(Optional.empty());
+        return workerDispatch;
     }
 
     private static PipelineOrchestratorConfig mockOrchestratorConfigWithSecret(String secret, int payloadCapBytes) {
@@ -338,7 +402,6 @@ class MultiTenantBudgetAndPerimeterTest {
         PipelineOrchestratorConfig.RestWorkerConfig rest = mock(PipelineOrchestratorConfig.RestWorkerConfig.class);
         when(cp.enabled()).thenReturn(true);
         when(worker.targetingMode()).thenReturn("legacy");
-        when(worker.dispatchMode()).thenReturn("ASYNC_LAMBDA_CALLBACK");
         when(rest.sharedSecret()).thenReturn(Optional.of(secret));
         when(rest.sharedSecretRef()).thenReturn(Optional.empty());
         when(rest.signatureTolerance()).thenReturn(Duration.ofMinutes(2));

@@ -819,7 +819,7 @@ class QueueAsyncCoordinator {
             this::activateLocalReleaseForSubmission,
             this::pagingPlanFor,
             command -> registeredTargets == null ? Uni.createFrom().item(command)
-                : registeredTargets.pinAdmission(command));
+                : registeredTargets.pinAdmission(command), stepUsageRecorder);
         submissionFlow = current;
       }
       return current;

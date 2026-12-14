@@ -33,6 +33,9 @@ public class CoordinatorStepUsageRecorder {
     PipelineOrchestratorConfig orchestratorConfig;
 
     @Inject
+    PipelineOrchestratorBudgetsConfig budgetsConfig;
+
+    @Inject
     Instance<TenantBudgetPolicyProvider> policyProviders;
 
     @Inject
@@ -47,7 +50,7 @@ public class CoordinatorStepUsageRecorder {
     private final Clock clock;
 
     public CoordinatorStepUsageRecorder() {
-        this(null, null, null, null, Clock.systemUTC());
+        this(null, null, null, null, null, Clock.systemUTC());
     }
 
     public CoordinatorStepUsageRecorder(
@@ -57,7 +60,19 @@ public class CoordinatorStepUsageRecorder {
         StepUsageSink directUsageSink,
         Clock clock
     ) {
+        this(orchestratorConfig, null, directPolicyProvider, directUsageStore, directUsageSink, clock);
+    }
+
+    public CoordinatorStepUsageRecorder(
+        PipelineOrchestratorConfig orchestratorConfig,
+        PipelineOrchestratorBudgetsConfig budgetsConfig,
+        TenantBudgetPolicyProvider directPolicyProvider,
+        TenantUsageStore directUsageStore,
+        StepUsageSink directUsageSink,
+        Clock clock
+    ) {
         this.orchestratorConfig = orchestratorConfig;
+        this.budgetsConfig = budgetsConfig;
         this.directPolicyProvider = directPolicyProvider;
         this.directUsageStore = directUsageStore;
         this.directUsageSink = directUsageSink;
@@ -265,7 +280,7 @@ public class CoordinatorStepUsageRecorder {
                 return highest.get();
             }
         }
-        return new ConfigTenantBudgetPolicyProvider(orchestratorConfig);
+        return new ConfigTenantBudgetPolicyProvider(budgetsConfig);
     }
 
     public StepUsageSink activeUsageSink() {
@@ -314,7 +329,7 @@ public class CoordinatorStepUsageRecorder {
     }
 
     private int regionalPayloadCapBytes() {
-        PipelineOrchestratorConfig.BudgetsConfig budgets = budgetsConfig();
+        PipelineOrchestratorBudgetsConfig budgets = budgetsConfig();
         if (budgets == null) {
             return DEFAULT_PAYLOAD_CAP_BYTES;
         }
@@ -322,7 +337,7 @@ public class CoordinatorStepUsageRecorder {
     }
 
     private int defaultWorkerMemoryMb() {
-        PipelineOrchestratorConfig.BudgetsConfig budgets = budgetsConfig();
+        PipelineOrchestratorBudgetsConfig budgets = budgetsConfig();
         if (budgets == null) {
             return DEFAULT_WORKER_MEMORY_MB;
         }
@@ -330,7 +345,7 @@ public class CoordinatorStepUsageRecorder {
     }
 
     private Optional<String> configuredScopeId() {
-        PipelineOrchestratorConfig.BudgetsConfig budgets = budgetsConfig();
+        PipelineOrchestratorBudgetsConfig budgets = budgetsConfig();
         if (budgets == null || budgets.scopeId() == null) {
             return Optional.empty();
         }
@@ -338,7 +353,7 @@ public class CoordinatorStepUsageRecorder {
     }
 
     private String configuredUsageStoreName() {
-        PipelineOrchestratorConfig.BudgetsConfig budgets = budgetsConfig();
+        PipelineOrchestratorBudgetsConfig budgets = budgetsConfig();
         if (budgets == null || budgets.usageStore() == null || budgets.usageStore().isBlank()) {
             return "in-memory";
         }
@@ -346,7 +361,7 @@ public class CoordinatorStepUsageRecorder {
     }
 
     private String configuredPolicyProviderName() {
-        PipelineOrchestratorConfig.BudgetsConfig budgets = budgetsConfig();
+        PipelineOrchestratorBudgetsConfig budgets = budgetsConfig();
         if (budgets == null || budgets.policyProvider() == null || budgets.policyProvider().isBlank()) {
             return "config";
         }
@@ -354,15 +369,15 @@ public class CoordinatorStepUsageRecorder {
     }
 
     private String configuredUsageSinkName() {
-        PipelineOrchestratorConfig.BudgetsConfig budgets = budgetsConfig();
+        PipelineOrchestratorBudgetsConfig budgets = budgetsConfig();
         if (budgets == null || budgets.usageSink() == null || budgets.usageSink().isBlank()) {
             return "noop";
         }
         return budgets.usageSink().trim().toLowerCase(Locale.ROOT);
     }
 
-    private PipelineOrchestratorConfig.BudgetsConfig budgetsConfig() {
-        return orchestratorConfig == null ? null : orchestratorConfig.budgets();
+    private PipelineOrchestratorBudgetsConfig budgetsConfig() {
+        return budgetsConfig;
     }
 
     private String normalizeTenant(String tenantId) {
