@@ -54,6 +54,8 @@ public final class AwsDurableDeploymentConfigSourceFactory implements ConfigSour
     private static final String DEPENDENCY_CATEGORY_PATTERN = "^[A-Za-z0-9._-]{1,64}$";
     private static final String DEPENDENCY_ROLE_PATTERN = "^[a-z][a-z0-9_]{1,63}$";
     private static final String SHA256_DIGEST_PATTERN = "^sha256:[0-9a-f]{64}$";
+    private static final String HTTP_HEADER_NAME_PATTERN = "^[A-Za-z0-9-]{1,64}$";
+    private static final String HTTP_AUTH_SCHEME_PATTERN = "^[A-Za-z0-9._-]{1,32}$";
     private static final Set<String> RESERVED_APP_PREFIXES = Set.of(
         "pipeline.orchestrator.", "tpf.aws.durable.", "tpf.dependency.",
         "quarkus.lambda.", "quarkus.http.", "aws.", "lambda.", "java.", "jdk.");
@@ -653,6 +655,9 @@ public final class AwsDurableDeploymentConfigSourceFactory implements ConfigSour
             int effectiveMaxPool = payload.maxPoolSize() != null
                 ? Math.min(binding.maxPoolSizePerWorker(), payload.maxPoolSize())
                 : binding.maxPoolSizePerWorker();
+            boolean isKnownSpecialized = "postgres".equals(binding.category())
+                || "cache.redis".equals(binding.category())
+                || "object-storage".equals(binding.category());
             PostgresUriParts pgParts = "postgres".equals(binding.category())
                 ? parsePostgresUri(payload.connectionUri(), binding.tier(), binding.endpointMode(), payload)
                 : null;
@@ -662,14 +667,26 @@ public final class AwsDurableDeploymentConfigSourceFactory implements ConfigSour
             ObjectStorageParts objectParts = "object-storage".equals(binding.category())
                 ? parseObjectStoragePayload(payload)
                 : null;
+            HttpApiKeyParts httpApiKeyParts = !isKnownSpecialized && payload.hasHttpApiKeyCredentials()
+                ? parseHttpApiKeyPayload(payload, binding.tier())
+                : null;
+            if (!isKnownSpecialized && httpApiKeyParts == null
+                && (payload.connectionUri() == null || payload.connectionUri().isBlank())) {
+                throw new IllegalStateException(
+                    "Pinned dependency credential payload requires connectionUri or both baseUrl and apiKey");
+            }
 
             String bindingPrefix = DEPENDENCY_PREFIX + "bindings." + binding.bindingId() + ".";
-            putDependencyProperties(properties, bindingPrefix, binding, payload, effectiveMaxPool, pgParts, redisParts, objectParts);
+            putDependencyProperties(
+                properties, bindingPrefix, binding, payload, effectiveMaxPool,
+                pgParts, redisParts, objectParts, httpApiKeyParts);
 
             String slotRoleKey = binding.slotName() + "." + binding.principalRole();
             if (slotRoleCounts.getOrDefault(slotRoleKey, 0) == 1) {
                 String slotPrefix = DEPENDENCY_PREFIX + "slots." + slotRoleKey + ".";
-                putDependencyProperties(properties, slotPrefix, binding, payload, effectiveMaxPool, pgParts, redisParts, objectParts);
+                putDependencyProperties(
+                    properties, slotPrefix, binding, payload, effectiveMaxPool,
+                    pgParts, redisParts, objectParts, httpApiKeyParts);
             }
 
             if ("persistence.default".equals(binding.bindingId()) && pgParts != null) {
@@ -702,7 +719,8 @@ public final class AwsDurableDeploymentConfigSourceFactory implements ConfigSour
         int effectiveMaxPool,
         PostgresUriParts pgParts,
         RedisUriParts redisParts,
-        ObjectStorageParts objectParts) {
+        ObjectStorageParts objectParts,
+        HttpApiKeyParts httpApiKeyParts) {
         target.put(prefix + "slot", binding.slotName());
         target.put(prefix + "category", binding.category());
         target.put(prefix + "tier", binding.tier());
@@ -754,6 +772,15 @@ public final class AwsDurableDeploymentConfigSourceFactory implements ConfigSour
             target.put(prefix + "access-key-id", objectParts.accessKeyId());
             target.put(prefix + "secret-access-key", objectParts.secretAccessKey());
             target.put(prefix + "path-style-access", Boolean.toString(objectParts.pathStyleAccess()));
+        } else if (httpApiKeyParts != null) {
+            target.put(prefix + "base-url", httpApiKeyParts.baseUrl());
+            target.put(prefix + "api-key", httpApiKeyParts.apiKey());
+            if (httpApiKeyParts.headerName() != null) {
+                target.put(prefix + "header-name", httpApiKeyParts.headerName());
+            }
+            if (httpApiKeyParts.authScheme() != null) {
+                target.put(prefix + "auth-scheme", httpApiKeyParts.authScheme());
+            }
         } else {
             if (payload.username() != null && !payload.username().isBlank()) {
                 target.put(prefix + "username", payload.username());
@@ -799,8 +826,22 @@ public final class AwsDurableDeploymentConfigSourceFactory implements ConfigSour
                 throw new IllegalStateException("Pinned dependency credential payload must be a JSON object");
             }
             String connectionUri = optionalJsonText(node, "connectionUri");
-            if (!"object-storage".equals(category) && (connectionUri == null || connectionUri.isBlank())) {
-                throw new IllegalStateException("Pinned dependency credential payload is missing connectionUri");
+            String baseUrl = optionalJsonRawText(node, "baseUrl");
+            String apiKey = optionalJsonRawText(node, "apiKey");
+            String headerName = optionalJsonRawText(node, "headerName");
+            String authScheme = optionalJsonRawText(node, "authScheme");
+            boolean hasConnectionUri = connectionUri != null && !connectionUri.isBlank();
+            boolean hasBaseUrl = baseUrl != null && !baseUrl.isBlank();
+            boolean hasApiKey = apiKey != null && !apiKey.isBlank();
+            if ("postgres".equals(category) || "cache.redis".equals(category)) {
+                if (!hasConnectionUri) {
+                    throw new IllegalStateException("Pinned dependency credential payload is missing connectionUri");
+                }
+            } else if (!"object-storage".equals(category)) {
+                if (!hasConnectionUri && !(hasBaseUrl && hasApiKey)) {
+                    throw new IllegalStateException(
+                        "Pinned dependency credential payload requires connectionUri or both baseUrl and apiKey");
+                }
             }
             String username = optionalJsonText(node, "username");
             String database = optionalJsonText(node, "database");
@@ -828,7 +869,8 @@ public final class AwsDurableDeploymentConfigSourceFactory implements ConfigSour
             Boolean pathStyleAccess = optionalJsonBoolean(node, "pathStyleAccess");
             return new DependencyCredentialPayload(
                 connectionUri, username, database, schema, endpointMode, maxPoolSize,
-                restUrl, restToken, endpoint, bucket, region, accessKeyId, secretAccessKey, pathStyleAccess);
+                restUrl, restToken, endpoint, bucket, region, accessKeyId, secretAccessKey, pathStyleAccess,
+                baseUrl, apiKey, headerName, authScheme);
         } catch (IllegalStateException invalid) {
             throw invalid;
         } catch (Exception invalid) {
@@ -838,6 +880,9 @@ public final class AwsDurableDeploymentConfigSourceFactory implements ConfigSour
     }
 
     static RedisUriParts parseRedisUri(String rawUri, String tier, DependencyCredentialPayload payload) {
+        if (rawUri == null || rawUri.isBlank()) {
+            throw new IllegalStateException("Pinned dependency credential payload is missing connectionUri");
+        }
         final URI parsed;
         try {
             parsed = new URI(rawUri);
@@ -936,8 +981,81 @@ public final class AwsDurableDeploymentConfigSourceFactory implements ConfigSour
             Boolean.TRUE.equals(payload.pathStyleAccess()));
     }
 
+    static HttpApiKeyParts parseHttpApiKeyPayload(DependencyCredentialPayload payload, String tier) {
+        String rawBaseUrl = payload.baseUrl();
+        if (rawBaseUrl == null || rawBaseUrl.isBlank()) {
+            throw new IllegalStateException("Pinned HTTP API key binding is missing baseUrl");
+        }
+        if (containsCrLfOrNul(rawBaseUrl)) {
+            throw new IllegalStateException("Pinned HTTP API key binding baseUrl contains forbidden control characters");
+        }
+        String normalizedBaseUrl = rawBaseUrl.strip();
+        final URI parsedBaseUrl;
+        try {
+            parsedBaseUrl = new URI(normalizedBaseUrl);
+        } catch (URISyntaxException invalid) {
+            throw new IllegalStateException("Pinned HTTP API key binding baseUrl URI is malformed");
+        }
+        String scheme = parsedBaseUrl.getScheme() == null
+            ? "" : parsedBaseUrl.getScheme().toLowerCase(java.util.Locale.ROOT);
+        if (!"https".equals(scheme) && !"http".equals(scheme)) {
+            throw new IllegalStateException("Pinned HTTP API key binding baseUrl must use https:// or http://");
+        }
+        if ("MANAGED".equals(tier) && !"https".equals(scheme)) {
+            throw new IllegalStateException("Managed HTTP API key binding requires https:// baseUrl");
+        }
+        String host = parsedBaseUrl.getHost();
+        if (host == null || host.isBlank()) {
+            throw new IllegalStateException("Pinned HTTP API key binding baseUrl is missing host");
+        }
+        int port = parsedBaseUrl.getPort();
+        String rawAuthority = parsedBaseUrl.getRawAuthority();
+        boolean explicitPort = rawAuthority != null && hasExplicitPort(rawAuthority);
+        if (explicitPort && (port < 1 || port > 65535)) {
+            throw new IllegalStateException("Pinned HTTP API key binding baseUrl has invalid port");
+        }
+        if (parsedBaseUrl.getRawUserInfo() != null) {
+            throw new IllegalStateException("Pinned HTTP API key binding baseUrl must not embed credentials in URI");
+        }
+        if (parsedBaseUrl.getRawQuery() != null) {
+            throw new IllegalStateException("Pinned HTTP API key binding baseUrl must not include a query string");
+        }
+        if (parsedBaseUrl.getRawFragment() != null) {
+            throw new IllegalStateException("Pinned HTTP API key binding baseUrl must not include a fragment");
+        }
+        String apiKey = payload.apiKey();
+        if (apiKey == null || apiKey.isBlank()) {
+            throw new IllegalStateException("Pinned HTTP API key binding is missing apiKey");
+        }
+        if (containsCrLfOrNul(apiKey)) {
+            throw new IllegalStateException("Pinned HTTP API key binding apiKey contains forbidden control characters");
+        }
+        String headerName = null;
+        if (payload.headerName() != null && !payload.headerName().isEmpty()) {
+            if (containsCrLfOrNul(payload.headerName()) || !payload.headerName().matches(HTTP_HEADER_NAME_PATTERN)) {
+                throw new IllegalStateException("Pinned HTTP API key binding has invalid headerName");
+            }
+            headerName = payload.headerName();
+        }
+        String authScheme = null;
+        if (payload.authScheme() != null && !payload.authScheme().isEmpty()) {
+            if (containsCrLfOrNul(payload.authScheme()) || !payload.authScheme().matches(HTTP_AUTH_SCHEME_PATTERN)) {
+                throw new IllegalStateException("Pinned HTTP API key binding has invalid authScheme");
+            }
+            authScheme = payload.authScheme();
+        }
+        return new HttpApiKeyParts(normalizedBaseUrl, apiKey, headerName, authScheme);
+    }
+
+    private static boolean containsCrLfOrNul(String value) {
+        return value.indexOf('\r') >= 0 || value.indexOf('\n') >= 0 || value.indexOf('\0') >= 0;
+    }
+
     static PostgresUriParts parsePostgresUri(
         String rawUri, String tier, String endpointMode, DependencyCredentialPayload payload) {
+        if (rawUri == null || rawUri.isBlank()) {
+            throw new IllegalStateException("Pinned dependency credential payload is missing connectionUri");
+        }
         final URI parsed;
         try {
             parsed = new URI(rawUri);
@@ -1073,6 +1191,11 @@ public final class AwsDurableDeploymentConfigSourceFactory implements ConfigSour
     }
 
     private static String optionalJsonText(JsonNode node, String field) {
+        String raw = optionalJsonRawText(node, field);
+        return raw == null ? null : raw.trim();
+    }
+
+    private static String optionalJsonRawText(JsonNode node, String field) {
         JsonNode child = node.get(field);
         if (child == null || child.isNull()) {
             return null;
@@ -1080,7 +1203,7 @@ public final class AwsDurableDeploymentConfigSourceFactory implements ConfigSour
         if (!child.isString()) {
             throw new IllegalStateException("Pinned dependency credential payload field must be a string: " + field);
         }
-        return child.stringValue().trim();
+        return child.stringValue();
     }
 
     private static Boolean optionalJsonBoolean(JsonNode node, String field) {
@@ -1140,7 +1263,14 @@ public final class AwsDurableDeploymentConfigSourceFactory implements ConfigSour
         String region,
         String accessKeyId,
         String secretAccessKey,
-        Boolean pathStyleAccess) {
+        Boolean pathStyleAccess,
+        String baseUrl,
+        String apiKey,
+        String headerName,
+        String authScheme) {
+        boolean hasHttpApiKeyCredentials() {
+            return baseUrl != null || apiKey != null || headerName != null || authScheme != null;
+        }
         @Override public String toString() { return "DependencyCredentialPayload[REDACTED]"; }
     }
 
@@ -1193,6 +1323,14 @@ public final class AwsDurableDeploymentConfigSourceFactory implements ConfigSour
         String secretAccessKey,
         boolean pathStyleAccess) {
         @Override public String toString() { return "ObjectStorageParts[REDACTED]"; }
+    }
+
+    record HttpApiKeyParts(
+        String baseUrl,
+        String apiKey,
+        String headerName,
+        String authScheme) {
+        @Override public String toString() { return "HttpApiKeyParts[REDACTED]"; }
     }
 
     private PinnedParameter parameterRequest(ConfigSourceContext context, String purpose) {

@@ -1227,6 +1227,252 @@ class AwsDurableDeploymentConfigSourceFactoryTest {
             .isEqualTo("rediss://uri_user:plainPass123@cache.example:6379/1");
     }
 
+    @Test
+    void pinnedWorkerHydratesGenericHttpApiKeyDependenciesAcrossCategoriesAtOrdinal290() {
+        String searchArn = "arn:aws:ssm:us-east-2:224955724730:parameter/tpf/deps/tpf-r4-ohio/env_prod/web-search/app_search/v1";
+        String llmArn = "arn:aws:ssm:us-east-2:224955724730:parameter/tpf/deps/tpf-r4-ohio/env_prod/llm-gateway/app_infer/v2";
+        String appConfigArn = "arn:aws:ssm:us-east-2:224955724730:parameter/tpf/app-config/tpf-r4-ohio/env_prod/v1";
+        String appSecretsArn = "arn:aws:ssm:us-east-2:224955724730:parameter/tpf/app-secrets/tpf-r4-ohio/env_prod/v1";
+
+        String bindingsJson = "["
+            + "{\"bindingId\":\"search.default\",\"category\":\"ai.search\",\"credentialVersion\":1,\"endpointMode\":\"DIRECT\","
+            + "\"maxPoolSizePerWorker\":4,\"principalRole\":\"app_search\",\"slotName\":\"web-search\","
+            + "\"ssmParameterArn\":\"" + searchArn + "\",\"ssmParameterVersion\":\"1\",\"tier\":\"MANAGED\"},"
+            + "{\"bindingId\":\"llm.primary\",\"category\":\"ai.llm\",\"credentialVersion\":2,\"endpointMode\":\"DIRECT\","
+            + "\"maxPoolSizePerWorker\":2,\"principalRole\":\"app_infer\",\"slotName\":\"llm-gateway\","
+            + "\"ssmParameterArn\":\"" + llmArn + "\",\"ssmParameterVersion\":\"2\",\"tier\":\"MANAGED\"}"
+            + "]";
+        String digest = AwsDurableDeploymentConfigSourceFactory.sha256Digest(bindingsJson.getBytes(StandardCharsets.UTF_8));
+
+        String searchSecret = "{"
+            + "\"baseUrl\":\"https://api.exa.ai   \","
+            + "\"apiKey\":\"exa_live_secret_987654321\","
+            + "\"headerName\":\"x-api-key\","
+            + "\"authScheme\":null}";
+        String llmSecret = "{"
+            + "\"baseUrl\":\"https://api.llm.example.com/v1\","
+            + "\"apiKey\":\"llm_live_secret_abcdef123\","
+            + "\"headerName\":\"Authorization\","
+            + "\"authScheme\":\"Bearer\"}";
+
+        var values = pinnedParameterWorkerValues();
+        values.put("tpf.dependency.bindings.json", bindingsJson);
+        values.put("tpf.dependency.bindings.digest", digest);
+        values.put("tpf.aws.durable.app-config-parameter-arn", appConfigArn);
+        values.put("tpf.aws.durable.app-config-parameter-version", "1");
+        values.put("tpf.aws.durable.app-secrets-parameter-arn", appSecretsArn);
+        values.put("tpf.aws.durable.app-secrets-parameter-version", "1");
+
+        // Lower-ordinal sources at 270 and 280 attempt to override hydrated dependency bindings; ordinal 290 must win.
+        var lowerConfigOverride = new PropertiesConfigSource(Map.of(
+            "tpf.dependency.bindings.search.default.base-url", "https://spoofed-270.example",
+            "tpf.dependency.slots.web-search.app_search.header-name", "x-spoofed-270"), "lower-270", 270);
+        var lowerSecretOverride = new PropertiesConfigSource(Map.of(
+            "tpf.dependency.bindings.search.default.api-key", "spoofed-secret-280",
+            "tpf.dependency.bindings.llm.primary.auth-scheme", "Spoofed"), "lower-280", 280);
+
+        var config = new SmallRyeConfigBuilder().withMapping(PipelineOrchestratorConfig.class)
+            .withSources(new PropertiesConfigSource(values, "deployment", 300))
+            .withSources(lowerConfigOverride, lowerSecretOverride)
+            .withSources(new AwsDurableDeploymentConfigSourceFactory(
+                req -> { throw new AssertionError("Secrets Manager must not be read"); },
+                req -> {
+                    if (req.name().equals(searchArn + ":1")) {
+                        return parameterResponse(searchArn, 1L, ParameterType.SECURE_STRING, searchSecret);
+                    }
+                    if (req.name().equals(llmArn + ":2")) {
+                        return parameterResponse(llmArn, 2L, ParameterType.SECURE_STRING, llmSecret);
+                    }
+                    if (req.name().equals(appConfigArn + ":1")) {
+                        return parameterResponse(appConfigArn, 1L, ParameterType.STRING, "{\"app.search.mode\":\"fast\"}");
+                    }
+                    if (req.name().equals(appSecretsArn + ":1")) {
+                        return parameterResponse(appSecretsArn, 1L, ParameterType.SECURE_STRING, "{\"APP_OTHER_SECRET\":\"other-1\"}");
+                    }
+                    return validParameterResponse(req);
+                }))
+            .build();
+
+        // Verify ai.search binding and unique slot alias (baseUrl normalized without trailing whitespace, authScheme omitted)
+        assertThat(config.getValue("tpf.dependency.bindings.search.default.base-url", String.class))
+            .isEqualTo("https://api.exa.ai");
+        assertThat(config.getValue("tpf.dependency.bindings.search.default.api-key", String.class))
+            .isEqualTo("exa_live_secret_987654321");
+        assertThat(config.getValue("tpf.dependency.bindings.search.default.header-name", String.class))
+            .isEqualTo("x-api-key");
+        assertThat(config.getOptionalValue("tpf.dependency.bindings.search.default.auth-scheme", String.class))
+            .isEmpty();
+        assertThat(config.getValue("tpf.dependency.slots.web-search.app_search.base-url", String.class))
+            .isEqualTo("https://api.exa.ai");
+        assertThat(config.getValue("tpf.dependency.slots.web-search.app_search.api-key", String.class))
+            .isEqualTo("exa_live_secret_987654321");
+        assertThat(config.getValue("tpf.dependency.slots.web-search.app_search.header-name", String.class))
+            .isEqualTo("x-api-key");
+        assertThat(config.getOptionalValue("tpf.dependency.slots.web-search.app_search.auth-scheme", String.class))
+            .isEmpty();
+
+        // Verify arbitrary ai.llm category with authScheme: Bearer
+        assertThat(config.getValue("tpf.dependency.bindings.llm.primary.base-url", String.class))
+            .isEqualTo("https://api.llm.example.com/v1");
+        assertThat(config.getValue("tpf.dependency.bindings.llm.primary.api-key", String.class))
+            .isEqualTo("llm_live_secret_abcdef123");
+        assertThat(config.getValue("tpf.dependency.bindings.llm.primary.header-name", String.class))
+            .isEqualTo("Authorization");
+        assertThat(config.getValue("tpf.dependency.bindings.llm.primary.auth-scheme", String.class))
+            .isEqualTo("Bearer");
+        assertThat(config.getValue("tpf.dependency.slots.llm-gateway.app_infer.base-url", String.class))
+            .isEqualTo("https://api.llm.example.com/v1");
+        assertThat(config.getValue("tpf.dependency.slots.llm-gateway.app_infer.api-key", String.class))
+            .isEqualTo("llm_live_secret_abcdef123");
+        assertThat(config.getValue("tpf.dependency.slots.llm-gateway.app_infer.header-name", String.class))
+            .isEqualTo("Authorization");
+        assertThat(config.getValue("tpf.dependency.slots.llm-gateway.app_infer.auth-scheme", String.class))
+            .isEqualTo("Bearer");
+
+        // Verify ordinal 290 beats app-secrets (280) and app-config (270)
+        assertThat(config.getConfigValue("tpf.dependency.bindings.search.default.api-key").getConfigSourceOrdinal())
+            .isEqualTo(290);
+        assertThat(config.getConfigValue("tpf.dependency.bindings.search.default.api-key").getConfigSourceName())
+            .isEqualTo("aws-durable-dependency-bindings");
+        assertThat(config.getConfigValue("APP_OTHER_SECRET").getConfigSourceOrdinal()).isEqualTo(280);
+        assertThat(config.getConfigValue("app.search.mode").getConfigSourceOrdinal()).isEqualTo(270);
+
+        for (var source : config.getConfigSources()) {
+            assertThat(source.toString())
+                .doesNotContain("exa_live_secret_987654321")
+                .doesNotContain("llm_live_secret_abcdef123");
+        }
+    }
+
+    @Test
+    void pinnedWorkerHydratesHttpApiKeyWithAuthSchemeOmittedHeadersAndByodHttp() {
+        String bearerArn = "arn:aws:ssm:us-east-2:224955724730:parameter/tpf/deps/tpf-r4-ohio/env_prod/vector-api/app_read/v1";
+        String minimalArn = "arn:aws:ssm:us-east-2:224955724730:parameter/tpf/deps/tpf-r4-ohio/env_prod/internal-api/app_call/v1";
+
+        String bindingsJson = "["
+            + "{\"bindingId\":\"vector.search\",\"category\":\"ai.vector\",\"credentialVersion\":1,\"endpointMode\":\"DIRECT\","
+            + "\"maxPoolSizePerWorker\":2,\"principalRole\":\"app_read\",\"slotName\":\"vector-api\","
+            + "\"ssmParameterArn\":\"" + bearerArn + "\",\"ssmParameterVersion\":\"1\",\"tier\":\"MANAGED\"},"
+            + "{\"bindingId\":\"internal.byod\",\"category\":\"custom.saas\",\"credentialVersion\":1,\"endpointMode\":\"DIRECT\","
+            + "\"maxPoolSizePerWorker\":2,\"principalRole\":\"app_call\",\"slotName\":\"internal-api\","
+            + "\"ssmParameterArn\":\"" + minimalArn + "\",\"ssmParameterVersion\":\"1\",\"tier\":\"BYOD\"}"
+            + "]";
+        String digest = AwsDurableDeploymentConfigSourceFactory.sha256Digest(bindingsJson.getBytes(StandardCharsets.UTF_8));
+
+        var values = pinnedParameterWorkerValues();
+        values.put("tpf.dependency.bindings.json", bindingsJson);
+        values.put("tpf.dependency.bindings.digest", digest);
+
+        var config = buildSsm(values, new ArrayList<>(), new ArrayList<>(), req -> {
+            if (req.name().equals(bearerArn + ":1")) {
+                return parameterResponse(bearerArn, 1L, ParameterType.SECURE_STRING,
+                    "{\"baseUrl\":\"https://vectors.example.com:8443/api\",\"apiKey\":\"vec_secret_1\",\"authScheme\":\"Bearer\"}");
+            }
+            if (req.name().equals(minimalArn + ":1")) {
+                return parameterResponse(minimalArn, 1L, ParameterType.SECURE_STRING,
+                    "{\"baseUrl\":\"http://internal-api.example.internal:8080\",\"apiKey\":\"byod_secret_2\"}");
+            }
+            return validParameterResponse(req);
+        });
+
+        assertThat(config.getValue("tpf.dependency.bindings.vector.search.base-url", String.class))
+            .isEqualTo("https://vectors.example.com:8443/api");
+        assertThat(config.getValue("tpf.dependency.bindings.vector.search.api-key", String.class))
+            .isEqualTo("vec_secret_1");
+        assertThat(config.getOptionalValue("tpf.dependency.bindings.vector.search.header-name", String.class))
+            .isEmpty();
+        assertThat(config.getValue("tpf.dependency.bindings.vector.search.auth-scheme", String.class))
+            .isEqualTo("Bearer");
+
+        assertThat(config.getValue("tpf.dependency.bindings.internal.byod.base-url", String.class))
+            .isEqualTo("http://internal-api.example.internal:8080");
+        assertThat(config.getValue("tpf.dependency.bindings.internal.byod.api-key", String.class))
+            .isEqualTo("byod_secret_2");
+        assertThat(config.getOptionalValue("tpf.dependency.bindings.internal.byod.header-name", String.class))
+            .isEmpty();
+        assertThat(config.getOptionalValue("tpf.dependency.bindings.internal.byod.auth-scheme", String.class))
+            .isEmpty();
+        assertThat(config.getValue("tpf.dependency.slots.internal-api.app_call.base-url", String.class))
+            .isEqualTo("http://internal-api.example.internal:8080");
+    }
+
+    @Test
+    void httpApiKeyValidationFailsClosedAndNeverLeaksSecrets() {
+        String searchArn = "arn:aws:ssm:us-east-2:224955724730:parameter/tpf/deps/tpf-r4-ohio/env_prod/web-search/app_search/v1";
+        String managedBinding = "[{\"bindingId\":\"search.default\",\"category\":\"ai.search\",\"credentialVersion\":1,"
+            + "\"endpointMode\":\"DIRECT\",\"maxPoolSizePerWorker\":2,\"principalRole\":\"app_search\","
+            + "\"slotName\":\"web-search\",\"ssmParameterArn\":\"" + searchArn + "\","
+            + "\"ssmParameterVersion\":\"1\",\"tier\":\"MANAGED\"}]";
+        var workerValues = pinnedParameterWorkerValues();
+        workerValues.put("tpf.dependency.bindings.json", managedBinding);
+        workerValues.put("tpf.dependency.bindings.digest",
+            AwsDurableDeploymentConfigSourceFactory.sha256Digest(managedBinding.getBytes(StandardCharsets.UTF_8)));
+
+        String secretKey = "UltraApiKeySecret99";
+        List<String> invalidPayloads = List.of(
+            // MANAGED rejects plaintext http://
+            "{\"baseUrl\":\"http://api.exa.ai\",\"apiKey\":\"" + secretKey + "\",\"headerName\":\"x-api-key\"}",
+            // Embedded userinfo
+            "{\"baseUrl\":\"https://user:pass@api.exa.ai\",\"apiKey\":\"" + secretKey + "\"}",
+            "{\"baseUrl\":\"https://@api.exa.ai\",\"apiKey\":\"" + secretKey + "\"}",
+            // Query string or fragment
+            "{\"baseUrl\":\"https://api.exa.ai?k=v\",\"apiKey\":\"" + secretKey + "\"}",
+            "{\"baseUrl\":\"https://api.exa.ai?\",\"apiKey\":\"" + secretKey + "\"}",
+            "{\"baseUrl\":\"https://api.exa.ai#x\",\"apiKey\":\"" + secretKey + "\"}",
+            "{\"baseUrl\":\"https://api.exa.ai#\",\"apiKey\":\"" + secretKey + "\"}",
+            // Missing host, malformed URI, non-http scheme, bad port, control char in baseUrl
+            "{\"baseUrl\":\"https:///v1\",\"apiKey\":\"" + secretKey + "\"}",
+            "{\"baseUrl\":\"ftp://api.exa.ai\",\"apiKey\":\"" + secretKey + "\"}",
+            "{\"baseUrl\":\"https://api.exa.ai /bad\",\"apiKey\":\"" + secretKey + "\"}",
+            "{\"baseUrl\":\"https://api.exa.ai:0\",\"apiKey\":\"" + secretKey + "\"}",
+            "{\"baseUrl\":\"https://api.exa.ai:70000\",\"apiKey\":\"" + secretKey + "\"}",
+            "{\"baseUrl\":\"https://api.exa.ai\\r\\n\",\"apiKey\":\"" + secretKey + "\"}",
+            // Missing or blank apiKey / missing baseUrl / neither connectionUri nor baseUrl+apiKey
+            "{\"baseUrl\":\"https://api.exa.ai\",\"headerName\":\"x-api-key\"}",
+            "{\"baseUrl\":\"https://api.exa.ai\",\"apiKey\":\"   \"}",
+            "{\"apiKey\":\"" + secretKey + "\"}",
+            "{\"schema\":\"app\"}",
+            // apiKey containing CR, LF, or NUL
+            "{\"baseUrl\":\"https://api.exa.ai\",\"apiKey\":\"" + secretKey + "\\r\"}",
+            "{\"baseUrl\":\"https://api.exa.ai\",\"apiKey\":\"" + secretKey + "\\n\"}",
+            "{\"baseUrl\":\"https://api.exa.ai\",\"apiKey\":\"" + secretKey + "\\r\\nInjected: 1\"}",
+            "{\"baseUrl\":\"https://api.exa.ai\",\"apiKey\":\"" + secretKey + "\\u0000\"}",
+            // Invalid headerName (spaces, leading space, colon, CR/LF, >64 chars)
+            "{\"baseUrl\":\"https://api.exa.ai\",\"apiKey\":\"" + secretKey + "\",\"headerName\":\"x api key\"}",
+            "{\"baseUrl\":\"https://api.exa.ai\",\"apiKey\":\"" + secretKey + "\",\"headerName\":\" x-api-key\"}",
+            "{\"baseUrl\":\"https://api.exa.ai\",\"apiKey\":\"" + secretKey + "\",\"headerName\":\"   \"}",
+            "{\"baseUrl\":\"https://api.exa.ai\",\"apiKey\":\"" + secretKey + "\",\"headerName\":\"x-api-key:\"}",
+            "{\"baseUrl\":\"https://api.exa.ai\",\"apiKey\":\"" + secretKey + "\",\"headerName\":\"x-api-key\\r\\n\"}",
+            "{\"baseUrl\":\"https://api.exa.ai\",\"apiKey\":\"" + secretKey + "\",\"headerName\":\"" + "a".repeat(65) + "\"}",
+            // Invalid authScheme (spaces, colon, CR/LF, >32 chars)
+            "{\"baseUrl\":\"https://api.exa.ai\",\"apiKey\":\"" + secretKey + "\",\"authScheme\":\"Bearer token\"}",
+            "{\"baseUrl\":\"https://api.exa.ai\",\"apiKey\":\"" + secretKey + "\",\"authScheme\":\"   \"}",
+            "{\"baseUrl\":\"https://api.exa.ai\",\"apiKey\":\"" + secretKey + "\",\"authScheme\":\"Bearer:\"}",
+            "{\"baseUrl\":\"https://api.exa.ai\",\"apiKey\":\"" + secretKey + "\",\"authScheme\":\"Bearer\\r\\n\"}",
+            "{\"baseUrl\":\"https://api.exa.ai\",\"apiKey\":\"" + secretKey + "\",\"authScheme\":\"" + "b".repeat(33) + "\"}"
+        );
+
+        for (String invalidJson : invalidPayloads) {
+            assertThatThrownBy(() -> buildSsm(workerValues, new ArrayList<>(), new ArrayList<>(), req -> {
+                if (req.name().equals(searchArn + ":1")) {
+                    return parameterResponse(searchArn, 1L, ParameterType.SECURE_STRING, invalidJson);
+                }
+                return validParameterResponse(req);
+            })).as("Payload should fail closed: %s", invalidJson)
+                .isInstanceOf(IllegalStateException.class)
+                .hasMessageNotContaining(secretKey)
+                .hasMessageNotContaining("pass@");
+        }
+
+        // Verify redacted toString() on internal DependencyCredentialPayload and HttpApiKeyParts records
+        String validJson = "{\"baseUrl\":\"https://api.exa.ai\",\"apiKey\":\"" + secretKey
+            + "\",\"headerName\":\"x-api-key\",\"authScheme\":\"Bearer\"}";
+        var payload = AwsDurableDeploymentConfigSourceFactory.parseDependencyCredentialPayload(validJson, "ai.search");
+        var parts = AwsDurableDeploymentConfigSourceFactory.parseHttpApiKeyPayload(payload, "MANAGED");
+        assertThat(payload.toString()).doesNotContain(secretKey).contains("REDACTED");
+        assertThat(parts.toString()).doesNotContain(secretKey).contains("REDACTED");
+    }
+
     private static String singleBindingEntry(String bindingId, String arn, int credVersion, int maxPool) {
         return "{\"bindingId\":\"" + bindingId + "\",\"category\":\"postgres\",\"credentialVersion\":" + credVersion
             + ",\"endpointMode\":\"POOLED\",\"maxPoolSizePerWorker\":" + maxPool
