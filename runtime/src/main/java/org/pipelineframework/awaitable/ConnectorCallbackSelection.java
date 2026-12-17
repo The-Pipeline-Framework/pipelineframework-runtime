@@ -1,7 +1,9 @@
 package org.pipelineframework.awaitable;
 
+import java.util.LinkedHashMap;
 import java.util.Map;
 import java.util.Objects;
+import java.util.Optional;
 import org.pipelineframework.connector.ConnectorBindingName;
 import org.pipelineframework.connector.ConnectorOperationCallbackDescriptor;
 import org.pipelineframework.connector.ConnectorOperationIdentity;
@@ -13,9 +15,21 @@ public record ConnectorCallbackSelection(
     ConnectorOperationIdentity operation,
     int providerMajorVersion,
     ConnectorOperationCallbackDescriptor callback,
-    String endpointResolverClass,
+    Optional<String> endpointResolverClass,
     String authenticatorClass
 ) {
+    public ConnectorCallbackSelection(
+        ConnectorBindingName binding,
+        ConnectorOperationIdentity operation,
+        int providerMajorVersion,
+        ConnectorOperationCallbackDescriptor callback,
+        String endpointResolverClass,
+        String authenticatorClass
+    ) {
+        this(binding, operation, providerMajorVersion, callback,
+            Optional.of(requireClass(endpointResolverClass)), authenticatorClass);
+    }
+
     public ConnectorCallbackSelection {
         Objects.requireNonNull(binding, "binding");
         Objects.requireNonNull(operation, "operation");
@@ -23,7 +37,8 @@ public record ConnectorCallbackSelection(
         if (!operation.kind().equals(ConnectorOperationKind.COMMAND) || providerMajorVersion < 1) {
             throw new IllegalArgumentException("callback selection requires a versioned native Command");
         }
-        endpointResolverClass = requireClass(endpointResolverClass);
+        endpointResolverClass = Objects.requireNonNull(endpointResolverClass, "endpointResolverClass")
+            .map(ConnectorCallbackSelection::requireClass);
         authenticatorClass = requireClass(authenticatorClass);
     }
 
@@ -36,10 +51,17 @@ public record ConnectorCallbackSelection(
     }
 
     public Map<String, Object> contractMetadata() {
-        return Map.of("binding", binding.value(), "provider", operation.providerId().value(),
-            "providerVersion", providerMajorVersion, "operation", operation.operationId(),
-            "operationVersion", operation.majorVersion(), "callback", callback.id(),
-            "payloadType", callback.typeContract().inputType(), "endpointResolver", endpointResolverClass,
-            "authenticator", authenticatorClass, "required", callback.required());
+        Map<String, Object> metadata = new LinkedHashMap<>();
+        metadata.put("binding", binding.value());
+        metadata.put("provider", operation.providerId().value());
+        metadata.put("providerVersion", providerMajorVersion);
+        metadata.put("operation", operation.operationId());
+        metadata.put("operationVersion", operation.majorVersion());
+        metadata.put("callback", callback.id());
+        metadata.put("payloadType", callback.typeContract().inputType());
+        endpointResolverClass.ifPresent(resolver -> metadata.put("endpointResolver", resolver));
+        metadata.put("authenticator", authenticatorClass);
+        metadata.put("required", callback.required());
+        return Map.copyOf(metadata);
     }
 }

@@ -180,6 +180,32 @@ class CommandClientStepRendererTest {
         }
     }
 
+    @Test
+    void rendersStaticBrokerReplyCallbackWithoutEndpointResolverAndCompiles() throws Exception {
+        var operation = ConnectorOperationSelection.command("Start", ConnectorBindingName.of("events"),
+            new ConnectorOperationIdentity(ConnectorProviderId.of("asyncapi.client"), "credit.risk.request", ConnectorOperationKind.COMMAND, 1),
+            1, Map.of(), new ConnectorOperationSelection.CommandSelection(
+                ClassName.get("com.example.search", "SearchIndexDocumentCommandIdGenerator"),
+                CommandDuplicatePolicy.RETURN_RECORDED, CommandPolicy.none()));
+        var callback = new org.pipelineframework.processor.ir.DeferredCompletionSelection.ResolvedConnectorCallback(
+            new org.pipelineframework.connector.ConnectorOperationCallbackDescriptor("risk.reply",
+                new org.pipelineframework.connector.ConnectorOperationTypeContract("JobCompletion", Optional.empty()), true),
+            operation, Optional.empty(), ClassName.get("com.example", "Authenticator"));
+        var completion = new org.pipelineframework.processor.ir.DeferredCompletionSelection(
+            ClassName.get("com.example.search", "FinalResult"), "FinalResult", Optional.of("JobCompletion"),
+            java.time.Duration.ofMinutes(1), java.util.List.of(), "signedResumeToken", "", Map.of(),
+            Optional.of(ClassName.get("com.example", "JobCompletion")), Optional.of(ClassName.get("com.example", "Projector")),
+            Optional.of(callback));
+        var model = commandStepModel().toBuilder().connectorOperationSelection(operation)
+            .deferredCompletionSelection(completion).build();
+        new CommandClientStepRenderer().render(model, generationContext("LOCAL"));
+        String source = generatedSource();
+        assertTrue(!source.contains("endpointResolver"));
+        assertTrue(source.contains("Optional.empty()"));
+        assertTrue(source.contains("deferredCompletion.<SearchIndexDocument, FinalResult>execute(completion, commandInput, callback ->"));
+        compileCallbackAdapter();
+    }
+
     private void compileCallbackAdapter() throws IOException {
         Map<String, String> fixtures = Map.of(
             "com.example.search.SearchIndexDocument", "public record SearchIndexDocument() {}",

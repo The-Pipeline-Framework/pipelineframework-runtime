@@ -338,6 +338,52 @@ public class CommandDeferredCompletionSupportTest {
         }
     }
 
+    @Test
+    void dispatchesStaticBrokerReplyWithoutEndpointResolverSupplyingCorrelationAndSignedResumeToken() throws Exception {
+        when(config.mode()).thenReturn(OrchestratorMode.QUEUE_ASYNC);
+        var bindings = ConnectorBindingRegistry.fromProviders(List.of(new ConnectorBindingDefinition(
+            ConnectorBindingName.of("events"), ConnectorProviderId.of("test.jobs"), 1, ConnectorConfigurationDocument.empty())),
+            List.of(new JobProvider()));
+        bindings.start(ConnectorRuntimeContext.empty()).toCompletableFuture().get(5, TimeUnit.SECONDS);
+        var provider = (JobProvider) bindings.providerInstances().getFirst();
+        var commands = new CommandStepSupport(new ConnectorRegistry(List.of()), bindings, List.of(effects), config);
+        var identity = new ConnectorOperationIdentity(ConnectorProviderId.of("test.jobs"), "start", ConnectorOperationKind.COMMAND, 1);
+        var command = CommandDescriptor.nativeCommand("CheckRisk", new NativeCommandSelector(
+            Optional.of(ConnectorBindingName.of("events")), identity, 1, CommandPolicy.none()), String.class.getName(),
+            String.class.getName(), "test-id", CommandDuplicatePolicy.RETURN_RECORDED, Map.of());
+        var selection = new ConnectorCallbackSelection(ConnectorBindingName.of("events"), identity, 1,
+            provider.operation.callbacks().getFirst(), Optional.empty(), "test.Authenticator");
+        assertFalse(selection.contractMetadata().containsKey("endpointResolver"));
+        var descriptor = new AwaitCompletionDescriptor("CheckRisk", String.class.getName(), String.class.getName(), "ONE_TO_ONE",
+            Duration.ofMinutes(1), "signedResumeToken", "", Map.of(), List.of(), String.class.getName(), String.class.getName(),
+            Function.identity(), Function.identity(), "test.Projector", (input, completion, metadata) -> input + ":" + completion,
+            true, Optional.of(selection));
+        AwaitCoordinator coordinator = coordinator();
+        CommandDeferredCompletionSupport support = support(coordinator);
+        AwaitExecutionContextHolder.set(new AwaitExecutionContext("tenant", "execution", 0,
+            AwaitContinuationMode.DURABLE_HANDOFF, TerminalOutputOwnership.TRANSITION_WORKER, Map.of(), Optional.empty()));
+        PipelineExecutionContextHolder.set(new PipelineExecutionContext("tenant", "execution", 0));
+
+        CompletableFuture<String> result = support.<String, String>execute(descriptor, "order-1",
+            callback -> commands.<String, String>execute(command, (ignored, input) -> "effect-1", "order-1", callback))
+            .subscribeAsCompletionStage().toCompletableFuture();
+        assertTrue(provider.operation.entered.await(5, TimeUnit.SECONDS));
+
+        var ctx = provider.operation.callback.orElseThrow();
+        assertTrue(ctx.optionalCallbackUri().isEmpty());
+        assertTrue(ctx.correlationId().isPresent());
+        assertTrue(ctx.resumeToken().isPresent());
+        provider.operation.response.complete(new CommandOutcome.Succeeded<>("queued", CommandConfirmation.none(), List.of()));
+        var suspended = assertThrows(java.util.concurrent.ExecutionException.class,
+            () -> result.get(5, TimeUnit.SECONDS));
+        assertInstanceOf(AwaitSuspendedException.class, suspended.getCause());
+
+        // Signed token resolves directly via coordinator.resolveCallback without any HTTP endpointResolver
+        AwaitInteractionRecord resolved = coordinator.resolveCallback(ctx.resumeToken().orElseThrow(), System.currentTimeMillis())
+            .await().atMost(Duration.ofSeconds(5));
+        assertEquals(ctx.correlationId().orElseThrow(), resolved.correlationId());
+    }
+
     private AwaitCoordinator coordinator() {
         var coordinator = new AwaitCoordinator();
         coordinator.interactionStores = instances(interactions);

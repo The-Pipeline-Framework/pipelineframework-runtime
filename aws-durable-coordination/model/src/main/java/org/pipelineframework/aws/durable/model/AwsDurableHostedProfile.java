@@ -222,7 +222,8 @@ public final class AwsDurableHostedProfile {
         require(Boolean.TRUE.equals(callback.get("required")) && identity.bindingName().equals(callback.get("binding"))
             && identity.provider().equals(callback.get("provider")) && identity.providerVersion() == version(callback.get("providerVersion"))
             && operation.equals(callback.get("operation")) && operationVersion == version(callback.get("operationVersion"))
-            && javaType(nonBlank(callback.get("authenticator"))) && javaType(nonBlank(callback.get("endpointResolver"))),
+            && javaType(nonBlank(callback.get("authenticator")))
+            && (!callback.containsKey("endpointResolver") || javaType(nonBlank(callback.get("endpointResolver")))),
             "Deferred callback does not match its authorized connector operation");
     }
 
