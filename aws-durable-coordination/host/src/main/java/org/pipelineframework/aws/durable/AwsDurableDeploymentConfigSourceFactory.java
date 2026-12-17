@@ -774,7 +774,7 @@ public final class AwsDurableDeploymentConfigSourceFactory implements ConfigSour
             target.put(prefix + "path-style-access", Boolean.toString(objectParts.pathStyleAccess()));
         } else if (httpApiKeyParts != null) {
             target.put(prefix + "base-url", httpApiKeyParts.baseUrl());
-            target.put(prefix + "api-key", httpApiKeyParts.apiKey());
+            target.put(prefix + "api-key", escapeConfigExpression(httpApiKeyParts.apiKey()));
             if (httpApiKeyParts.headerName() != null) {
                 target.put(prefix + "header-name", httpApiKeyParts.headerName());
             }
@@ -789,6 +789,13 @@ public final class AwsDurableDeploymentConfigSourceFactory implements ConfigSour
                 target.put(prefix + "database", payload.database());
             }
         }
+    }
+
+    private static String escapeConfigExpression(String value) {
+        if (value == null || !value.contains("${")) {
+            return value;
+        }
+        return value.replace("\\", "\\\\").replace("${", "\\${");
     }
 
     private String resolveDependencyParameter(PinnedParameter request) {

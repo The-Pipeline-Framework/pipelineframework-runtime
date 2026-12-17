@@ -1473,6 +1473,52 @@ class AwsDurableDeploymentConfigSourceFactoryTest {
         assertThat(parts.toString()).doesNotContain(secretKey).contains("REDACTED");
     }
 
+    @Test
+    void httpApiKeyPreservesExpressionSyntaxAndBackslashesWithDefaultConfigInterceptors() {
+        String searchArn = "arn:aws:ssm:us-east-2:224955724730:parameter/tpf/deps/tpf-r4-ohio/env_expr/web-search/app_api_client/v1";
+        String bindingsJson = "[{\"bindingId\":\"search.default\",\"category\":\"ai.search\",\"credentialVersion\":1,\"endpointMode\":\"DIRECT\","
+            + "\"maxPoolSizePerWorker\":2,\"principalRole\":\"app_api_client\",\"slotName\":\"web-search\","
+            + "\"ssmParameterArn\":\"" + searchArn + "\",\"ssmParameterVersion\":\"1\",\"tier\":\"MANAGED\"}]";
+        String digest = AwsDurableDeploymentConfigSourceFactory.sha256Digest(bindingsJson.getBytes(StandardCharsets.UTF_8));
+
+        for (String expectedKey : List.of(
+            "literal-${review.key.segment}-key",
+            "literal-${missing.unreferenced.prop}-key",
+            "prefix\\slash-${review.key.segment}-\\tail",
+            "escaped\\${review.key.segment}-end",
+            "plain\\backslash\\no-expr",
+            "double$$dollar-no-expr"
+        )) {
+            String escapedForJson = expectedKey.replace("\\", "\\\\").replace("\"", "\\\"");
+            String secretJson = "{\"baseUrl\":\"https://api.exa.ai\",\"apiKey\":\"" + escapedForJson + "\",\"headerName\":\"x-api-key\"}";
+            var values = pinnedParameterWorkerValues();
+            values.put("tpf.dependency.bindings.json", bindingsJson);
+            values.put("tpf.dependency.bindings.digest", digest);
+            values.put("review.key.segment", "MUST_NOT_EXPAND");
+
+            var config = new SmallRyeConfigBuilder()
+                .addDefaultInterceptors()
+                .withMapping(PipelineOrchestratorConfig.class)
+                .withSources(new PropertiesConfigSource(values, "deployment", 300))
+                .withSources(new AwsDurableDeploymentConfigSourceFactory(
+                    req -> { throw new AssertionError("Secrets Manager must not be read"); },
+                    req -> {
+                        if (req.name().equals(searchArn + ":1")) {
+                            return parameterResponse(searchArn, 1L, ParameterType.SECURE_STRING, secretJson);
+                        }
+                        return validParameterResponse(req);
+                    }))
+                .build();
+
+            assertThat(config.getValue("tpf.dependency.bindings.search.default.api-key", String.class))
+                .as("binding api-key should round-trip verbatim for %s", expectedKey)
+                .isEqualTo(expectedKey);
+            assertThat(config.getValue("tpf.dependency.slots.web-search.app_api_client.api-key", String.class))
+                .as("slot api-key should round-trip verbatim for %s", expectedKey)
+                .isEqualTo(expectedKey);
+        }
+    }
+
     private static String singleBindingEntry(String bindingId, String arn, int credVersion, int maxPool) {
         return "{\"bindingId\":\"" + bindingId + "\",\"category\":\"postgres\",\"credentialVersion\":" + credVersion
             + ",\"endpointMode\":\"POOLED\",\"maxPoolSizePerWorker\":" + maxPool
