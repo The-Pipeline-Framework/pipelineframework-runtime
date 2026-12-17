@@ -192,8 +192,8 @@ public class InboundEventAdmissionService {
         }
 
         Optional<String> validatedKey = idempotencyKey
-            .map(String::trim)
-            .filter(value -> !value.isEmpty() && value.length() <= MAX_IDEMPOTENCY_KEY_LENGTH
+            .map(String::strip)
+            .filter(value -> !value.isBlank() && value.length() <= MAX_IDEMPOTENCY_KEY_LENGTH
                 && value.codePoints().noneMatch(Character::isISOControl));
         if (validatedKey.isEmpty()) {
             return Uni.createFrom().item(InboundEventAdmissionResult.invalid());

@@ -29,10 +29,10 @@ public record InboundEventSelection(
     }
 
     private static String requireNonBlank(String value, String label) {
-        String trimmed = Objects.requireNonNull(value, label + " must not be null").trim();
-        if (trimmed.isEmpty()) {
+        String stripped = Objects.requireNonNull(value, label + " must not be null").strip();
+        if (stripped.isBlank()) {
             throw new IllegalArgumentException(label + " must not be blank");
         }
-        return trimmed;
+        return stripped;
     }
 }

@@ -1,6 +1,7 @@
 package org.pipelineframework.event;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.ArgumentMatchers.eq;
 import static org.mockito.Mockito.mock;
@@ -43,6 +44,19 @@ class InboundEventAdmissionServiceTest {
             InboundEventAuthenticationRequest request
         ) {
             return CompletableFuture.completedFuture(Optional.of(new AuthenticatedInboundEvent("tenant-a", "webhook")));
+        }
+    }
+
+    public static class TestExtractor implements InboundEventIdempotencyExtractor {
+        @Override
+        public Optional<String> extract(
+            org.pipelineframework.connector.InboundEventRequest request,
+            Map<String, List<String>> headers,
+            byte[] rawBody,
+            Object canonicalPayload
+        ) {
+            List<String> values = headers.get("x-key");
+            return values == null || values.isEmpty() ? Optional.empty() : Optional.of(values.getFirst());
         }
     }
 
@@ -120,11 +134,55 @@ class InboundEventAdmissionServiceTest {
             .await().atMost(Duration.ofSeconds(5));
         assertEquals(InboundEventDisposition.DUPLICATE, dupRes.disposition());
 
-        // 4. Missing mandatory idempotency key -> 400 REJECTED_INVALID
+        // 4. Missing or blank (including Unicode EM SPACE) idempotency key -> 400 REJECTED_INVALID
         when(headers.getRequestHeaders()).thenReturn(new MultivaluedHashMap<>());
         var noKey = resource.receive("orders", "order.created", headers,
             new ByteArrayInputStream("{\"orderId\":\"ord-1\"}".getBytes(StandardCharsets.UTF_8)))
             .await().atMost(Duration.ofSeconds(5));
         assertEquals(400, noKey.getStatus());
+
+        for (String blankKey : List.of("   ", "\u2003")) {
+            var blankHeaders = new MultivaluedHashMap<String, String>();
+            blankHeaders.putSingle("ce-id", blankKey);
+            var blankRes = service.admit("orders", "order.created", "POST", "application/json", blankHeaders,
+                "{\"orderId\":\"ord-1\"}".getBytes(StandardCharsets.UTF_8), getClass().getClassLoader())
+                .await().atMost(Duration.ofSeconds(5));
+            assertEquals(InboundEventDisposition.REJECTED_INVALID, blankRes.disposition());
+        }
+
+        // 5. Custom InboundEventIdempotencyExtractor rejects blank/EM SPACE and accepts valid key
+        var customSelection = new InboundEventSelection(
+            ConnectorBindingName.of("custom"),
+            new ConnectorInboundEventIdentity(ConnectorProviderId.of("asyncapi.client"), "order.created", 1),
+            1, "OrderEvent", OrderEvent.class.getName(), TestAuthenticator.class.getName(),
+            Optional.of(TestExtractor.class.getName()));
+        InboundEventHandler customHandler = mock(InboundEventHandler.class);
+        when(customHandler.selection()).thenReturn(customSelection);
+        when(customHandler.admit(eq(new OrderEvent("ord-1")), eq("tenant-a"), eq("evt-1")))
+            .thenReturn(Uni.createFrom().item(new RunAsyncAcceptedDto("exec-c1", false, "/status/exec-c1", 100L)));
+        when(handlers.stream()).thenAnswer(ignored -> Stream.of(handler, customHandler));
+        Instance<TestExtractor> selectedExt = mock(Instance.class);
+        when(extractors.select(TestExtractor.class)).thenReturn(selectedExt);
+        when(selectedExt.get()).thenReturn(new TestExtractor());
+        for (String blankKey : List.of("   ", "\u2003")) {
+            var blankHeaders = new MultivaluedHashMap<String, String>();
+            blankHeaders.putSingle("x-key", blankKey);
+            var blankRes = service.admit("custom", "order.created", "POST", "application/json", blankHeaders,
+                "{\"orderId\":\"ord-1\"}".getBytes(StandardCharsets.UTF_8), getClass().getClassLoader())
+                .await().atMost(Duration.ofSeconds(5));
+            assertEquals(InboundEventDisposition.REJECTED_INVALID, blankRes.disposition());
+        }
+        var okCustomHeaders = new MultivaluedHashMap<String, String>();
+        okCustomHeaders.putSingle("x-key", "evt-1");
+        var okCustomRes = service.admit("custom", "order.created", "POST", "application/json", okCustomHeaders,
+            "{\"orderId\":\"ord-1\"}".getBytes(StandardCharsets.UTF_8), getClass().getClassLoader())
+            .await().atMost(Duration.ofSeconds(5));
+        assertEquals(InboundEventDisposition.ACCEPTED, okCustomRes.disposition());
+
+        // 6. InboundEventSelection rejects Unicode-blank metadata fields
+        assertThrows(IllegalArgumentException.class, () -> new InboundEventSelection(
+            ConnectorBindingName.of("orders"),
+            new ConnectorInboundEventIdentity(ConnectorProviderId.of("asyncapi.client"), "order.created", 1),
+            1, "\u2003", OrderEvent.class.getName(), TestAuthenticator.class.getName(), Optional.empty()));
     }
 }

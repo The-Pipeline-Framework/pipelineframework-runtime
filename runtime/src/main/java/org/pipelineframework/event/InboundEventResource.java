@@ -17,8 +17,15 @@ import jakarta.ws.rs.core.Response;
 import org.pipelineframework.connector.InboundEventAuthenticationRequest;
 
 /**
- * Scale-to-zero HTTP push ingress endpoint for release-pinned inbound event triggers
- * (OpenAPI 3.1 webhooks and AsyncAPI 3.0 HTTP/CloudEvents/SNS push events).
+ * Scale-to-zero HTTP push ingress endpoint for release-pinned JSON and CloudEvents inbound event triggers
+ * (OpenAPI 3.1 webhooks, AsyncAPI 3.0 HTTP/CloudEvents webhooks, and EventBridge API Destinations).
+ *
+ * <p>Requires {@code application/json} or {@code application/*+json} content types. AWS SNS HTTPS push
+ * endpoints using the default {@code text/plain} SNS envelope must verify and classify the SNS envelope first
+ * (for example via {@code AwsSnsWebhookVerifier} so {@code SubscriptionConfirmation} handshakes never enter
+ * pipeline execution admission) and forward verified {@code Notification} payloads to
+ * {@link InboundEventAdmissionService} (or configure SNS subscriptions with
+ * {@code headerContentType=application/json} when delivering raw JSON directly).</p>
  */
 @ApplicationScoped
 @Path(InboundEventResource.DEFAULT_PATH)
