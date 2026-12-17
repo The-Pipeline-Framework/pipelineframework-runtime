@@ -31,6 +31,17 @@ public class CommandDeferredCompletionSupport {
 
     public <I, O> Uni<O> execute(AwaitCompletionDescriptor descriptor, I input,
         ProviderCallbackEndpointResolver endpointResolver, Function<ConnectorCallbackContext, Uni<?>> command) {
+        return execute(descriptor, input,
+            Optional.of(Objects.requireNonNull(endpointResolver, "endpointResolver")), command);
+    }
+
+    public <I, O> Uni<O> execute(AwaitCompletionDescriptor descriptor, I input,
+        Function<ConnectorCallbackContext, Uni<?>> command) {
+        return execute(descriptor, input, Optional.empty(), command);
+    }
+
+    public <I, O> Uni<O> execute(AwaitCompletionDescriptor descriptor, I input,
+        Optional<ProviderCallbackEndpointResolver> endpointResolver, Function<ConnectorCallbackContext, Uni<?>> command) {
         Objects.requireNonNull(descriptor, "descriptor");
         Objects.requireNonNull(input, "input");
         Objects.requireNonNull(endpointResolver, "endpointResolver");
@@ -73,17 +84,29 @@ public class CommandDeferredCompletionSupport {
                         ? registration.callbackToken().orElseThrow(() -> new IllegalStateException("Coordinator callback token is absent"))
                         : tokens.sign(record, record.createdAtEpochMs());
                     var selected = descriptor.callback().orElseThrow();
-                    var policy = allowHttp ? ConnectorCallbackContext.UriPolicy.LOCAL_HTTP
-                        : ConnectorCallbackContext.UriPolicy.HTTPS_ONLY;
-                    var base = new ConnectorCallbackContext(selected.callback().id(), endpointResolver.resolve(
-                        new ProviderCallbackRequest(record.tenantId(), record.interactionId(),
-                            selected.operation(), selected.callback().id())), policy).callbackUri();
-                    if (base.getRawQuery() != null) {
-                        throw new IllegalArgumentException("callback base URI must not contain a query");
+                    if (endpointResolver.isPresent()) {
+                        var policy = allowHttp ? ConnectorCallbackContext.UriPolicy.LOCAL_HTTP
+                            : ConnectorCallbackContext.UriPolicy.HTTPS_ONLY;
+                        var base = new ConnectorCallbackContext(selected.callback().id(), endpointResolver.orElseThrow().resolve(
+                            new ProviderCallbackRequest(record.tenantId(), record.interactionId(),
+                                selected.operation(), selected.callback().id())), policy).callbackUri();
+                        if (base.getRawQuery() != null) {
+                            throw new IllegalArgumentException("callback base URI must not contain a query");
+                        }
+                        String prefix = base.toASCIIString();
+                        callback = ConnectorCallbackContext.forHttpCallback(
+                            selected.callback().id(),
+                            java.net.URI.create(prefix + (prefix.endsWith("/") ? "" : "/") + CALLBACK_PATH + token),
+                            policy,
+                            record.correlationId(),
+                            token);
+                    } else {
+                        callback = ConnectorCallbackContext.forMessageReply(
+                            selected.callback().id(),
+                            record.correlationId(),
+                            token,
+                            Optional.empty());
                     }
-                    String prefix = base.toASCIIString();
-                    callback = new ConnectorCallbackContext(selected.callback().id(), java.net.URI.create(
-                        prefix + (prefix.endsWith("/") ? "" : "/") + CALLBACK_PATH + token), policy);
                 } catch (RuntimeException failure) {
                     return Uni.createFrom().failure(new IllegalStateException("Unable to resolve Command callback endpoint"));
                 }
