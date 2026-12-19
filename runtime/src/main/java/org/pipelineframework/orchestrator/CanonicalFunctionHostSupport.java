@@ -70,26 +70,43 @@ final class CanonicalFunctionHostSupport {
         if (maxBytes < 1) {
             throw new IllegalArgumentException("maxBytes must be positive");
         }
-        return responseInfo -> new BoundedByteArraySubscriber(maxBytes);
+        return responseInfo -> {
+            int status = responseInfo.statusCode();
+            boolean truncateOnLimit = status == 401 || status == 403;
+            return new BoundedByteArraySubscriber(maxBytes, truncateOnLimit);
+        };
     }
 
     static Optional<String> readBoundedUtf8Line(InputStream stream, int maxFrameBytes) throws IOException {
         ByteArrayOutputStream buffer = new ByteArrayOutputStream();
         int b;
+        boolean pendingCrAtLimit = false;
         while ((b = stream.read()) != -1) {
             if (b == '\n') {
                 byte[] bytes = buffer.toByteArray();
                 int len = bytes.length;
-                if (len > 0 && bytes[len - 1] == '\r') {
+                if (!pendingCrAtLimit && len > 0 && bytes[len - 1] == '\r') {
                     len--;
                 }
                 return Optional.of(new String(bytes, 0, len, StandardCharsets.UTF_8));
             }
+            if (pendingCrAtLimit) {
+                throw new ResponseSizeLimitExceededException(
+                    "Foreign stream frame exceeded maximum size of " + maxFrameBytes + " bytes");
+            }
             if (buffer.size() >= maxFrameBytes) {
+                if (b == '\r') {
+                    pendingCrAtLimit = true;
+                    continue;
+                }
                 throw new ResponseSizeLimitExceededException(
                     "Foreign stream frame exceeded maximum size of " + maxFrameBytes + " bytes");
             }
             buffer.write(b);
+        }
+        if (pendingCrAtLimit) {
+            throw new ResponseSizeLimitExceededException(
+                "Foreign stream frame exceeded maximum size of " + maxFrameBytes + " bytes");
         }
         if (buffer.size() == 0) {
             return Optional.empty();
@@ -110,13 +127,15 @@ final class CanonicalFunctionHostSupport {
 
     private static final class BoundedByteArraySubscriber implements HttpResponse.BodySubscriber<byte[]> {
         private final int maxBytes;
+        private final boolean truncateOnLimit;
         private final CompletableFuture<byte[]> body = new CompletableFuture<>();
         private final ByteArrayOutputStream buffer = new ByteArrayOutputStream();
         private final AtomicBoolean done = new AtomicBoolean();
         private Flow.Subscription subscription;
 
-        private BoundedByteArraySubscriber(int maxBytes) {
+        private BoundedByteArraySubscriber(int maxBytes, boolean truncateOnLimit) {
             this.maxBytes = maxBytes;
+            this.truncateOnLimit = truncateOnLimit;
         }
 
         @Override
@@ -138,7 +157,22 @@ final class CanonicalFunctionHostSupport {
             try {
                 for (ByteBuffer item : items) {
                     int remaining = item.remaining();
-                    if (remaining > maxBytes - buffer.size()) {
+                    int available = maxBytes - buffer.size();
+                    if (remaining > available) {
+                        if (truncateOnLimit) {
+                            if (available > 0) {
+                                byte[] prefix = new byte[available];
+                                item.get(prefix);
+                                buffer.writeBytes(prefix);
+                            }
+                            if (done.compareAndSet(false, true)) {
+                                if (subscription != null) {
+                                    subscription.cancel();
+                                }
+                                body.complete(buffer.toByteArray());
+                            }
+                            return;
+                        }
                         fail(new ResponseSizeLimitExceededException(
                             "Foreign function response exceeded maximum size of " + maxBytes + " bytes"));
                         return;

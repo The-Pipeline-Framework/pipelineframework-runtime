@@ -503,7 +503,7 @@ public class AwaitCoordinator {
                     && current.commandAcknowledgement().isPresent()
                     && Boolean.TRUE.equals(current.transportMetadata().get("completionProjectionPending"))) {
                     return settleAcknowledgedCommand(current, CommandDispatchSettlement.SUCCEEDED,
-                        Optional.empty(), remainingRaces)
+                        Optional.empty(), remainingRaces, true)
                         .map(settled -> new AwaitCompletionResult(settled.record(), false));
                 }
                 return Uni.createFrom().item(new AwaitCompletionResult(current, true));
@@ -792,6 +792,12 @@ public class AwaitCoordinator {
 
     private Uni<CommandCompletionSettlementResult> settleAcknowledgedCommand(AwaitInteractionRecord expected,
         CommandDispatchSettlement settlement, Optional<Object> acknowledgement, int remainingRaces) {
+        return settleAcknowledgedCommand(expected, settlement, acknowledgement, remainingRaces, false);
+    }
+
+    private Uni<CommandCompletionSettlementResult> settleAcknowledgedCommand(AwaitInteractionRecord expected,
+        CommandDispatchSettlement settlement, Optional<Object> acknowledgement, int remainingRaces,
+        boolean callbackRecovery) {
         if (remainingRaces == 0) {
             return Uni.createFrom().failure(new IllegalStateException("Command acknowledgement settlement contention"));
         }
@@ -846,7 +852,11 @@ public class AwaitCoordinator {
                     }
                     proposal = projection.map(response -> {
                         metadata.remove("completionProjectionPending");
-                        metadata.put("completionDelivery", "dispatch");
+                        if (callbackRecovery) {
+                            metadata.remove("completionDelivery");
+                        } else {
+                            metadata.put("completionDelivery", "dispatch");
+                        }
                         return commandState(current, AwaitInteractionStatus.COMPLETED, response, current.actor(), metadata,
                             acceptedAcknowledgement, staged, now);
                     }).onFailure(CommandCompletionRejectedException.class).recoverWithItem(failure -> {
@@ -881,7 +891,8 @@ public class AwaitCoordinator {
                         }
                         return Uni.createFrom().item(new CommandCompletionSettlementResult(record,
                             record.status() == AwaitInteractionStatus.COMPLETED));
-                    }).orElseGet(() -> settleAcknowledgedCommand(current, settlement, acknowledgement, remainingRaces - 1)));
+                    }).orElseGet(() -> settleAcknowledgedCommand(
+                        current, settlement, acknowledgement, remainingRaces - 1, callbackRecovery)));
             });
         });
     }
@@ -939,7 +950,7 @@ public class AwaitCoordinator {
                     && current.commandAcknowledgement().isPresent()
                     && Boolean.TRUE.equals(current.transportMetadata().get("completionProjectionPending"))) {
                     return settleAcknowledgedCommand(current, CommandDispatchSettlement.SUCCEEDED,
-                        Optional.empty(), remainingRaces)
+                        Optional.empty(), remainingRaces, true)
                         .map(settled -> new AwaitCompletionResult(settled.record(), false));
                 }
                 return Uni.createFrom().item(new AwaitCompletionResult(current, true));

@@ -164,10 +164,51 @@ public class RestAsyncTransitionCallbackResource {
                 nowEpochMs)
             .chain(committed -> {
                 if (committed.isEmpty()) {
-                    // Another writer (such as a winning worker callback) already advanced the execution.
-                    // Do not steal dispatch settlement or misreport winning work as TIMED_OUT.
+                    // Another writer (or an earlier timeout/callback attempt whose usage write failed)
+                    // already advanced the execution.
                     return activeExecutionStateStore().getExecution(dispatch.tenantId(), dispatch.executionId())
                         .chain(current -> {
+                            if (current.isPresent()
+                                && dispatch.transitionKey().equals(current.get().lastTransitionKey())) {
+                                ExecutionStatus status = current.get().status();
+                                if (status == ExecutionStatus.REMOTE_OUTCOME_UNKNOWN) {
+                                    // Earlier timeout sweep advanced the execution but failed before settlement;
+                                    // retry the deterministic timeout charge before marking settled.
+                                    return recordUsageOrFail(
+                                            dispatch,
+                                            hardTimeoutMs,
+                                            0L,
+                                            StepUsageStatus.TIMED_OUT,
+                                            0L,
+                                            "async-timeout",
+                                            nowEpochMs)
+                                        .chain(() -> activeDispatchStore().markSettled(
+                                            dispatch.tenantId(), dispatch.executionId(), dispatch.transitionKey(), nowEpochMs))
+                                        .invoke(ignored -> releaseReservation(dispatch));
+                                }
+                                if (status == ExecutionStatus.SUCCEEDED
+                                    || status == ExecutionStatus.WAITING_EXTERNAL
+                                    || status == ExecutionStatus.FAILED) {
+                                    // Winning callback advanced the execution and died before settlement, and the
+                                    // dispatch deadline has now passed so retries can no longer settle it.
+                                    StepUsageStatus recoveredStatus = status == ExecutionStatus.FAILED
+                                        ? StepUsageStatus.FAILED
+                                        : (status == ExecutionStatus.WAITING_EXTERNAL
+                                            ? StepUsageStatus.WAITING_EXTERNAL
+                                            : StepUsageStatus.COMPLETED);
+                                    return recordUsageOrFail(
+                                            dispatch,
+                                            hardTimeoutMs,
+                                            0L,
+                                            recoveredStatus,
+                                            0L,
+                                            "async-callback",
+                                            nowEpochMs)
+                                        .chain(() -> activeDispatchStore().markSettled(
+                                            dispatch.tenantId(), dispatch.executionId(), dispatch.transitionKey(), nowEpochMs))
+                                        .invoke(ignored -> releaseReservation(dispatch));
+                                }
+                            }
                             boolean callbackMayBeSettling = current.isPresent()
                                 && (current.get().status() == ExecutionStatus.SUCCEEDED
                                     || current.get().status() == ExecutionStatus.WAITING_EXTERNAL
@@ -333,27 +374,54 @@ public class RestAsyncTransitionCallbackResource {
             }
         }
         return stateCommit.chain(committed -> {
-            boolean applied = committed.isPresent();
-            long recordedFinishedItems = applied ? finishedItemsHolder[0] : 0L;
-            return recordUsageOrFail(
-                    dispatch,
-                    wallMs,
-                    callbackBytes,
-                    usageStatus(wire),
-                    recordedFinishedItems,
-                    applied ? "async-callback" : "async-stale-cas",
-                    now)
-                .chain(() -> activeDispatchStore().markSettled(
-                    dispatch.tenantId(), dispatch.executionId(), dispatch.transitionKey(), now))
-                .map(firstSettlement -> {
-                    releaseReservation(dispatch);
-                    if (!firstSettlement) {
-                        return Response.status(Response.Status.CONFLICT)
-                            .entity("STALE_DISPATCH_CALLBACK").build();
+            if (committed.isPresent()) {
+                long recordedFinishedItems = finishedItemsHolder[0];
+                return recordUsageOrFail(
+                        dispatch,
+                        wallMs,
+                        callbackBytes,
+                        usageStatus(wire),
+                        recordedFinishedItems,
+                        "async-callback",
+                        now)
+                    .chain(() -> activeDispatchStore().markSettled(
+                        dispatch.tenantId(), dispatch.executionId(), dispatch.transitionKey(), now))
+                    .map(firstSettlement -> {
+                        releaseReservation(dispatch);
+                        if (!firstSettlement) {
+                            return Response.status(Response.Status.CONFLICT)
+                                .entity("STALE_DISPATCH_CALLBACK").build();
+                        }
+                        return Response.ok("{\"settled\":true}").build();
+                    });
+            }
+            // CAS lost: check whether this dispatch itself won on an earlier attempt that failed before
+            // settlement. Only retry usage+settlement (under the same deterministic "async-callback" phase)
+            // when the execution's lastTransitionKey matches this dispatch; never double-charge a losing race.
+            return activeExecutionStateStore().getExecution(dispatch.tenantId(), dispatch.executionId())
+                .chain(existing -> {
+                    boolean wonEarlier = existing.isPresent()
+                        && dispatch.transitionKey().equals(existing.get().lastTransitionKey());
+                    if (!wonEarlier) {
+                        return Uni.createFrom().item(Response.status(Response.Status.CONFLICT)
+                            .entity("STALE_EXECUTION_VERSION").build());
                     }
-                    return applied
-                        ? Response.ok("{\"settled\":true}").build()
-                        : Response.status(Response.Status.CONFLICT).entity("STALE_EXECUTION_VERSION").build();
+                    return recordUsageOrFail(
+                            dispatch,
+                            wallMs,
+                            callbackBytes,
+                            usageStatus(wire),
+                            finishedItemsHolder[0],
+                            "async-callback",
+                            now)
+                        .chain(() -> activeDispatchStore().markSettled(
+                            dispatch.tenantId(), dispatch.executionId(), dispatch.transitionKey(), now))
+                        .map(firstSettlement -> {
+                            releaseReservation(dispatch);
+                            return Response.status(Response.Status.CONFLICT)
+                                .entity(firstSettlement ? "STALE_EXECUTION_VERSION" : "STALE_DISPATCH_CALLBACK")
+                                .build();
+                        });
                 });
         });
     }

@@ -186,7 +186,14 @@ public class SqsPipelineTransitionWorker implements PipelineTransitionWorker, Tr
                     throw e;
                 } finally {
                     for (int remaining = index + 1; remaining < messages.size(); remaining++) {
-                        restoreVisibility(messages.get(remaining));
+                        Message unrelated = messages.get(remaining);
+                        try {
+                            restoreVisibility(unrelated);
+                        } catch (RuntimeException restoreError) {
+                            LOG.warnf(restoreError,
+                                "Failed to restore visibility for unrelated SQS response id=%s",
+                                unrelated.messageId());
+                        }
                     }
                 }
             }

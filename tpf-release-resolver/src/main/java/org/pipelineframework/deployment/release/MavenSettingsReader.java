@@ -40,8 +40,8 @@ final class MavenSettingsReader {
             child(root, "profiles").ifPresent(profiles -> elements(profiles, "profile").forEach(profile -> {
                 String id = childText(profile, "id").orElse("");
                 boolean explicitlyActive = active.contains(id);
-                boolean activeByDefault = active.isEmpty() && isActiveByDefault(profile);
-                if (!explicitlyActive && !activeByDefault) return;
+                boolean implicitlyActive = active.isEmpty() && isImplicitlyActivated(profile);
+                if (!explicitlyActive && !implicitlyActive) return;
                 child(profile, "repositories").ifPresent(values -> elements(values, "repository").forEach(repository -> {
                     String repositoryId = childText(repository, "id").orElse("");
                     childText(repository, "url").ifPresent(url -> repositories.add(new Repository(repositoryId, URI.create(url))));
@@ -60,11 +60,20 @@ final class MavenSettingsReader {
         }
     }
 
-    private static boolean isActiveByDefault(Element profile) {
-        return child(profile, "activation")
-            .flatMap(activation -> childText(activation, "activeByDefault"))
-            .map("true"::equalsIgnoreCase)
-            .orElse(false);
+    private static boolean isImplicitlyActivated(Element profile) {
+        Optional<Element> activationOpt = child(profile, "activation");
+        if (activationOpt.isEmpty()) {
+            return false;
+        }
+        Element activation = activationOpt.get();
+        if (childText(activation, "activeByDefault").map("true"::equalsIgnoreCase).orElse(false)) {
+            return true;
+        }
+        // Preserve profiles that declare Maven activation conditions (<property>, <os>, <file>, <jdk>).
+        return child(activation, "property").isPresent()
+            || child(activation, "os").isPresent()
+            || child(activation, "file").isPresent()
+            || child(activation, "jdk").isPresent();
     }
 
     private static Path path(String value) {

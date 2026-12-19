@@ -1068,9 +1068,10 @@ public class DynamoExecutionStateStore
         if (durablePayloadResolver == null) {
             storedResult = storeResultPayload(tenantId, executionId, transitionKey, resultPayload, nowEpochMs);
         } else {
+            ExecutionPayloadContext payloadContext = executionPayloadContext(tenantId, executionId, nowEpochMs);
             ExecutionRecord<Object, Object> execution = getExecutionBlocking(tenantId, executionId, nowEpochMs)
                 .orElseThrow(() -> new IllegalStateException("Execution is unavailable while persisting terminal result: " + executionId));
-            storedResult = storeResultPayload(execution, resultPayload);
+            storedResult = storeResultPayload(execution, resultPayload, payloadContext.remainingResultInlineBudget());
         }
         if (storedResult.inlinePayload().isPresent()) {
             values.put(":result", avS(storedResult.inlinePayload().orElseThrow()));
@@ -2431,7 +2432,8 @@ public class DynamoExecutionStateStore
             resultPayload,
             nowEpochMs,
             context.materializedMulti(),
-            context.ttlEpochS());
+            context.ttlEpochS(),
+            context.remainingResultInlineBudget());
     }
 
     private StoredPayload storeResultPayload(
@@ -2531,8 +2533,12 @@ public class DynamoExecutionStateStore
         var response = dynamoClient().getItem(GetItemRequest.builder()
             .tableName(executionTable())
             .key(executionPrimaryKey(tenantId, executionId))
-            .projectionExpression("#resultShape, #ttl")
-            .expressionAttributeNames(Map.of("#resultShape", RESULT_SHAPE, "#ttl", TTL_EPOCH_S))
+            .projectionExpression("#resultShape, #ttl, #inputPayload, #initialInputPayload")
+            .expressionAttributeNames(Map.of(
+                "#resultShape", RESULT_SHAPE,
+                "#ttl", TTL_EPOCH_S,
+                "#inputPayload", INPUT_PAYLOAD_JSON,
+                "#initialInputPayload", INITIAL_INPUT_PAYLOAD_JSON))
             .consistentRead(true)
             .build());
         Map<String, AttributeValue> item = response == null || response.item() == null ? Map.of() : response.item();
@@ -2541,7 +2547,13 @@ public class DynamoExecutionStateStore
             .plus(java.time.Duration.ofDays(Math.max(1, orchestratorConfig.executionTtlDays())))
             .getEpochSecond();
         long ttlEpochS = readLong(item, TTL_EPOCH_S);
-        return new ExecutionPayloadContext(materializedMulti, ttlEpochS > 0 ? ttlEpochS : fallbackTtl);
+        int existingInputBytes = inlinePayloadBytes(item);
+        int remainingResultInlineBudget = Math.max(0,
+            DynamoExecutionPayloadStore.MAX_CHUNK_BYTES - existingInputBytes);
+        return new ExecutionPayloadContext(
+            materializedMulti,
+            ttlEpochS > 0 ? ttlEpochS : fallbackTtl,
+            remainingResultInlineBudget);
     }
 
     private DynamoExecutionPayloadStore payloadStore() {
@@ -2567,7 +2579,11 @@ public class DynamoExecutionStateStore
         }
     }
 
-    private record ExecutionPayloadContext(boolean materializedMulti, long ttlEpochS) {
+    private record ExecutionPayloadContext(
+        boolean materializedMulti,
+        long ttlEpochS,
+        int remainingResultInlineBudget
+    ) {
     }
 
     private static void putIfPresent(Map<String, AttributeValue> item, String key, String value) {
