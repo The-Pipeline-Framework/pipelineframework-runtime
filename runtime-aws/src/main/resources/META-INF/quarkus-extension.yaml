@@ -1,0 +1,16 @@
+name: "The Pipeline Framework - AWS Runtime Providers"
+description: "Optional AWS DynamoDB, SQS, and S3 providers for The Pipeline Framework runtime"
+metadata:
+  group-id: "org.pipelineframework"
+  artifact: "pipelineframework-runtime-aws"
+  keywords:
+    - "pipeline"
+    - "aws"
+    - "dynamodb"
+    - "sqs"
+    - "s3"
+  guide: "https://pipelineframework.org"
+  categories:
+    - "cloud"
+  status: "stable"
+  unlisted: false
