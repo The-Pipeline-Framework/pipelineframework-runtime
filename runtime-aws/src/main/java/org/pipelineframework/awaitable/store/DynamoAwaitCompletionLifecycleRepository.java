@@ -205,10 +205,15 @@ public final class DynamoAwaitCompletionLifecycleRepository {
         List<AwaitCompletionAdmission> admissions = new ArrayList<>();
         for (Map<String, AttributeValue> projection : response.items()) {
             verifyOpenProjection(projection, tenant);
+            long projectionTtl = ttlValue(projection);
             String interactionId = text(projection.get(INTERACTION_ID));
             Map<String, AttributeValue> admissionItem = strongGet(admissionKey(tenant, interactionId));
             if (admissionItem.isEmpty()) {
-                // An absent fact cannot authorize cleanup of this projection.
+                if (expired(projectionTtl)) {
+                    // DynamoDB TTL may delete the admission fact before deleting its sibling open projection.
+                    continue;
+                }
+                // An absent fact cannot authorize cleanup of an unexpired projection.
                 throw corrupt("Open completion projection has no readable admission fact");
             }
             AwaitCompletionAdmission admission = decodeAdmission(admissionItem);

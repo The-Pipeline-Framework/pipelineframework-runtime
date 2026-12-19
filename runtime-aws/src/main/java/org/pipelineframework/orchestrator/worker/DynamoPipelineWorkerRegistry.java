@@ -141,6 +141,7 @@ public class DynamoPipelineWorkerRegistry implements PipelineWorkerRegistry {
                 ":pk", avS(partitionKey(tenantId, pipelineId)),
                 ":prefix", avS(workerId.map(DynamoPipelineWorkerRegistry::workerSortPrefix).orElse("worker:"))))
             .scanIndexForward(true)
+            .consistentRead(true)
             .build();
         Map<String, WorkerAccumulator> workers = new HashMap<>();
         Map<String, AttributeValue> continuation = Map.of();

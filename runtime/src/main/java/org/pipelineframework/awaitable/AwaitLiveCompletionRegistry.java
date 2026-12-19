@@ -276,29 +276,23 @@ public class AwaitLiveCompletionRegistry {
 
         public void fail(Throwable failure) {
             Objects.requireNonNull(failure, "failure must not be null");
-            List<Pending<O>> rejected;
-            Flow.Subscriber<? super O> current;
+            boolean shouldCloseNow;
             synchronized (lock) {
                 if (terminated) {
                     return;
                 }
                 terminated = true;
                 terminalFailure = failure;
-                rejected = new ArrayList<>(pending);
                 pending.clear();
-                if (subscriberReady && subscriber != null) {
-                    terminalSignalDelivered = true;
-                    current = subscriber;
-                } else {
-                    current = null;
-                }
+                shouldCloseNow = !subscriberReady || subscriber == null;
             }
             failAcceptedWaiters(failure);
             failPermitWaiters(failure);
-            if (current != null) {
-                current.onError(failure);
+            if (shouldCloseNow) {
+                close();
+            } else {
+                drain();
             }
-            close();
         }
 
         private void request(long n) {
@@ -356,15 +350,32 @@ public class AwaitLiveCompletionRegistry {
                     }
                 }
                 for (Pending<O> item : toEmit) {
+                    boolean alreadyTerminated;
+                    synchronized (lock) {
+                        alreadyTerminated = terminated;
+                    }
+                    if (alreadyTerminated) {
+                        failAcceptedWaiter(item.completionKey(), terminalFailure != null
+                            ? terminalFailure
+                            : new IllegalStateException("Live await stream terminated for unit " + key.unitId()));
+                        break;
+                    }
                     try {
                         recordContinuationTelemetry(item);
                         subscriber.onNext(item.item());
                         completeAcceptedWaiter(item.completionKey());
                     } catch (Throwable failure) {
                         failAcceptedWaiter(item.completionKey(), failure);
-                        fail(failure);
-                        finishDrain();
-                        return;
+                        synchronized (lock) {
+                            if (!terminated) {
+                                terminated = true;
+                                terminalFailure = failure;
+                                pending.clear();
+                            }
+                        }
+                        failAcceptedWaiters(failure);
+                        failPermitWaiters(failure);
+                        break;
                     }
                 }
                 synchronized (lock) {
