@@ -162,14 +162,26 @@ public class RestAsyncTransitionCallbackResource {
                 "ASYNC_WORKER_TIMEOUT",
                 "Async worker did not deliver signed callback within " + hardTimeoutMs + "ms",
                 nowEpochMs)
-            .chain(() -> activeDispatchStore().markSettled(
-                dispatch.tenantId(), dispatch.executionId(), dispatch.transitionKey(), nowEpochMs))
-            .chain(firstSettlement -> {
-                releaseReservation(dispatch);
-                if (!firstSettlement) {
-                    return Uni.createFrom().item(false);
+            .chain(committed -> {
+                if (committed.isEmpty()) {
+                    // Another writer (such as a winning worker callback) already advanced the execution.
+                    // Do not steal dispatch settlement or misreport winning work as TIMED_OUT.
+                    return activeExecutionStateStore().getExecution(dispatch.tenantId(), dispatch.executionId())
+                        .chain(current -> {
+                            boolean callbackMayBeSettling = current.isPresent()
+                                && (current.get().status() == ExecutionStatus.SUCCEEDED
+                                    || current.get().status() == ExecutionStatus.WAITING_EXTERNAL
+                                    || current.get().status() == ExecutionStatus.RUNNING);
+                            if (callbackMayBeSettling) {
+                                return Uni.createFrom().item(false);
+                            }
+                            return activeDispatchStore().markSettled(
+                                    dispatch.tenantId(), dispatch.executionId(), dispatch.transitionKey(), nowEpochMs)
+                                .invoke(ignored -> releaseReservation(dispatch))
+                                .replaceWith(false);
+                        });
                 }
-                return recordUsage(
+                return recordUsageOrFail(
                         dispatch,
                         hardTimeoutMs,
                         0L,
@@ -177,7 +189,9 @@ public class RestAsyncTransitionCallbackResource {
                         0L,
                         "async-timeout",
                         nowEpochMs)
-                    .replaceWith(true);
+                    .chain(() -> activeDispatchStore().markSettled(
+                        dispatch.tenantId(), dispatch.executionId(), dispatch.transitionKey(), nowEpochMs))
+                    .invoke(ignored -> releaseReservation(dispatch));
             });
     }
 
@@ -212,9 +226,17 @@ public class RestAsyncTransitionCallbackResource {
                     return Uni.createFrom().item(Response.status(Response.Status.UNAUTHORIZED)
                         .entity("DISPATCH_IDENTITY_MISMATCH").build());
                 }
+                if (dispatch.executionVersion() != callback.executionVersion()) {
+                    return Uni.createFrom().item(Response.status(Response.Status.CONFLICT)
+                        .entity("STALE_EXECUTION_VERSION").build());
+                }
                 if (dispatch.settled()) {
                     return Uni.createFrom().item(Response.status(Response.Status.CONFLICT)
                         .entity("STALE_DISPATCH_CALLBACK").build());
+                }
+                if (now >= dispatch.deadlineEpochMs()) {
+                    return Uni.createFrom().item(Response.status(Response.Status.CONFLICT)
+                        .entity("DISPATCH_DEADLINE_EXCEEDED").build());
                 }
                 long wallMs = dispatch.boundedWorkerWallMs(now);
                 return commitFencedOutcome(dispatch, callback, wallMs, callbackBytes, now);
@@ -230,22 +252,44 @@ public class RestAsyncTransitionCallbackResource {
     ) {
         TransitionWireResult wire = callback.result();
         Uni<Optional<ExecutionRecord<Object, Object>>> stateCommit;
-        long finishedItems = 0L;
+        long[] finishedItemsHolder = new long[] {0L};
         if (wire.outcome() == TransitionWorkerOutcome.COMPLETED) {
             if (wire.pageCompletion() != null && wire.pageCompletion().filter(page -> !page.exhausted()).isPresent()) {
                 return Uni.createFrom().item(Response.status(Response.Status.NOT_IMPLEMENTED)
                     .entity("PAGED_ASYNC_CALLBACK_NOT_SUPPORTED").build());
             }
-            List<SerializedTransitionPayload> outputs = wire.outputPayloads() == null ? List.of() : wire.outputPayloads();
-            Object persistedResult = outputs.size() == 1 ? outputs.get(0) : outputs;
-            finishedItems = outputs.size();
-            stateCommit = activeExecutionStateStore().markSucceeded(
-                dispatch.tenantId(),
-                dispatch.executionId(),
-                callback.executionVersion(),
-                dispatch.transitionKey(),
-                persistedResult,
-                now);
+            if (wire.terminalInputPassthrough()) {
+                stateCommit = activeExecutionStateStore().getExecution(dispatch.tenantId(), dispatch.executionId())
+                    .chain(existing -> {
+                        if (existing.isEmpty()) {
+                            return Uni.createFrom().item(Optional.<ExecutionRecord<Object, Object>>empty());
+                        }
+                        Object retained = unwrapRetainedInput(existing.get().inputPayload());
+                        if (retained instanceof List<?> list) {
+                            finishedItemsHolder[0] = list.size();
+                        } else if (retained != null) {
+                            finishedItemsHolder[0] = 1L;
+                        }
+                        return activeExecutionStateStore().markSucceeded(
+                            dispatch.tenantId(),
+                            dispatch.executionId(),
+                            dispatch.executionVersion(),
+                            dispatch.transitionKey(),
+                            retained,
+                            now);
+                    });
+            } else {
+                List<SerializedTransitionPayload> outputs = wire.outputPayloads() == null ? List.of() : wire.outputPayloads();
+                Object persistedResult = outputs.size() == 1 ? outputs.get(0) : outputs;
+                finishedItemsHolder[0] = outputs.size();
+                stateCommit = activeExecutionStateStore().markSucceeded(
+                    dispatch.tenantId(),
+                    dispatch.executionId(),
+                    dispatch.executionVersion(),
+                    dispatch.transitionKey(),
+                    persistedResult,
+                    now);
+            }
         } else if (wire.outcome() == TransitionWorkerOutcome.WAITING_EXTERNAL) {
             TransitionAwaitSuspension suspension = wire.awaitSuspension();
             if (suspension == null || suspension.unitId() == null || suspension.unitId().isBlank()) {
@@ -255,7 +299,7 @@ public class RestAsyncTransitionCallbackResource {
             stateCommit = activeExecutionStateStore().markWaitingExternal(
                 dispatch.tenantId(),
                 dispatch.executionId(),
-                callback.executionVersion(),
+                dispatch.executionVersion(),
                 dispatch.transitionKey(),
                 suspension.unitId(),
                 suspension.stepIndex(),
@@ -267,39 +311,58 @@ public class RestAsyncTransitionCallbackResource {
             String errorMessage = wire.failure() != null && wire.failure().message() != null
                 ? wire.failure().message()
                 : "Async worker transition failed";
-            stateCommit = activeExecutionStateStore().markTerminalFailure(
-                dispatch.tenantId(),
-                dispatch.executionId(),
-                callback.executionVersion(),
-                ExecutionStatus.FAILED,
-                dispatch.transitionKey(),
-                errorCode,
-                errorMessage,
-                now);
+            if (RemoteTransitionOutcomeUnknownException.class.getName().equals(errorCode)) {
+                stateCommit = activeExecutionStateStore().markRemoteOutcomeUnknown(
+                    dispatch.tenantId(),
+                    dispatch.executionId(),
+                    dispatch.executionVersion(),
+                    dispatch.transitionKey(),
+                    errorCode,
+                    errorMessage,
+                    now);
+            } else {
+                stateCommit = activeExecutionStateStore().markTerminalFailure(
+                    dispatch.tenantId(),
+                    dispatch.executionId(),
+                    dispatch.executionVersion(),
+                    ExecutionStatus.FAILED,
+                    dispatch.transitionKey(),
+                    errorCode,
+                    errorMessage,
+                    now);
+            }
         }
-        final long delta = finishedItems;
-        return stateCommit.chain(committed -> activeDispatchStore().markSettled(
-                dispatch.tenantId(), dispatch.executionId(), dispatch.transitionKey(), now)
-            .chain(firstSettlement -> {
-                releaseReservation(dispatch);
-                if (!firstSettlement) {
-                    return Uni.createFrom().item(Response.status(Response.Status.CONFLICT)
-                        .entity("STALE_DISPATCH_CALLBACK").build());
-                }
-                boolean applied = committed.isPresent();
-                long recordedFinishedItems = applied ? delta : 0L;
-                return recordUsage(
-                        dispatch,
-                        wallMs,
-                        callbackBytes,
-                        usageStatus(wire),
-                        recordedFinishedItems,
-                        applied ? "async-callback" : "async-stale-cas",
-                        now)
-                    .replaceWith(applied
+        return stateCommit.chain(committed -> {
+            boolean applied = committed.isPresent();
+            long recordedFinishedItems = applied ? finishedItemsHolder[0] : 0L;
+            return recordUsageOrFail(
+                    dispatch,
+                    wallMs,
+                    callbackBytes,
+                    usageStatus(wire),
+                    recordedFinishedItems,
+                    applied ? "async-callback" : "async-stale-cas",
+                    now)
+                .chain(() -> activeDispatchStore().markSettled(
+                    dispatch.tenantId(), dispatch.executionId(), dispatch.transitionKey(), now))
+                .map(firstSettlement -> {
+                    releaseReservation(dispatch);
+                    if (!firstSettlement) {
+                        return Response.status(Response.Status.CONFLICT)
+                            .entity("STALE_DISPATCH_CALLBACK").build();
+                    }
+                    return applied
                         ? Response.ok("{\"settled\":true}").build()
-                        : Response.status(Response.Status.CONFLICT).entity("STALE_EXECUTION_VERSION").build());
-            }));
+                        : Response.status(Response.Status.CONFLICT).entity("STALE_EXECUTION_VERSION").build();
+                });
+        });
+    }
+
+    private static Object unwrapRetainedInput(Object inputPayload) {
+        if (inputPayload instanceof ExecutionInputSnapshot snapshot) {
+            return snapshot.payload();
+        }
+        return inputPayload;
     }
 
     private Uni<Boolean> authenticateCallback(
@@ -339,7 +402,7 @@ public class RestAsyncTransitionCallbackResource {
                 callback.releaseVersion(),
                 callback.executionVersion(),
                 callback.transitionKey());
-            return registeredTargets.lifecycleCredentialRef(scope, callback.workerId(), callback.entryId())
+            return registeredTargets.lifecycleReportCredentialRef(scope, callback.workerId(), callback.entryId())
                 .map(reference -> {
                     String secret = WorkerSecretSupport.resolve(
                         Optional.empty(), Optional.of(reference), secretResolver,
@@ -375,7 +438,7 @@ public class RestAsyncTransitionCallbackResource {
         return TransitionWorkerSignature.matches(expected, signature);
     }
 
-    private Uni<Void> recordUsage(
+    private Uni<Void> recordUsageOrFail(
         AsyncTransitionDispatchRecord dispatch,
         long wallMs,
         long responseBytes,
@@ -408,10 +471,8 @@ public class RestAsyncTransitionCallbackResource {
             now);
         return stepUsageRecorder.recordStep(input)
             .replaceWithVoid()
-            .onFailure().recoverWithUni(failure -> {
-                LOG.warnf(failure, "Failed to record async step usage dispatchId=%s", dispatch.dispatchId());
-                return Uni.createFrom().voidItem();
-            });
+            .onFailure().invoke(failure ->
+                LOG.warnf(failure, "Failed to record async step usage before settlement dispatchId=%s", dispatch.dispatchId()));
     }
 
     private void releaseReservation(AsyncTransitionDispatchRecord dispatch) {

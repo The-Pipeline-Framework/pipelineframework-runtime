@@ -290,6 +290,103 @@ class MultiTenantBudgetAndPerimeterTest {
         assertEquals(ExecutionStatus.REMOTE_OUTCOME_UNKNOWN, afterTimeout.status());
         TenantUsageSnapshot usageAfterTimeout = usageStore.getWindowUsage("t1", "2026-12").await().indefinitely();
         assertTrue(usageAfterTimeout.workerMbMs() >= 30_000L * 512L);
+
+        // Version mismatch, late callback after deadline, RemoteTransitionOutcomeUnknownException, and passthrough input
+        ExecutionRecord<Object, Object> exec3 = stateStore.createOrGetExecution(new ExecutionCreateCommand(
+            "t1", "key-3", "orders", "1.0.0", "1.0.0-r1", "retained-input", ExecutionResultShape.SINGLE,
+            Optional.empty(), 0, Optional.empty(), FIXED_EPOCH_MS, futureTtlEpochS)).await().indefinitely().record();
+        ExecutionRecord<Object, Object> claimed3 = stateStore.claimLease(
+            "t1", exec3.executionId(), "coord-1", FIXED_EPOCH_MS, 30_000L).await().indefinitely().orElseThrow();
+        long nowMs = System.currentTimeMillis();
+        AsyncTransitionDispatchRecord passthroughDispatch = new AsyncTransitionDispatchRecord(
+            "disp-passthrough", "t1", claimed3.executionId(), "orders", "1.0.0", "1.0.0-r1",
+            claimed3.version(), 0, 0, "tk-async-3", "worker-1", "entry-1",
+            nowMs - 500L, nowMs + 29_500L, OptionalInt.of(512), 100L,
+            Optional.empty(), false, Optional.empty());
+        assertTrue(dispatchStore.reserveDispatch(passthroughDispatch).await().indefinitely());
+
+        // Mismatched executionVersion rejected with 409
+        AsyncTransitionCallbackEnvelope wrongVersion = new AsyncTransitionCallbackEnvelope(
+            1, "disp-passthrough", "t1", claimed3.executionId(), "orders", "1.0.0", "1.0.0-r1",
+            claimed3.version() + 99, 0, 0, "tk-async-3", "worker-1", "entry-1",
+            new TransitionWireResult(TransitionWorkerOutcome.COMPLETED, List.of(), null, null, false, true, null));
+        byte[] wrongVersionBody = PipelineJson.mapper().writeValueAsBytes(wrongVersion);
+        String nWrong = UUID.randomUUID().toString();
+        String sigWrong = TransitionWorkerSignature.sign(
+            secret, RestTransitionWorkerProtocol.ASYNC_CALLBACK_METHOD,
+            RestTransitionWorkerProtocol.ASYNC_CALLBACK_PATH, ts, nWrong, wrongVersionBody);
+        assertEquals(409, resource.handleCallback(ts, nWrong, sigWrong, wrongVersionBody).await().indefinitely().getStatus());
+
+        // Valid terminalInputPassthrough=true preserves retained input instead of overwriting with empty list
+        AsyncTransitionCallbackEnvelope passthroughCb = new AsyncTransitionCallbackEnvelope(
+            1, "disp-passthrough", "t1", claimed3.executionId(), "orders", "1.0.0", "1.0.0-r1",
+            claimed3.version(), 0, 0, "tk-async-3", "worker-1", "entry-1",
+            new TransitionWireResult(TransitionWorkerOutcome.COMPLETED, List.of(), null, null, false, true, null));
+        byte[] ptBody = PipelineJson.mapper().writeValueAsBytes(passthroughCb);
+        String nPt = UUID.randomUUID().toString();
+        String sigPt = TransitionWorkerSignature.sign(
+            secret, RestTransitionWorkerProtocol.ASYNC_CALLBACK_METHOD,
+            RestTransitionWorkerProtocol.ASYNC_CALLBACK_PATH, ts, nPt, ptBody);
+        assertEquals(200, resource.handleCallback(ts, nPt, sigPt, ptBody).await().indefinitely().getStatus());
+        ExecutionRecord<Object, Object> afterPt =
+            stateStore.getExecution("t1", claimed3.executionId()).await().indefinitely().orElseThrow();
+        assertEquals(ExecutionStatus.SUCCEEDED, afterPt.status());
+        assertEquals("retained-input", afterPt.resultPayload());
+
+        // Late callback past hard deadline rejected with 409 without committing
+        ExecutionRecord<Object, Object> exec4 = stateStore.createOrGetExecution(new ExecutionCreateCommand(
+            "t1", "key-4", "orders", "1.0.0", "1.0.0-r1", "in-4", ExecutionResultShape.SINGLE,
+            Optional.empty(), 0, Optional.empty(), FIXED_EPOCH_MS, futureTtlEpochS)).await().indefinitely().record();
+        ExecutionRecord<Object, Object> claimed4 = stateStore.claimLease(
+            "t1", exec4.executionId(), "coord-1", FIXED_EPOCH_MS, 30_000L).await().indefinitely().orElseThrow();
+        AsyncTransitionDispatchRecord lateDispatch = new AsyncTransitionDispatchRecord(
+            "disp-late", "t1", claimed4.executionId(), "orders", "1.0.0", "1.0.0-r1",
+            claimed4.version(), 0, 0, "tk-async-4", "worker-1", "entry-1",
+            nowMs - 60_000L, nowMs - 1_000L, OptionalInt.of(512), 100L,
+            Optional.empty(), false, Optional.empty());
+        assertTrue(dispatchStore.reserveDispatch(lateDispatch).await().indefinitely());
+        AsyncTransitionCallbackEnvelope lateCb = new AsyncTransitionCallbackEnvelope(
+            1, "disp-late", "t1", claimed4.executionId(), "orders", "1.0.0", "1.0.0-r1",
+            claimed4.version(), 0, 0, "tk-async-4", "worker-1", "entry-1",
+            new TransitionWireResult(TransitionWorkerOutcome.COMPLETED,
+                List.of(new SerializedTransitionPayload("OrderOut", "JSON", "{\"late\":true}")),
+                null, null, false, false, null));
+        byte[] lateBody = PipelineJson.mapper().writeValueAsBytes(lateCb);
+        String nLate = UUID.randomUUID().toString();
+        String sigLate = TransitionWorkerSignature.sign(
+            secret, RestTransitionWorkerProtocol.ASYNC_CALLBACK_METHOD,
+            RestTransitionWorkerProtocol.ASYNC_CALLBACK_PATH, ts, nLate, lateBody);
+        assertEquals(409, resource.handleCallback(ts, nLate, sigLate, lateBody).await().indefinitely().getStatus());
+        assertEquals(ExecutionStatus.RUNNING,
+            stateStore.getExecution("t1", claimed4.executionId()).await().indefinitely().orElseThrow().status());
+
+        // RemoteTransitionOutcomeUnknownException routes to REMOTE_OUTCOME_UNKNOWN instead of FAILED
+        ExecutionRecord<Object, Object> exec5 = stateStore.createOrGetExecution(new ExecutionCreateCommand(
+            "t1", "key-5", "orders", "1.0.0", "1.0.0-r1", "in-5", ExecutionResultShape.SINGLE,
+            Optional.empty(), 0, Optional.empty(), FIXED_EPOCH_MS, futureTtlEpochS)).await().indefinitely().record();
+        ExecutionRecord<Object, Object> claimed5 = stateStore.claimLease(
+            "t1", exec5.executionId(), "coord-1", FIXED_EPOCH_MS, 30_000L).await().indefinitely().orElseThrow();
+        AsyncTransitionDispatchRecord unknownDispatch = new AsyncTransitionDispatchRecord(
+            "disp-unknown", "t1", claimed5.executionId(), "orders", "1.0.0", "1.0.0-r1",
+            claimed5.version(), 0, 0, "tk-async-5", "worker-1", "entry-1",
+            nowMs - 500L, nowMs + 29_500L, OptionalInt.of(512), 100L,
+            Optional.empty(), false, Optional.empty());
+        assertTrue(dispatchStore.reserveDispatch(unknownDispatch).await().indefinitely());
+        AsyncTransitionCallbackEnvelope unknownCb = new AsyncTransitionCallbackEnvelope(
+            1, "disp-unknown", "t1", claimed5.executionId(), "orders", "1.0.0", "1.0.0-r1",
+            claimed5.version(), 0, 0, "tk-async-5", "worker-1", "entry-1",
+            new TransitionWireResult(TransitionWorkerOutcome.FAILED, List.of(), null,
+                new TransitionFailureEnvelope(RemoteTransitionOutcomeUnknownException.class.getName(),
+                    "uncertain remote call"),
+                false, false, null));
+        byte[] unknownBody = PipelineJson.mapper().writeValueAsBytes(unknownCb);
+        String nUnknown = UUID.randomUUID().toString();
+        String sigUnknown = TransitionWorkerSignature.sign(
+            secret, RestTransitionWorkerProtocol.ASYNC_CALLBACK_METHOD,
+            RestTransitionWorkerProtocol.ASYNC_CALLBACK_PATH, ts, nUnknown, unknownBody);
+        assertEquals(200, resource.handleCallback(ts, nUnknown, sigUnknown, unknownBody).await().indefinitely().getStatus());
+        assertEquals(ExecutionStatus.REMOTE_OUTCOME_UNKNOWN,
+            stateStore.getExecution("t1", claimed5.executionId()).await().indefinitely().orElseThrow().status());
     }
 
     @Test

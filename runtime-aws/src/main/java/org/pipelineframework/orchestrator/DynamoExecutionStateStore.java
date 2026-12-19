@@ -862,7 +862,7 @@ public class DynamoExecutionStateStore
         }
         executionIdsByScopedKey.forEach((scopedKey, executionId) -> {
             if (!recordsByExecutionId.containsKey(executionId)) {
-                deleteExecutionKey(scopedKey);
+                deleteExecutionKey(scopedKey, executionId);
             }
         });
 
@@ -2090,7 +2090,7 @@ public class DynamoExecutionStateStore
         if (existing.isPresent()) {
             return existing;
         }
-        deleteExecutionKey(scopedExecutionKey);
+        deleteExecutionKey(scopedExecutionKey, executionId);
         return Optional.empty();
     }
 
@@ -2141,17 +2141,22 @@ public class DynamoExecutionStateStore
         } catch (Exception ignored) {
             // Best-effort cleanup for expired items.
         }
-        deleteExecutionKey(scopedExecutionKey(record.tenantId(), record.executionKey()));
+        deleteExecutionKey(scopedExecutionKey(record.tenantId(), record.executionKey()), record.executionId());
     }
 
-    private void deleteExecutionKey(String scopedExecutionKey) {
+    private void deleteExecutionKey(String scopedExecutionKey, String expectedExecutionId) {
         try {
-            dynamoClient().deleteItem(DeleteItemRequest.builder()
+            DeleteItemRequest.Builder builder = DeleteItemRequest.builder()
                 .tableName(executionKeyTable())
-                .key(Map.of(TENANT_EXECUTION_KEY, avS(scopedExecutionKey)))
-                .build());
+                .key(Map.of(TENANT_EXECUTION_KEY, avS(scopedExecutionKey)));
+            if (expectedExecutionId != null && !expectedExecutionId.isBlank()) {
+                builder.conditionExpression("#execId = :execId")
+                    .expressionAttributeNames(Map.of("#execId", EXECUTION_ID))
+                    .expressionAttributeValues(Map.of(":execId", avS(expectedExecutionId)));
+            }
+            dynamoClient().deleteItem(builder.build());
         } catch (Exception ignored) {
-            // Best-effort cleanup for stale dedup keys.
+            // Best-effort cleanup for stale dedup keys; conditional failures preserve fresh mappings.
         }
     }
 
@@ -2206,11 +2211,13 @@ public class DynamoExecutionStateStore
         });
         putIfPresent(item, LEASE_OWNER, record.leaseOwner());
         putIfPresent(item, LAST_TRANSITION_KEY, record.lastTransitionKey());
-        putInputPayload(item, record, inputCanonicalTypeId);
+        putInputPayload(item, record, inputCanonicalTypeId, true);
         retainInitialInput(item);
         putIfPresent(item, AWAIT_UNIT_ID, record.awaitUnitId());
         if (record.resultPayload() != null) {
-            StoredPayload storedResult = storeResultPayload(record, record.resultPayload());
+            int remainingInlineBudget = Math.max(0,
+                DynamoExecutionPayloadStore.MAX_CHUNK_BYTES - inlinePayloadBytes(item));
+            StoredPayload storedResult = storeResultPayload(record, record.resultPayload(), remainingInlineBudget);
             putStoredPayload(item, RESULT_PAYLOAD_JSON, RESULT_PAYLOAD_REFERENCE, RESULT_PAYLOAD_DIGEST, storedResult);
         }
         putIfPresent(item, ERROR_CODE, record.errorCode());
@@ -2222,12 +2229,16 @@ public class DynamoExecutionStateStore
     private void putInputPayload(
         Map<String, AttributeValue> item,
         ExecutionRecord<Object, Object> record,
-        Optional<String> inputCanonicalTypeId
+        Optional<String> inputCanonicalTypeId,
+        boolean duplicatedForRetention
     ) {
         Object inputPayload = record.inputPayload();
         if (inputPayload == null) {
             return;
         }
+        int maxInlineBytes = duplicatedForRetention
+            ? DynamoExecutionPayloadStore.MAX_CHUNK_BYTES / 2
+            : DynamoExecutionPayloadStore.MAX_CHUNK_BYTES;
         if (inputPayload instanceof ExecutionInputSnapshot snapshot) {
             item.put(INPUT_SHAPE, avS(snapshot.shape().name()));
             snapshot.pipelineContext().ifPresent(context -> {
@@ -2235,10 +2246,23 @@ public class DynamoExecutionStateStore
                 putIfPresent(item, INPUT_PIPELINE_REPLAY_MODE, context.replayMode());
                 putIfPresent(item, INPUT_PIPELINE_CACHE_POLICY, context.cachePolicy());
             });
-            putSerializedInputPayload(item, record, inputCanonicalTypeId, "create", inputPayload, snapshot.payload());
+            putSerializedInputPayload(item, record, inputCanonicalTypeId, "create", inputPayload, snapshot.payload(),
+                maxInlineBytes);
             return;
         }
-        putSerializedInputPayload(item, record, inputCanonicalTypeId, "create", inputPayload, inputPayload);
+        putSerializedInputPayload(item, record, inputCanonicalTypeId, "create", inputPayload, inputPayload,
+            maxInlineBytes);
+    }
+
+    private static int inlinePayloadBytes(Map<String, AttributeValue> item) {
+        int total = 0;
+        for (String attr : List.of(INPUT_PAYLOAD_JSON, INITIAL_INPUT_PAYLOAD_JSON, RESULT_PAYLOAD_JSON)) {
+            AttributeValue value = item.get(attr);
+            if (value != null && value.s() != null) {
+                total += value.s().getBytes(java.nio.charset.StandardCharsets.UTF_8).length;
+            }
+        }
+        return total;
     }
 
     private static void retainInitialInput(Map<String, AttributeValue> item) {
@@ -2272,7 +2296,8 @@ public class DynamoExecutionStateStore
         Optional<String> inputCanonicalTypeId,
         String slot,
         Object originalInput,
-        Object inputPayload
+        Object inputPayload,
+        int maxInlineBytes
     ) {
         SerializedTransitionPayload transitionPayload = null;
         String serialized;
@@ -2291,7 +2316,8 @@ public class DynamoExecutionStateStore
             originalInput,
             serialized,
             record.updatedAtEpochMs(),
-            record.ttlEpochS());
+            record.ttlEpochS(),
+            maxInlineBytes);
         putStoredPayload(item, INPUT_PAYLOAD_JSON, INPUT_PAYLOAD_REFERENCE, INPUT_PAYLOAD_DIGEST, storedInput);
         if (transitionPayload != null) {
             putIfPresent(item, INPUT_PAYLOAD_TYPE_ID, transitionPayload.payloadTypeId());
@@ -2318,7 +2344,8 @@ public class DynamoExecutionStateStore
             originalInput,
             serialized,
             nowEpochMs,
-            context.ttlEpochS());
+            context.ttlEpochS(),
+            DynamoExecutionPayloadStore.MAX_CHUNK_BYTES);
     }
 
     private StoredPayload storeInputPayload(
@@ -2328,7 +2355,8 @@ public class DynamoExecutionStateStore
         Object originalInput,
         String serialized,
         long nowEpochMs,
-        long ttlEpochS
+        long ttlEpochS,
+        int maxInlineBytes
     ) {
         boolean materializedMulti = originalInput instanceof ExecutionInputSnapshot snapshot
             && snapshot.shape() == ExecutionInputShape.MULTI;
@@ -2339,16 +2367,26 @@ public class DynamoExecutionStateStore
             serialized,
             materializedMulti,
             nowEpochMs,
-            ttlEpochS);
+            ttlEpochS,
+            maxInlineBytes);
     }
 
     private StoredPayload storeResultPayload(
         ExecutionRecord<?, ?> record,
         Object resultPayload
     ) {
+        return storeResultPayload(record, resultPayload, DynamoExecutionPayloadStore.MAX_CHUNK_BYTES);
+    }
+
+    private StoredPayload storeResultPayload(
+        ExecutionRecord<?, ?> record,
+        Object resultPayload,
+        int maxInlineBytes
+    ) {
         if (durablePayloadResolver == null) {
             return storeResultPayload(record.tenantId(), record.executionId(), record.lastTransitionKey(), resultPayload,
-                record.updatedAtEpochMs(), record.resultShape() == ExecutionResultShape.MATERIALIZED_MULTI, record.ttlEpochS());
+                record.updatedAtEpochMs(), record.resultShape() == ExecutionResultShape.MATERIALIZED_MULTI, record.ttlEpochS(),
+                maxInlineBytes);
         }
         return storePayload(
             record.tenantId(),
@@ -2358,7 +2396,8 @@ public class DynamoExecutionStateStore
                 canonicalResultPayload(resultPayload)),
             record.resultShape() == ExecutionResultShape.MATERIALIZED_MULTI,
             record.updatedAtEpochMs(),
-            record.ttlEpochS());
+            record.ttlEpochS(),
+            maxInlineBytes);
     }
 
 
@@ -2404,6 +2443,20 @@ public class DynamoExecutionStateStore
         boolean materializedMulti,
         long ttlEpochS
     ) {
+        return storeResultPayload(tenantId, executionId, transitionKey, resultPayload, nowEpochMs,
+            materializedMulti, ttlEpochS, DynamoExecutionPayloadStore.MAX_CHUNK_BYTES);
+    }
+
+    private StoredPayload storeResultPayload(
+        String tenantId,
+        String executionId,
+        String transitionKey,
+        Object resultPayload,
+        long nowEpochMs,
+        boolean materializedMulti,
+        long ttlEpochS,
+        int maxInlineBytes
+    ) {
         return storePayload(
             tenantId,
             executionId,
@@ -2411,7 +2464,8 @@ public class DynamoExecutionStateStore
             toJson(serializeResultPayload(resultPayload)),
             materializedMulti,
             nowEpochMs,
-            ttlEpochS);
+            ttlEpochS,
+            maxInlineBytes);
     }
 
     private Object serializeResultPayload(Object resultPayload) {
@@ -2438,9 +2492,23 @@ public class DynamoExecutionStateStore
         long nowEpochMs,
         long ttlEpochS
     ) {
+        return storePayload(tenantId, executionId, slot, serialized, forceExternal, nowEpochMs, ttlEpochS,
+            DynamoExecutionPayloadStore.MAX_CHUNK_BYTES);
+    }
+
+    private StoredPayload storePayload(
+        String tenantId,
+        String executionId,
+        String slot,
+        String serialized,
+        boolean forceExternal,
+        long nowEpochMs,
+        long ttlEpochS,
+        int maxInlineBytes
+    ) {
         String digest = payloadDigest(serialized);
-        if (!forceExternal && serialized.getBytes(java.nio.charset.StandardCharsets.UTF_8).length
-            <= DynamoExecutionPayloadStore.MAX_CHUNK_BYTES) {
+        int limit = Math.min(maxInlineBytes, DynamoExecutionPayloadStore.MAX_CHUNK_BYTES);
+        if (!forceExternal && serialized.getBytes(java.nio.charset.StandardCharsets.UTF_8).length <= limit) {
             return StoredPayload.inline(serialized, digest);
         }
         String reference = payloadStore().write(tenantId, executionId, slot, serialized, ttlEpochS);

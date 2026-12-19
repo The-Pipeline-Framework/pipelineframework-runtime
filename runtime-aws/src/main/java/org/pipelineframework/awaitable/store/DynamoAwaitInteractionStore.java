@@ -1023,7 +1023,8 @@ public class DynamoAwaitInteractionStore implements
         AwaitInteractionRecord current, AwaitCompletionCommand command
     ) {
         AwaitCompletionAdmission admission = completionAdmission(current, command.nowEpochMs());
-        String status = current.observedCompletionStatus().name();
+        AwaitInteractionStatus targetStatus = current.observedCompletionStatus();
+        String status = targetStatus.name();
         Map<String, String> names = new HashMap<>(Map.of(
             "#version", VERSION, "#status", STATUS, "#updated", UPDATED_AT_EPOCH_MS,
             "#ttl", TTL_EPOCH_S));
@@ -1055,6 +1056,17 @@ public class DynamoAwaitInteractionStore implements
             update.append(", #continuationKey = :continuationKey")
                 .append(", #continuationDue = :continuationDue")
                 .append(", #continuationAttempt = :continuationAttempt");
+        }
+        if (targetStatus.terminal()) {
+            names.put("#pendingTenantKey", QUERY_PENDING_TENANT_KEY);
+            names.put("#pendingAssigneeKey", QUERY_PENDING_ASSIGNEE_KEY);
+            names.put("#pendingGroupKey", QUERY_PENDING_GROUP_KEY);
+            names.put("#pendingStepKey", QUERY_PENDING_STEP_KEY);
+            names.put("#pendingDeadlineSort", QUERY_PENDING_DEADLINE_SORT);
+            names.put("#deadlineKey", QUERY_DEADLINE_KEY);
+            names.put("#deadlineSort", QUERY_DEADLINE_SORT);
+            update.append(" REMOVE #pendingTenantKey, #pendingAssigneeKey, #pendingGroupKey, #pendingStepKey, ")
+                .append("#pendingDeadlineSort, #deadlineKey, #deadlineSort");
         }
         Update parentUpdate = Update.builder()
             .tableName(interactionTable())

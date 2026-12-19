@@ -162,7 +162,8 @@ public class SqsPipelineTransitionWorker implements PipelineTransitionWorker, Tr
             if (messages.isEmpty()) {
                 continue;
             }
-            for (Message message : messages) {
+            for (int index = 0; index < messages.size(); index++) {
+                Message message = messages.get(index);
                 SqsTransitionWorkerResponse response;
                 try {
                     response = decodeResponseMessage(message, command);
@@ -183,6 +184,10 @@ public class SqsPipelineTransitionWorker implements PipelineTransitionWorker, Tr
                 } catch (TransitionWorkerFailureException e) {
                     deleteMessage(responseQueueUrl(), message.receiptHandle());
                     throw e;
+                } finally {
+                    for (int remaining = index + 1; remaining < messages.size(); remaining++) {
+                        restoreVisibility(messages.get(remaining));
+                    }
                 }
             }
         }

@@ -172,12 +172,12 @@ public final class CanonicalFunctionHostOneToManyStep extends ConfigurableStep
         private final AtomicBoolean cancelled = new AtomicBoolean(false);
         private final AtomicBoolean terminated = new AtomicBoolean(false);
         private final AtomicReference<InputStream> activeStream = new AtomicReference<>();
-        private final AtomicReference<BufferedReader> activeReader = new AtomicReference<>();
         private final AtomicReference<CompletableFuture<HttpResponse<InputStream>>> activeRequest = new AtomicReference<>();
         private final AtomicReference<Optional<ForeignDispatchIntent>> reservedIntent =
             new AtomicReference<>(Optional.empty());
         private final long startNanos = System.nanoTime();
         private volatile URI targetUri;
+        private volatile TypedDurablePayload pendingItem;
 
         private DemandDrivenStreamSubscription(
             TypedDurablePayload input,
@@ -224,12 +224,24 @@ public final class CanonicalFunctionHostOneToManyStep extends ConfigurableStep
                 if (cancelled.get() || terminated.get()) {
                     return;
                 }
-                if (activeReader.get() == null && !openStream()) {
+                if (activeStream.get() == null && !openStream()) {
                     return;
                 }
-                BufferedReader reader = activeReader.get();
-                while (!cancelled.get() && !terminated.get() && requested.get() > 0L) {
-                    Optional<String> lineOpt = readLineWithDeadline(reader);
+                InputStream stream = activeStream.get();
+                while (!cancelled.get() && !terminated.get()) {
+                    TypedDurablePayload buffered = pendingItem;
+                    if (buffered != null) {
+                        if (requested.get() <= 0L) {
+                            break;
+                        }
+                        pendingItem = null;
+                        requested.updateAndGet(cur -> cur == Long.MAX_VALUE ? Long.MAX_VALUE : Math.max(0L, cur - 1L));
+                        subscriber.onNext(buffered);
+                        continue;
+                    }
+                    // Bounded 1-frame lookahead when demand reaches 0 so terminal complete/error frames
+                    // are delivered without requiring another item request.
+                    Optional<String> lineOpt = readLineWithDeadline(stream);
                     if (cancelled.get() || terminated.get()) {
                         return;
                     }
@@ -252,7 +264,8 @@ public final class CanonicalFunctionHostOneToManyStep extends ConfigurableStep
             } finally {
                 previous.restore();
                 draining.set(false);
-                if (!cancelled.get() && !terminated.get() && requested.get() > 0L) {
+                if (!cancelled.get() && !terminated.get()
+                    && (requested.get() > 0L || pendingItem == null)) {
                     scheduleDrain();
                 }
             }
@@ -329,14 +342,14 @@ public final class CanonicalFunctionHostOneToManyStep extends ConfigurableStep
                 fail(unknownOutcome("Foreign stream returned HTTP " + status, Optional.empty()));
                 return false;
             }
-            activeReader.set(new BufferedReader(new InputStreamReader(stream, StandardCharsets.UTF_8)));
+            activeStream.set(new java.io.BufferedInputStream(stream));
             return true;
         }
 
-        private Optional<String> readLineWithDeadline(BufferedReader reader) {
+        private Optional<String> readLineWithDeadline(InputStream stream) {
             CompletableFuture<Optional<String>> lineFuture = CompletableFuture.supplyAsync(() -> {
                 try {
-                    return Optional.ofNullable(reader.readLine());
+                    return CanonicalFunctionHostSupport.readBoundedUtf8Line(stream, spec.maxFrameBytes());
                 } catch (IOException io) {
                     throw new java.io.UncheckedIOException(io);
                 }
@@ -375,8 +388,12 @@ public final class CanonicalFunctionHostOneToManyStep extends ConfigurableStep
                         root, spec.stepId(), spec.outputCanonicalTypeId(), spec.outputDefinitionFingerprint(),
                         spec.catalogFingerprint(), spec.catalogue(), PROTOCOL, uri,
                         startNanos, spec.itemIdleTimeout().toMillis());
-                    requested.updateAndGet(cur -> cur == Long.MAX_VALUE ? Long.MAX_VALUE : Math.max(0L, cur - 1L));
-                    subscriber.onNext(validated);
+                    if (requested.get() > 0L) {
+                        requested.updateAndGet(cur -> cur == Long.MAX_VALUE ? Long.MAX_VALUE : Math.max(0L, cur - 1L));
+                        subscriber.onNext(validated);
+                    } else {
+                        pendingItem = validated;
+                    }
                     yield true;
                 }
                 case "complete" -> {
@@ -420,10 +437,6 @@ public final class CanonicalFunctionHostOneToManyStep extends ConfigurableStep
             CompletableFuture<HttpResponse<InputStream>> req = activeRequest.getAndSet(null);
             if (req != null && !req.isDone()) {
                 req.cancel(true);
-            }
-            BufferedReader reader = activeReader.getAndSet(null);
-            if (reader != null) {
-                try { reader.close(); } catch (IOException ignored) { }
             }
             InputStream stream = activeStream.getAndSet(null);
             if (stream != null) {

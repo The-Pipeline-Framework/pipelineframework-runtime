@@ -774,7 +774,7 @@ public class AwaitCoordinator {
 
     public Uni<Optional<AwaitInteractionRecord>> claimCommandDispatch(AwaitInteractionRecord expected) {
         return interactionStore().markDispatching(expected.tenantId(), expected.interactionId(), expected.version(),
-            expected.transportMetadata(), System.currentTimeMillis());
+            dispatchMetadata(expected, Map.of()), System.currentTimeMillis());
     }
 
     public Uni<CommandCompletionSettlementResult> settleCommandDispatch(AwaitInteractionRecord expected,
@@ -934,6 +934,13 @@ public class AwaitCoordinator {
                 if (!same) {
                     return Uni.createFrom().failure(new CommandCompletionRejectedException(
                         "Callback contradicts an admitted completion"));
+                }
+                if (current.status() == AwaitInteractionStatus.COMPLETION_OBSERVED
+                    && current.commandAcknowledgement().isPresent()
+                    && Boolean.TRUE.equals(current.transportMetadata().get("completionProjectionPending"))) {
+                    return settleAcknowledgedCommand(current, CommandDispatchSettlement.SUCCEEDED,
+                        Optional.empty(), remainingRaces)
+                        .map(settled -> new AwaitCompletionResult(settled.record(), false));
                 }
                 return Uni.createFrom().item(new AwaitCompletionResult(current, true));
             }
@@ -1239,7 +1246,7 @@ public class AwaitCoordinator {
         AwaitInteractionStore store = optionalStore.orElseThrow();
         Uni<List<AwaitInteractionRecord>> candidates;
         if (store instanceof AwaitInteractionExecutionLookup lookup) {
-            candidates = lookup.findByExecution(tenantId, executionId, 100);
+            candidates = lookup.findByExecution(tenantId, executionId, Integer.MAX_VALUE);
         } else if (awaitUnitId != null && !awaitUnitId.isBlank()) {
             candidates = store.findByUnit(tenantId, awaitUnitId);
         } else {

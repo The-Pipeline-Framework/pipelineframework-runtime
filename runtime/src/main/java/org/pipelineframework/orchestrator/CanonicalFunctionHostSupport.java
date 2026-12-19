@@ -1,15 +1,24 @@
 package org.pipelineframework.orchestrator;
 
+import java.io.ByteArrayOutputStream;
 import java.io.IOException;
+import java.io.InputStream;
 import java.net.URI;
 import java.net.http.HttpClient;
 import java.net.http.HttpRequest;
+import java.net.http.HttpResponse;
+import java.nio.ByteBuffer;
 import java.nio.charset.StandardCharsets;
 import java.time.Duration;
 import java.time.Instant;
+import java.util.List;
 import java.util.Objects;
 import java.util.Optional;
 import java.util.UUID;
+import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.CompletionStage;
+import java.util.concurrent.Flow;
+import java.util.concurrent.atomic.AtomicBoolean;
 
 import tools.jackson.core.JsonParser;
 import tools.jackson.databind.DeserializationFeature;
@@ -55,6 +64,115 @@ final class CanonicalFunctionHostSupport {
             .followRedirects(HttpClient.Redirect.NEVER)
             .connectTimeout(connectTimeout)
             .build();
+    }
+
+    static HttpResponse.BodyHandler<byte[]> boundedByteArrayBodyHandler(int maxBytes) {
+        if (maxBytes < 1) {
+            throw new IllegalArgumentException("maxBytes must be positive");
+        }
+        return responseInfo -> new BoundedByteArraySubscriber(maxBytes);
+    }
+
+    static Optional<String> readBoundedUtf8Line(InputStream stream, int maxFrameBytes) throws IOException {
+        ByteArrayOutputStream buffer = new ByteArrayOutputStream();
+        int b;
+        while ((b = stream.read()) != -1) {
+            if (b == '\n') {
+                byte[] bytes = buffer.toByteArray();
+                int len = bytes.length;
+                if (len > 0 && bytes[len - 1] == '\r') {
+                    len--;
+                }
+                return Optional.of(new String(bytes, 0, len, StandardCharsets.UTF_8));
+            }
+            if (buffer.size() >= maxFrameBytes) {
+                throw new ResponseSizeLimitExceededException(
+                    "Foreign stream frame exceeded maximum size of " + maxFrameBytes + " bytes");
+            }
+            buffer.write(b);
+        }
+        if (buffer.size() == 0) {
+            return Optional.empty();
+        }
+        byte[] bytes = buffer.toByteArray();
+        int len = bytes.length;
+        if (len > 0 && bytes[len - 1] == '\r') {
+            len--;
+        }
+        return Optional.of(new String(bytes, 0, len, StandardCharsets.UTF_8));
+    }
+
+    static final class ResponseSizeLimitExceededException extends IOException {
+        ResponseSizeLimitExceededException(String message) {
+            super(message);
+        }
+    }
+
+    private static final class BoundedByteArraySubscriber implements HttpResponse.BodySubscriber<byte[]> {
+        private final int maxBytes;
+        private final CompletableFuture<byte[]> body = new CompletableFuture<>();
+        private final ByteArrayOutputStream buffer = new ByteArrayOutputStream();
+        private final AtomicBoolean done = new AtomicBoolean();
+        private Flow.Subscription subscription;
+
+        private BoundedByteArraySubscriber(int maxBytes) {
+            this.maxBytes = maxBytes;
+        }
+
+        @Override
+        public CompletionStage<byte[]> getBody() {
+            return body;
+        }
+
+        @Override
+        public void onSubscribe(Flow.Subscription value) {
+            subscription = Objects.requireNonNull(value, "subscription must not be null");
+            subscription.request(1);
+        }
+
+        @Override
+        public void onNext(List<ByteBuffer> items) {
+            if (done.get()) {
+                return;
+            }
+            try {
+                for (ByteBuffer item : items) {
+                    int remaining = item.remaining();
+                    if (remaining > maxBytes - buffer.size()) {
+                        fail(new ResponseSizeLimitExceededException(
+                            "Foreign function response exceeded maximum size of " + maxBytes + " bytes"));
+                        return;
+                    }
+                    byte[] chunk = new byte[remaining];
+                    item.get(chunk);
+                    buffer.writeBytes(chunk);
+                }
+                subscription.request(1);
+            } catch (RuntimeException failure) {
+                fail(failure);
+            }
+        }
+
+        @Override
+        public void onError(Throwable throwable) {
+            if (done.compareAndSet(false, true)) {
+                body.completeExceptionally(throwable);
+            }
+        }
+
+        @Override
+        public void onComplete() {
+            if (done.compareAndSet(false, true)) {
+                body.complete(buffer.toByteArray());
+            }
+        }
+
+        private void fail(Throwable failure) {
+            if (done.compareAndSet(false, true)) {
+                subscription.cancel();
+                body.completeExceptionally(failure);
+            }
+        }
     }
 
     static boolean isNonRetryableOrUnknown(Throwable failure) {

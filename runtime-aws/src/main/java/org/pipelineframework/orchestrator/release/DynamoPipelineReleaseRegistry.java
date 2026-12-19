@@ -296,7 +296,7 @@ public class DynamoPipelineReleaseRegistry implements PipelineReleaseRegistry {
 
     private List<PipelineReleaseRecord> listBlocking(String tenantId, String pipelineId) {
         Optional<ActivationEvent> active = latestActivation(tenantId, pipelineId);
-        return queryRecords(tenantId, pipelineId, RELEASE_PREFIX, true).items().stream()
+        return queryAllRecords(tenantId, pipelineId, RELEASE_PREFIX, true).stream()
             .filter(item -> RECORD_TYPE_RELEASE.equals(stringValue(item, RECORD_TYPE)))
             .map(item -> toReleaseRecord(item, active))
             .sorted(Comparator.comparingLong(PipelineReleaseRecord::createdAtEpochMs))
@@ -603,6 +603,35 @@ public class DynamoPipelineReleaseRegistry implements PipelineReleaseRegistry {
             || longValue(head, SEQUENCE) != longValue(event, SEQUENCE)) {
             throw new IllegalStateException("Activation head lacks matching immutable event");
         }
+    }
+
+    private List<Map<String, AttributeValue>> queryAllRecords(
+        String tenantId,
+        String pipelineId,
+        String sortPrefix,
+        boolean ascending) {
+        List<Map<String, AttributeValue>> items = new ArrayList<>();
+        Map<String, AttributeValue> startKey = null;
+        do {
+            QueryRequest.Builder request = QueryRequest.builder()
+                .tableName(releaseTable())
+                .keyConditionExpression("#pk = :pk AND begins_with(#sk, :prefix)")
+                .expressionAttributeNames(Map.of("#pk", REGISTRY_KEY, "#sk", REGISTRY_SORT))
+                .expressionAttributeValues(Map.of(
+                    ":pk", avS(partitionKey(tenantId, pipelineId)),
+                    ":prefix", avS(sortPrefix)))
+                .scanIndexForward(ascending)
+                .consistentRead(true);
+            if (startKey != null && !startKey.isEmpty()) {
+                request.exclusiveStartKey(startKey);
+            }
+            QueryResponse response = dynamoClient().query(request.build());
+            if (response.items() != null) {
+                items.addAll(response.items());
+            }
+            startKey = response.lastEvaluatedKey();
+        } while (startKey != null && !startKey.isEmpty());
+        return items;
     }
 
     private QueryResponse queryRecords(

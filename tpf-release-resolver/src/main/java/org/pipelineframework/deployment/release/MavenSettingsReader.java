@@ -39,7 +39,9 @@ final class MavenSettingsReader {
             List<Repository> repositories = new ArrayList<>();
             child(root, "profiles").ifPresent(profiles -> elements(profiles, "profile").forEach(profile -> {
                 String id = childText(profile, "id").orElse("");
-                if (!active.isEmpty() && !active.contains(id)) return;
+                boolean explicitlyActive = active.contains(id);
+                boolean activeByDefault = active.isEmpty() && isActiveByDefault(profile);
+                if (!explicitlyActive && !activeByDefault) return;
                 child(profile, "repositories").ifPresent(values -> elements(values, "repository").forEach(repository -> {
                     String repositoryId = childText(repository, "id").orElse("");
                     childText(repository, "url").ifPresent(url -> repositories.add(new Repository(repositoryId, URI.create(url))));
@@ -56,6 +58,13 @@ final class MavenSettingsReader {
         } catch (Exception e) {
             throw new IllegalArgumentException("Failed to read Maven settings " + source, e);
         }
+    }
+
+    private static boolean isActiveByDefault(Element profile) {
+        return child(profile, "activation")
+            .flatMap(activation -> childText(activation, "activeByDefault"))
+            .map("true"::equalsIgnoreCase)
+            .orElse(false);
     }
 
     private static Path path(String value) {

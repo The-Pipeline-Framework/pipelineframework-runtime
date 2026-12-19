@@ -188,7 +188,9 @@ public final class CanonicalFunctionHostStep extends ConfigurableStep
 
         HttpResponse<byte[]> response;
         try {
-            response = httpClient.send(requestBuilder.build(), HttpResponse.BodyHandlers.ofByteArray());
+            response = httpClient.send(
+                requestBuilder.build(),
+                CanonicalFunctionHostSupport.boundedByteArrayBodyHandler(spec.maxResponseBytes()));
         } catch (InterruptedException interrupted) {
             Thread.currentThread().interrupt();
             CanonicalFunctionHostSupport.settleDispatchIntent(

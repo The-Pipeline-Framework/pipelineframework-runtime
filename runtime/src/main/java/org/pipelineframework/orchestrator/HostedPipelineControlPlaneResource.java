@@ -337,7 +337,7 @@ public class HostedPipelineControlPlaneResource {
         SerializedTransitionPayload serializedPayload,
         PipelineReleaseRecord release
     ) {
-        if (hasExplicitConcretePayloadType(serializedPayload)) {
+        if (isSerializedPayloadMaterialization() || hasExplicitConcretePayloadType(serializedPayload)) {
             return payload;
         }
         Class<?> target = ingressPayloadType(release);
@@ -345,6 +345,13 @@ public class HostedPipelineControlPlaneResource {
             return payload;
         }
         return PipelineJson.mapper().convertValue(payload, target);
+    }
+
+    private boolean isSerializedPayloadMaterialization() {
+        return orchestratorConfig != null
+            && orchestratorConfig.controlPlane() != null
+            && orchestratorConfig.controlPlane().payloadMaterialization()
+                == PipelineOrchestratorConfig.ControlPlaneConfig.PayloadMaterialization.SERIALIZED;
     }
 
     private boolean hasExplicitConcretePayloadType(SerializedTransitionPayload serializedPayload) {
