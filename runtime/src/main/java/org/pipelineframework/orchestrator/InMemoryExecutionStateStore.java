@@ -681,7 +681,8 @@ public class InMemoryExecutionStateStore
     private static ExecutionInputSnapshot normalizeExecutionInputPayload(Object inputPayload) {
         if (inputPayload instanceof ExecutionInputSnapshot snapshot) {
             return new ExecutionInputSnapshot(
-                snapshot.shape(), copySnapshotPayload(snapshot.payload()), snapshot.pipelineContext());
+                snapshot.shape(), copySnapshotPayload(snapshot.payload()), snapshot.pipelineContext(),
+                snapshot.invocationPath());
         }
         return new ExecutionInputSnapshot(ExecutionInputShape.RAW, copySnapshotPayload(inputPayload));
     }
@@ -702,7 +703,8 @@ public class InMemoryExecutionStateStore
     private static Object snapshotValue(Object inputPayload) {
         if (inputPayload instanceof ExecutionInputSnapshot snapshot) {
             return new ExecutionInputSnapshot(
-                snapshot.shape(), copySnapshotPayload(snapshot.payload()), snapshot.pipelineContext());
+                snapshot.shape(), copySnapshotPayload(snapshot.payload()), snapshot.pipelineContext(),
+                snapshot.invocationPath());
         }
         return copySnapshotPayload(inputPayload);
     }

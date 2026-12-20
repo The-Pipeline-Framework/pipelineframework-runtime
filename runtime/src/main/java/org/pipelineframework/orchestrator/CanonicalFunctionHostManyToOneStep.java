@@ -165,7 +165,8 @@ public final class CanonicalFunctionHostManyToOneStep extends ConfigurableStep
                 requestBuilder, spec.sharedSecret(), path, sentinelBytes, spec.stepId(), spec.stepIndex());
 
             return Uni.createFrom().completionStage(() -> httpClient.sendAsync(
-                    requestBuilder.build(), HttpResponse.BodyHandlers.ofByteArray()))
+                    requestBuilder.build(),
+                    CanonicalFunctionHostSupport.boundedByteArrayBodyHandler(spec.maxResponseBytes())))
                 .onFailure().transform(error -> {
                     Throwable upErr = upstreamFailure.get();
                     Throwable resolved = upErr != null

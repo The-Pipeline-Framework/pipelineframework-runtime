@@ -114,7 +114,6 @@ public class DynamoAwaitAdmissionStore implements AwaitAdmissionStore {
         }
         long nowSeconds = Math.max(1, nowEpochMs / 1000);
         Map<Integer, Map<String, AttributeValue>> reservationsBySlot = reservationsBySlot(scope);
-        boolean reconciledExpired = false;
         for (int offset = 0; offset < capacity; offset++) {
             int slot = Math.floorMod(owner.key().hashCode() + offset, capacity);
             Map<String, AttributeValue> existing = reservationsBySlot.getOrDefault(slot, Map.of());
@@ -123,6 +122,11 @@ public class DynamoAwaitAdmissionStore implements AwaitAdmissionStore {
                 return AwaitAdmissionAcquireResult.reused(new AwaitAdmissionReservation(
                     scope, owner, slot, number(existing.get(EXPIRES_AT)) * 1000, text(existing.get(LEASE_TOKEN))));
             }
+        }
+        boolean reconciledExpired = false;
+        for (int offset = 0; offset < capacity; offset++) {
+            int slot = Math.floorMod(owner.key().hashCode() + offset, capacity);
+            Map<String, AttributeValue> existing = reservationsBySlot.getOrDefault(slot, Map.of());
             if (!existing.isEmpty() && number(existing.get(EXPIRES_AT)) > nowSeconds) {
                 continue;
             }
