@@ -593,6 +593,27 @@ class AwsDurableDeploymentConfigSourceFactoryTest {
         assertThat(config.getValue("openai.api-key", String.class)).isEqualTo("sk-live-secret-999");
         assertThat(config.getValue("stripe.webhook.secret", String.class)).isEqualTo("whsec_abc123");
         assertThat(config.getValue("tpf.aws.durable.worker-signing-key", String.class)).isEqualTo(SECRET);
+        assertThat(config.getValue("quarkus.http.host", String.class)).isEqualTo("0.0.0.0");
+
+        // Pinned REST worker overrides lower-ordinal loopback quarkus.http.host=127.0.0.1 so
+        // Quarkus 4 accepts external AWS Lambda Function URL Host headers.
+        var loopbackOverride = new SmallRyeConfigBuilder()
+            .withSources(
+                new PropertiesConfigSource(Map.of("quarkus.http.host", "127.0.0.1"), "app-defaults", 250),
+                new PropertiesConfigSource(values, "test", 100))
+            .withSources(new AwsDurableDeploymentConfigSourceFactory(
+                req -> { throw new AssertionError("Secrets Manager must not be read"); },
+                req -> {
+                    if (req.name().startsWith(configArn + ":")) {
+                        return parameterResponse(configArn, 1L, ParameterType.STRING, configJson);
+                    }
+                    if (req.name().startsWith(secretsArn + ":")) {
+                        return parameterResponse(secretsArn, 1L, ParameterType.SECURE_STRING, secretsJson);
+                    }
+                    return validParameterResponse(req);
+                }))
+            .build();
+        assertThat(loopbackOverride.getValue("quarkus.http.host", String.class)).isEqualTo("0.0.0.0");
 
         // Reject reserved platform keys (dotted, dashed, uppercase env-var)
         for (String reserved : List.of("pipeline.orchestrator.mode", "PIPELINE_ORCHESTRATOR_STATE_PROVIDER",
