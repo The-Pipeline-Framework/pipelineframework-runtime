@@ -413,6 +413,11 @@ public final class AwsDurableDeploymentConfigSourceFactory implements ConfigSour
         }
         resolved.put(PREFIX + "worker-signing-key", workerParameter != null
             ? resolve(workerParameter) : resolve(workerSecret));
+        // Pinned REST workers serve AWS Lambda Function URL traffic whose Host header is
+        // *.lambda-url.<region>.on.aws. Quarkus 4 enables strict loopback-only Host validation
+        // whenever quarkus.http.host=127.0.0.1 is inherited from app defaults, silently rejecting
+        // real Function URL probes with HTTP 400. Force 0.0.0.0 inside the virtual HTTP bridge.
+        resolved.put("quarkus.http.host", "0.0.0.0");
         var sources = new java.util.ArrayList<ConfigSource>(4);
         sources.add(new PinnedSecrets(resolved));
         Map<String, String> dependencyProperties = dependencyBindings.isEmpty() ? Map.of()
