@@ -362,6 +362,63 @@ class ExecutionDurablePayloadResolverTest {
         }
     }
 
+    @Test
+    void serializedModeEncodesInitialInputWithTplWrapperCanonically() {
+        PipelineReleaseRegistry registry = mock(PipelineReleaseRegistry.class);
+        PipelineContractDescriptor contract = new PipelineContractDescriptor(3, "wrapped", "1", "contract", null, null,
+            null, false, null, List.of(
+                new PipelineBundleStepDescriptor(0, "input", "object", "ONE_TO_ONE", "WrappedInput", "WrappedInput", null, null, null)),
+            PipelineBundleCapabilities.defaults(), Map.of(
+                "Email", Map.of(
+                    "runtimeClass", Email.class.getName(),
+                    "definitionFingerprint", "email-fp",
+                    "definition", Map.of("kind", "wrapper", "id", "Email",
+                        "wraps", Map.of("kind", "scalar", "id", "string"))),
+                "WrappedInput", Map.of(
+                    "runtimeClass", WrappedInput.class.getName(),
+                    "definitionFingerprint", "wrapped-input-fp",
+                    "definition", Map.of("kind", "record", "id", "WrappedInput",
+                        "fields", List.of(Map.of("name", "email", "presence", "REQUIRED", "nullability", "NON_NULL",
+                            "type", Map.of("kind", "named", "id", "Email")))))),
+            "catalog");
+        PipelineReleaseRecord release = mock(PipelineReleaseRecord.class);
+        when(release.tenantId()).thenReturn("tenant");
+        when(release.pipelineId()).thenReturn("wrapped");
+        when(release.contractVersion()).thenReturn("1");
+        when(release.releaseVersion()).thenReturn("release");
+        when(release.contract()).thenReturn(contract);
+        when(registry.get("tenant", "wrapped", "release")).thenReturn(Uni.createFrom().item(Optional.of(release)));
+
+        ExecutionDurablePayloadResolver resolver = new ExecutionDurablePayloadResolver();
+        resolver.releaseRegistry = registry;
+        resolver.codec = new JsonDurablePayloadCodec();
+        resolver.orchestratorConfig = mock(PipelineOrchestratorConfig.class);
+        var controlPlane = mock(PipelineOrchestratorConfig.ControlPlaneConfig.class);
+        when(resolver.orchestratorConfig.controlPlane()).thenReturn(controlPlane);
+        when(controlPlane.payloadMaterialization()).thenReturn(
+            PipelineOrchestratorConfig.ControlPlaneConfig.PayloadMaterialization.SERIALIZED);
+
+        @SuppressWarnings("unchecked")
+        ExecutionRecord<Object, Object> exec = mock(ExecutionRecord.class);
+        when(exec.tenantId()).thenReturn("tenant");
+        when(exec.pipelineId()).thenReturn("wrapped");
+        when(exec.contractVersion()).thenReturn("1");
+        when(exec.releaseVersion()).thenReturn("release");
+        when(exec.executionId()).thenReturn("exec-1");
+        when(exec.currentStepIndex()).thenReturn(0);
+        when(exec.resultShape()).thenReturn(ExecutionResultShape.SINGLE);
+
+        String stored = resolver.encode(exec, ExecutionDurablePayloadResolver.Slot.INPUT,
+            new WrappedInput(new Email("ada@example.com")));
+        TypedDurablePayload decoded = assertInstanceOf(TypedDurablePayload.class,
+            resolver.decode(exec, ExecutionDurablePayloadResolver.Slot.INPUT, stored));
+        assertEquals("{\"email\":\"ada@example.com\"}",
+            new String(decoded.payload(), java.nio.charset.StandardCharsets.UTF_8));
+    }
+
+    private record Email(String value) { }
+    private record WrappedInput(Email email) { }
+
     private static ExecutionDurablePayloadResolver serializedResolver() {
         ExecutionDurablePayloadResolver resolver = resolver();
         resolver.orchestratorConfig = mock(PipelineOrchestratorConfig.class);

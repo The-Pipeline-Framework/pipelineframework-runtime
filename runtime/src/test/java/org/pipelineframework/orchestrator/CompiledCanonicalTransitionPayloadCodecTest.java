@@ -238,6 +238,244 @@ class CompiledCanonicalTransitionPayloadCodecTest {
         assertEquals(new ConcreteResult(value), nested.decode(nested.encode(new ConcreteResult(value))));
     }
 
+    @Test
+    void roundTripsTplWrappersAcrossRootFieldsCollectionsMapsAndOptionalCarriers() {
+        var contract = contract(Map.of(
+            "Email", Map.of(
+                "runtimeClass", EmailWrapper.class.getName(),
+                "definitionFingerprint", "Email",
+                "definition", Map.of(
+                    "kind", "wrapper", "id", "Email",
+                    "wraps", Map.of("kind", "scalar", "id", "string"),
+                    "format", "email")),
+            "Count", Map.of(
+                "runtimeClass", CountWrapper.class.getName(),
+                "definitionFingerprint", "Count",
+                "definition", Map.of(
+                    "kind", "wrapper", "id", "Count",
+                    "wraps", Map.of("kind", "scalar", "id", "int32"),
+                    "minimum", 1)),
+            "WrapperRequest", Map.of(
+                "runtimeClass", WrapperRequest.class.getName(),
+                "definitionFingerprint", "WrapperRequest",
+                "definition", Map.of(
+                    "kind", "record", "id", "WrapperRequest",
+                    "fields", List.of(
+                        Map.of("name", "primary", "presence", "REQUIRED", "nullability", "NON_NULL",
+                            "type", Map.of("kind", "named", "id", "Email")),
+                        Map.of("name", "count", "presence", "REQUIRED", "nullability", "NON_NULL",
+                            "type", Map.of("kind", "named", "id", "Count")),
+                        Map.of("name", "secondary", "presence", "OPTIONAL", "nullability", "NULLABLE",
+                            "type", Map.of("kind", "named", "id", "Email")),
+                        Map.of("name", "cc", "presence", "REQUIRED", "nullability", "NON_NULL", "repeated", true,
+                            "type", Map.of("kind", "named", "id", "Email")),
+                        Map.of("name", "labels", "presence", "REQUIRED", "nullability", "NON_NULL",
+                            "type", Map.of("kind", "map",
+                                "key", Map.of("kind", "scalar", "id", "string"),
+                                "value", Map.of("kind", "named", "id", "Email"))))))));
+
+        // Root wrapper round-trip
+        var rootWrapperCodec = new CompiledCanonicalTransitionPayloadCodec(framing, contract, "Email", "Email");
+        var rootInput = framing.encode(new TypedDurablePayload("Email", "Email", "catalog",
+            JsonDurablePayloadCodec.ENCODING, JsonDurablePayloadCodec.ENCODING_VERSION,
+            "\"root@example.com\"".getBytes(StandardCharsets.UTF_8)));
+        assertEquals(new EmailWrapper("root@example.com"), rootWrapperCodec.decode(rootInput));
+        var encodedRoot = rootWrapperCodec.encode(new EmailWrapper("root@example.com"));
+        assertEquals("\"root@example.com\"",
+            new String(((TypedDurablePayload) framing.decode(encodedRoot)).payload(), StandardCharsets.UTF_8));
+
+        // Record containing wrappers in required, nullable/optional, repeated, and map positions
+        var reqCodec = new CompiledCanonicalTransitionPayloadCodec(framing, contract, "WrapperRequest", "WrapperRequest");
+        String plainJson = """
+            {"primary":"ada@example.com","count":3,"secondary":"backup@example.com",\
+            "cc":["one@example.com","two@example.com"],"labels":{"owner":"owner@example.com"}}""";
+        var plainPayload = framing.encode(new TypedDurablePayload("WrapperRequest", "WrapperRequest", "catalog",
+            JsonDurablePayloadCodec.ENCODING, JsonDurablePayloadCodec.ENCODING_VERSION,
+            plainJson.getBytes(StandardCharsets.UTF_8)));
+        var expected = new WrapperRequest(
+            new EmailWrapper("ada@example.com"),
+            new CountWrapper(3),
+            org.pipelineframework.type.CanonicalFieldValue.of(new EmailWrapper("backup@example.com")),
+            List.of(new EmailWrapper("one@example.com"), new EmailWrapper("two@example.com")),
+            Map.of("owner", new EmailWrapper("owner@example.com")));
+        assertEquals(expected, reqCodec.decode(plainPayload));
+        var reEncoded = reqCodec.encode(expected);
+        assertEquals(expected, reqCodec.decode(reEncoded));
+        String emitted = new String(((TypedDurablePayload) framing.decode(reEncoded)).payload(), StandardCharsets.UTF_8);
+        assertTrue(emitted.contains("\"primary\":\"ada@example.com\""));
+        assertTrue(emitted.contains("\"count\":3"));
+        assertFalse(emitted.contains("\"value\""));
+
+        // Absent & null optional wrapper fields
+        var absentPayload = framing.encode(new TypedDurablePayload("WrapperRequest", "WrapperRequest", "catalog",
+            JsonDurablePayloadCodec.ENCODING, JsonDurablePayloadCodec.ENCODING_VERSION,
+            "{\"primary\":\"ada@example.com\",\"count\":1,\"cc\":[],\"labels\":{}}".getBytes(StandardCharsets.UTF_8)));
+        var decodedAbsent = (WrapperRequest) reqCodec.decode(absentPayload);
+        assertTrue(decodedAbsent.secondary().isAbsent());
+        var nullPayload = framing.encode(new TypedDurablePayload("WrapperRequest", "WrapperRequest", "catalog",
+            JsonDurablePayloadCodec.ENCODING, JsonDurablePayloadCodec.ENCODING_VERSION,
+            "{\"primary\":\"ada@example.com\",\"count\":1,\"secondary\":null,\"cc\":[],\"labels\":{}}".getBytes(StandardCharsets.UTF_8)));
+        var decodedNull = (WrapperRequest) reqCodec.decode(nullPayload);
+        assertTrue(decodedNull.secondary().isNull());
+    }
+
+    @Test
+    void roundTripsTplNestedVariantUnionsAcrossRecordWrapperScalarMapNestedAndValueFieldPayloads() {
+        var contract = contract(Map.of(
+            "Email", Map.of(
+                "runtimeClass", EmailWrapper.class.getName(),
+                "definitionFingerprint", "Email",
+                "definition", Map.of(
+                    "kind", "wrapper", "id", "Email",
+                    "wraps", Map.of("kind", "scalar", "id", "string"),
+                    "format", "email")),
+            "ValueNamedRecord", recordDefinition("ValueNamedRecord", ValueNamedRecord.class, "value", "string", "scalar"),
+            "InnerLeaf", recordDefinition("InnerLeaf", InnerLeaf.class, "id", "string", "scalar"),
+            "InnerUnion", Map.of(
+                "runtimeClass", InnerUnion.class.getName(),
+                "definitionFingerprint", "InnerUnion",
+                "definition", Map.of(
+                    "kind", "union", "id", "InnerUnion",
+                    "variants", List.of(
+                        Map.of("discriminator", "leaf", "payload", Map.of("kind", "named", "id", "InnerLeaf"))))),
+            "TplOutcome", Map.of(
+                "runtimeClass", TplOutcome.class.getName(),
+                "definitionFingerprint", "TplOutcome",
+                "definition", Map.of(
+                    "kind", "union", "id", "TplOutcome",
+                    "variants", List.of(
+                        Map.of("discriminator", "byEmail", "payload", Map.of("kind", "named", "id", "Email")),
+                        Map.of("discriminator", "rawText", "payload", Map.of("kind", "scalar", "id", "string")),
+                        Map.of("discriminator", "tags", "payload", Map.of("kind", "map",
+                            "key", Map.of("kind", "scalar", "id", "string"),
+                            "value", Map.of("kind", "scalar", "id", "string"))),
+                        Map.of("discriminator", "nested", "payload", Map.of("kind", "named", "id", "InnerUnion")),
+                        Map.of("discriminator", "valueBox", "payload", Map.of("kind", "named", "id", "ValueNamedRecord")))))));
+
+        var codec = new CompiledCanonicalTransitionPayloadCodec(framing, contract, "TplOutcome", "TplOutcome");
+
+        // 1. Wrapper variant (both 3-field and 2-field plain JSON)
+        var byEmail = new TplOutcome.ByEmail(new EmailWrapper("ada@example.com"));
+        var encodedEmail = codec.encode(byEmail);
+        assertEquals("{\"discriminator\":\"byEmail\",\"case\":\"ByEmail\",\"value\":\"ada@example.com\"}",
+            new String(((TypedDurablePayload) framing.decode(encodedEmail)).payload(), StandardCharsets.UTF_8));
+        assertEquals(byEmail, codec.decode(encodedEmail));
+        assertEquals(byEmail, codec.decode(framing.encode(new TypedDurablePayload("TplOutcome", "TplOutcome", "catalog",
+            JsonDurablePayloadCodec.ENCODING, JsonDurablePayloadCodec.ENCODING_VERSION,
+            "{\"discriminator\":\"byEmail\",\"value\":\"ada@example.com\"}".getBytes(StandardCharsets.UTF_8)))));
+
+        // 2. Scalar variant
+        var rawText = new TplOutcome.RawText("hello");
+        assertEquals(rawText, codec.decode(codec.encode(rawText)));
+        assertEquals(rawText, codec.decode(framing.encode(new TypedDurablePayload("TplOutcome", "TplOutcome", "catalog",
+            JsonDurablePayloadCodec.ENCODING, JsonDurablePayloadCodec.ENCODING_VERSION,
+            "{\"discriminator\":\"rawText\",\"value\":\"hello\"}".getBytes(StandardCharsets.UTF_8)))));
+
+        // 3. Map variant
+        var tags = new TplOutcome.Tags(Map.of("env", "staging"));
+        assertEquals(tags, codec.decode(codec.encode(tags)));
+
+        // 4. Nested TPL union variant (both 3-field and 2-field)
+        var nested = new TplOutcome.Nested(new InnerUnion.Leaf(new InnerLeaf("leaf-1")));
+        assertEquals(nested, codec.decode(codec.encode(nested)));
+        assertEquals(nested, codec.decode(framing.encode(new TypedDurablePayload("TplOutcome", "TplOutcome", "catalog",
+            JsonDurablePayloadCodec.ENCODING, JsonDurablePayloadCodec.ENCODING_VERSION,
+            "{\"discriminator\":\"nested\",\"value\":{\"discriminator\":\"leaf\",\"value\":{\"id\":\"leaf-1\"}}}"
+                .getBytes(StandardCharsets.UTF_8)))));
+
+        // 5. Payload record whose own single field is named "value"
+        var valueBox = new TplOutcome.ValueBox(new ValueNamedRecord("plain-inner"));
+        var encodedValueBox = codec.encode(valueBox);
+        assertEquals("{\"discriminator\":\"valueBox\",\"case\":\"ValueBox\",\"value\":{\"value\":\"plain-inner\"}}",
+            new String(((TypedDurablePayload) framing.decode(encodedValueBox)).payload(), StandardCharsets.UTF_8));
+        assertEquals(valueBox, codec.decode(encodedValueBox));
+        assertEquals(valueBox, codec.decode(framing.encode(new TypedDurablePayload("TplOutcome", "TplOutcome", "catalog",
+            JsonDurablePayloadCodec.ENCODING, JsonDurablePayloadCodec.ENCODING_VERSION,
+            "{\"discriminator\":\"valueBox\",\"value\":{\"value\":\"plain-inner\"}}".getBytes(StandardCharsets.UTF_8)))));
+    }
+
+    @Test
+    void directMarkerUnionRecordWithSingleValueFieldIsNotUnwrapped() {
+        var contract = contract(Map.of(
+            "DirectValueRecord", recordDefinition("DirectValueRecord", DirectValueRecord.class, "value", "string", "scalar"),
+            "DirectValueUnion", Map.of(
+                "runtimeClass", DirectValueUnion.class.getName(),
+                "definitionFingerprint", "DirectValueUnion",
+                "definition", Map.of(
+                    "kind", "union", "id", "DirectValueUnion",
+                    "variants", List.of(
+                        Map.of("discriminator", "directValueRecord",
+                            "payload", Map.of("kind", "named", "id", "DirectValueRecord")))))));
+        var codec = new CompiledCanonicalTransitionPayloadCodec(framing, contract, "DirectValueUnion", "DirectValueUnion");
+        var value = new DirectValueRecord("keep-object");
+        var encoded = codec.encode(value);
+        assertEquals("{\"discriminator\":\"directValueRecord\",\"case\":\"DirectValueRecord\",\"value\":{\"value\":\"keep-object\"}}",
+            new String(((TypedDurablePayload) framing.decode(encoded)).payload(), StandardCharsets.UTF_8));
+        assertEquals(value, codec.decode(encoded));
+        // Bare scalar must NOT be accepted for a direct record union case.
+        var badScalar = framing.encode(new TypedDurablePayload("DirectValueUnion", "DirectValueUnion", "catalog",
+            JsonDurablePayloadCodec.ENCODING, JsonDurablePayloadCodec.ENCODING_VERSION,
+            "{\"discriminator\":\"directValueRecord\",\"case\":\"DirectValueRecord\",\"value\":\"keep-object\"}"
+                .getBytes(StandardCharsets.UTF_8)));
+        assertThrows(IllegalArgumentException.class, () -> codec.decode(badScalar));
+    }
+
+    public sealed interface DirectValueUnion permits DirectValueRecord {}
+    public record DirectValueRecord(String value) implements DirectValueUnion {}
+
+    public record EmailWrapper(String value) {
+        public EmailWrapper {
+            if (value == null || !value.contains("@")) {
+                throw new IllegalArgumentException("invalid email");
+            }
+        }
+    }
+
+    public record CountWrapper(Integer value) {
+        public CountWrapper {
+            if (value == null || value < 1) {
+                throw new IllegalArgumentException("count must be >= 1");
+            }
+        }
+    }
+
+    public record WrapperRequest(
+        EmailWrapper primary,
+        CountWrapper count,
+        org.pipelineframework.type.CanonicalFieldValue<EmailWrapper> secondary,
+        List<EmailWrapper> cc,
+        Map<String, EmailWrapper> labels) { }
+
+    public record ValueNamedRecord(String value) { }
+    public record InnerLeaf(String id) { }
+
+    public sealed interface InnerUnion permits InnerUnion.Leaf {
+        String discriminator();
+        record Leaf(InnerLeaf value) implements InnerUnion {
+            @Override public String discriminator() { return "leaf"; }
+        }
+    }
+
+    public sealed interface TplOutcome
+        permits TplOutcome.ByEmail, TplOutcome.RawText, TplOutcome.Tags, TplOutcome.Nested, TplOutcome.ValueBox {
+        String discriminator();
+        record ByEmail(EmailWrapper value) implements TplOutcome {
+            @Override public String discriminator() { return "byEmail"; }
+        }
+        record RawText(String value) implements TplOutcome {
+            @Override public String discriminator() { return "rawText"; }
+        }
+        record Tags(Map<String, String> value) implements TplOutcome {
+            @Override public String discriminator() { return "tags"; }
+        }
+        record Nested(InnerUnion value) implements TplOutcome {
+            @Override public String discriminator() { return "nested"; }
+        }
+        record ValueBox(ValueNamedRecord value) implements TplOutcome {
+            @Override public String discriminator() { return "valueBox"; }
+        }
+    }
+
     private static Map<String, Object> unionDefinition(String id, Class<?> type, String discriminator) {
         return Map.of("runtimeClass", type.getName(), "definitionFingerprint", id,
             "definition", Map.of("kind", "union", "id", id, "variants", List.of(

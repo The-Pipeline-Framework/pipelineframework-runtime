@@ -159,8 +159,12 @@ public class ExecutionDurablePayloadResolver {
             try {
                 boolean multi = execution.inputPayload() instanceof ExecutionInputSnapshot snapshot
                     && snapshot.shape() == ExecutionInputShape.MULTI;
-                payload = canonicalEnvelope(pinnedRelease(execution).contract(), boundary, multi,
-                    PipelineJson.mapper().writeValueAsBytes(value));
+                PipelineContractDescriptor contract = pinnedRelease(execution).contract();
+                byte[] bytes = contract.canonicalTypes().isEmpty()
+                    ? PipelineJson.mapper().writeValueAsBytes(value)
+                    : CanonicalUnionJson.mapper(contract.canonicalTypes(), Optional.of(boundary))
+                        .writeValueAsBytes(value);
+                payload = canonicalEnvelope(contract, boundary, multi, bytes);
             } catch (tools.jackson.core.JacksonException failure) {
                 throw new IllegalArgumentException("Execution input is not canonical JSON", failure);
             }

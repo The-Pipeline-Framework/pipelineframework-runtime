@@ -108,6 +108,35 @@ class CompiledTransitionBoundaryCodecTest {
         });
     }
 
+    @Test void framesInitialUnwrappedDomainInputContainingTplWrappersCanonically() throws Exception {
+        withOrder(List.of(edge("java.lang.String", "WrappedRequest", "WrappedRequest")), List.of(), () -> {
+            var contract = mock(PipelineContractDescriptor.class);
+            Map<String, Map<String, Object>> definitions = Map.of(
+                "Email", Map.of(
+                    "runtimeClass", Email.class.getName(),
+                    "definitionFingerprint", "Email",
+                    "definition", Map.of("kind", "wrapper", "id", "Email",
+                        "wraps", Map.of("kind", "scalar", "id", "string"))),
+                "WrappedRequest", Map.of(
+                    "runtimeClass", WrappedRequest.class.getName(),
+                    "definitionFingerprint", "WrappedRequest",
+                    "definition", Map.of("kind", "record", "id", "WrappedRequest",
+                        "fields", List.of(Map.of("name", "email", "presence", "REQUIRED", "nullability", "NON_NULL",
+                            "type", Map.of("kind", "named", "id", "Email"))))));
+            when(contract.canonicalTypes()).thenReturn(definitions);
+            when(contract.canonicalCatalogFingerprint()).thenReturn("catalog");
+            when(contract.rootBoundary()).thenReturn(Map.of(
+                "schemaVersion", 1, "inputCanonicalTypeId", "WrappedRequest", "outputCanonicalTypeId", "WrappedRequest"));
+
+            var initial = framing.encode(new WrappedRequest(new Email("ada@example.com")));
+            var boundary = new CompiledTransitionBoundaryCodec(framing, contract, command(0, -1, initial));
+            assertEquals(new WrappedRequest(new Email("ada@example.com")), boundary.decode(initial));
+        });
+    }
+
+    public record Email(String value) { }
+    public record WrappedRequest(Email email) { }
+
     private CompiledCanonicalTransitionPayloadCodec codec(PipelineContractDescriptor contract, String type) {
         return new CompiledCanonicalTransitionPayloadCodec(framing, contract, type, type);
     }
