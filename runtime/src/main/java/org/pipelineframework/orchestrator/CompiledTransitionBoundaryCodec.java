@@ -189,7 +189,8 @@ public final class CompiledTransitionBoundaryCodec implements TransitionPayloadC
 
     private TypedDurablePayload frameValue(Object value) {
         try {
-            byte[] bytes = PipelineJson.mapper().writeValueAsBytes(value);
+            byte[] bytes = CanonicalUnionJson.mapper(contract.canonicalTypes(), Optional.of(input))
+                .writeValueAsBytes(value);
             org.pipelineframework.type.CanonicalTypeCatalogue.fromCanonicalTypes(contract.canonicalTypes())
                 .validateAndCanonicalize(input, new String(bytes, java.nio.charset.StandardCharsets.UTF_8));
             return ExecutionDurablePayloadResolver.canonicalEnvelope(contract, input, false, bytes);

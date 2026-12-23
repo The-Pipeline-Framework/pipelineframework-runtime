@@ -189,6 +189,109 @@ class JsonDurablePayloadCodecTest {
         assertThrows(IllegalArgumentException.class, () -> codec.encode(new Undeclared(), unionBinding));
     }
 
+    @Test
+    void decodesPlainCanonicalWrapperAndNestedUnionVariantsWhilePreservingLegacyCompatibility() {
+        java.util.Map<String, java.util.Map<String, Object>> definitions = java.util.Map.of(
+            "Email", java.util.Map.of(
+                "runtimeClass", Email.class.getName(),
+                "definitionFingerprint", "email-fp",
+                "definition", java.util.Map.of(
+                    "id", "Email",
+                    "kind", "wrapper",
+                    "wraps", java.util.Map.of("kind", "scalar", "id", "string"),
+                    "format", "email")),
+            "Decision", java.util.Map.of(
+                "runtimeClass", Decision.class.getName(),
+                "definitionFingerprint", "decision-fp",
+                "definition", java.util.Map.of(
+                    "id", "Decision",
+                    "kind", "record",
+                    "fields", java.util.List.of(java.util.Map.of(
+                        "name", "result", "presence", "REQUIRED", "nullability", "NON_NULL",
+                        "type", java.util.Map.of("kind", "scalar", "id", "string"))))),
+            "DecisionStatus", java.util.Map.of(
+                "runtimeClass", DecisionStatus.class.getName(),
+                "definitionFingerprint", "status-fp",
+                "definition", java.util.Map.of(
+                    "id", "DecisionStatus",
+                    "kind", "union",
+                    "variants", java.util.List.of(
+                        java.util.Map.of("discriminator", "approved", "payload", java.util.Map.of("kind", "named", "id", "Decision")),
+                        java.util.Map.of("discriminator", "rejected", "payload", java.util.Map.of("kind", "named", "id", "Decision"))))),
+            "ContactRequest", java.util.Map.of(
+                "runtimeClass", ContactRequest.class.getName(),
+                "definitionFingerprint", "contact-fp",
+                "definition", java.util.Map.of(
+                    "id", "ContactRequest",
+                    "kind", "record",
+                    "fields", java.util.List.of(
+                        java.util.Map.of("name", "email", "presence", "REQUIRED", "nullability", "NON_NULL",
+                            "type", java.util.Map.of("kind", "named", "id", "Email")),
+                        java.util.Map.of("name", "status", "presence", "REQUIRED", "nullability", "NON_NULL",
+                            "type", java.util.Map.of("kind", "named", "id", "DecisionStatus"))))));
+
+        var emailBinding = new CanonicalPayloadBinding("Email", "email-fp", "catalog", Email.class);
+        var emailPlan = CompiledDurablePayloadPlan.compile(emailBinding, definitions);
+        assertEquals(new Email("ada@example.com"), codec.decode(payload("\"ada@example.com\"", emailBinding), emailPlan));
+        assertEquals("\"ada@example.com\"", json(codec.encode(new Email("ada@example.com"), emailPlan)));
+        // Legacy wrapped scalar payload still decodes for backward compatibility.
+        assertEquals(new Email("ada@example.com"),
+            codec.decode(payload("{\"value\":\"ada@example.com\"}", emailBinding), emailPlan));
+        // Invalid constraints and malformed objects fail closed.
+        assertThrows(IllegalArgumentException.class, () -> codec.decode(payload("\"not-an-email\"", emailBinding), emailPlan));
+        assertThrows(IllegalArgumentException.class,
+            () -> codec.decode(payload("{\"value\":\"ada@example.com\",\"extra\":true}", emailBinding), emailPlan));
+        assertThrows(IllegalArgumentException.class,
+            () -> codec.decode(payload("{\"other\":\"ada@example.com\"}", emailBinding), emailPlan));
+
+        var statusBinding = new CanonicalPayloadBinding("DecisionStatus", "status-fp", "catalog", DecisionStatus.class);
+        var statusPlan = CompiledDurablePayloadPlan.compile(statusBinding, definitions);
+        var approved = new DecisionStatus.Approved(new Decision("ok"));
+        // Compiled TPL union encodes with unwrapped variant payload.
+        assertEquals("{\"discriminator\":\"approved\",\"case\":\"Approved\",\"value\":{\"result\":\"ok\"}}",
+            json(codec.encode(approved, statusPlan)));
+        // Accepts 3-field plain payload, 2-field plain payload, and legacy double-wrapped 3-field payload.
+        assertEquals(approved, codec.decode(payload(
+            "{\"discriminator\":\"approved\",\"case\":\"Approved\",\"value\":{\"result\":\"ok\"}}", statusBinding), statusPlan));
+        assertEquals(approved, codec.decode(payload(
+            "{\"discriminator\":\"approved\",\"value\":{\"result\":\"ok\"}}", statusBinding), statusPlan));
+        assertEquals(approved, codec.decode(payload(
+            "{\"discriminator\":\"approved\",\"case\":\"Approved\",\"value\":{\"value\":{\"result\":\"ok\"}}}", statusBinding), statusPlan));
+        // Also decodes plain payload without definitions (legacy binding path).
+        assertEquals(approved, codec.decode(payload(
+            "{\"discriminator\":\"approved\",\"case\":\"Approved\",\"value\":{\"result\":\"ok\"}}", statusBinding), statusBinding));
+        assertEquals(approved, codec.decode(payload(
+            "{\"discriminator\":\"approved\",\"value\":{\"result\":\"ok\"}}", statusBinding), statusBinding));
+        // Rejects unknown/tampered/extra-key 2-field and 3-field union envelopes.
+        for (String invalid : java.util.List.of(
+            "{\"discriminator\":\"unknown\",\"value\":{\"result\":\"ok\"}}",
+            "{\"discriminator\":\"rejected\",\"case\":\"Approved\",\"value\":{\"result\":\"ok\"}}",
+            "{\"discriminator\":\"approved\",\"value\":null}",
+            "{\"discriminator\":\"approved\",\"value\":{\"result\":\"ok\"},\"extra\":1}")) {
+            assertThrows(IllegalArgumentException.class, () -> codec.decode(payload(invalid, statusBinding), statusPlan), invalid);
+        }
+
+        // Combined nested record with wrapper + union.
+        var reqBinding = new CanonicalPayloadBinding("ContactRequest", "contact-fp", "catalog", ContactRequest.class);
+        var reqPlan = CompiledDurablePayloadPlan.compile(reqBinding, definitions);
+        var req = new ContactRequest(new Email("ada@example.com"), approved);
+        assertEquals(req, codec.decode(payload(
+            "{\"email\":\"ada@example.com\",\"status\":{\"discriminator\":\"approved\",\"value\":{\"result\":\"ok\"}}}",
+            reqBinding), reqPlan));
+        assertEquals(req, codec.decode(codec.encode(req, reqPlan), reqPlan));
+    }
+
+    record Email(String value) {
+        Email {
+            if (value == null || !value.contains("@")) {
+                throw new IllegalArgumentException("Email must be a valid email address");
+            }
+        }
+    }
+
+    record ContactRequest(Email email, DecisionStatus status) {
+    }
+
     private static CanonicalPayloadBinding binding(tools.jackson.databind.JavaType type) {
         return new CanonicalPayloadBinding("Result", "expression", "catalog", type.getRawClass(), type);
     }
