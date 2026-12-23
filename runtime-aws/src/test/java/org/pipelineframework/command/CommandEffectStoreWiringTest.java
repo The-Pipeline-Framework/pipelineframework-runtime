@@ -15,6 +15,7 @@ class CommandEffectStoreWiringTest {
     void builtInBeansUseMutuallyExclusiveProviderValues() {
         IfBuildProperty memory = InMemoryCommandEffectStore.class.getAnnotation(IfBuildProperty.class);
         IfBuildProperty dynamo = DynamoCommandEffectStore.class.getAnnotation(IfBuildProperty.class);
+        IfBuildProperty coordinator = RestCommandEffectStore.class.getAnnotation(IfBuildProperty.class);
 
         assertEquals("pipeline.command.effect-store.provider", memory.name());
         assertEquals("memory", memory.stringValue());
@@ -22,12 +23,15 @@ class CommandEffectStoreWiringTest {
         assertEquals("pipeline.command.effect-store.provider", dynamo.name());
         assertEquals("dynamo", dynamo.stringValue());
         assertFalse(dynamo.enableIfMissing());
+        assertEquals("pipeline.command.effect-store.provider", coordinator.name());
+        assertEquals("coordinator", coordinator.stringValue());
+        assertFalse(coordinator.enableIfMissing());
     }
 
     @Test
-    void configurationExposesMemoryDynamoAndCustomSelections() {
+    void configurationExposesMemoryDynamoCoordinatorAndCustomSelections() {
         assertEquals(
-            Set.of("MEMORY", "DYNAMO", "CUSTOM"),
+            Set.of("MEMORY", "DYNAMO", "COORDINATOR", "CUSTOM"),
             java.util.Arrays.stream(CommandEffectStoreConfig.Provider.values())
                 .map(Enum::name)
                 .collect(java.util.stream.Collectors.toSet()));

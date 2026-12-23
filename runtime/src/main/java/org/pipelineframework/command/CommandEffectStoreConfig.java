@@ -1,5 +1,7 @@
 package org.pipelineframework.command;
 
+import java.util.Optional;
+
 import io.smallrye.config.ConfigMapping;
 import io.smallrye.config.WithDefault;
 
@@ -10,7 +12,7 @@ import io.smallrye.config.WithDefault;
 public interface CommandEffectStoreConfig {
 
     /**
-     * Built-in store selection. {@link Provider#CUSTOM} disables both built-in beans so
+     * Built-in store selection. {@link Provider#CUSTOM} disables built-in beans so
      * an application or extension can provide exactly one {@link CommandEffectStore}.
      */
     @WithDefault("memory")
@@ -19,9 +21,13 @@ public interface CommandEffectStoreConfig {
     /** DynamoDB-specific settings used when {@link #provider()} is {@link Provider#DYNAMO}. */
     Dynamo dynamo();
 
+    /** Coordinator-owned DynamoDB settings used by {@code RestCommandEffectResource} on the Coordinator host. */
+    Coordinator coordinator();
+
     enum Provider {
         MEMORY,
         DYNAMO,
+        COORDINATOR,
         CUSTOM
     }
 
@@ -29,5 +35,10 @@ public interface CommandEffectStoreConfig {
         /** DynamoDB table containing immutable Command effect revisions. */
         @WithDefault("tpf_command_effect")
         String table();
+    }
+
+    interface Coordinator {
+        /** Optional Coordinator-owned DynamoDB table for brokered worker Command effects. */
+        Optional<String> table();
     }
 }

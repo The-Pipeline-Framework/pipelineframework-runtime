@@ -746,6 +746,9 @@ public interface PipelineOrchestratorConfig {
      */
     interface WorkerConfig {
 
+        /** Optional generalized remote authority for Coordinator-brokered worker operations (falls back to {@link #awaitAuthority()}). */
+        WorkerAwaitAuthorityConfig authority();
+
         /** Optional remote authority for Await lifecycle operations of a typed worker. */
         WorkerAwaitAuthorityConfig awaitAuthority();
 

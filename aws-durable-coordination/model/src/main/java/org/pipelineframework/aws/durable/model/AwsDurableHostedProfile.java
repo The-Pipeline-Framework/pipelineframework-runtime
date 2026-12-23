@@ -62,7 +62,10 @@ public final class AwsDurableHostedProfile {
         Map.entry("ReleaseTable", "dynamo.release-table"), Map.entry("WorkerTable", "dynamo.worker-table"));
     public enum BindingResourceKind { DYNAMODB_TABLE }
     public record BindingCapability(String samParameter, String runtimeSetting, BindingResourceKind resourceKind) {}
+    /** Direct DynamoDB Command effect capability (retained for self-hosted deployments and transition compatibility). */
     public static final String COMMAND_EFFECT_CAPABILITY = org.pipelineframework.orchestrator.release.PipelineReleaseRuntimeCapabilities.COMMAND_EFFECT_DYNAMODB;
+    /** Coordinator-brokered Command effect capability for pinned REST workers with zero DynamoDB IAM. */
+    public static final String COMMAND_EFFECT_COORDINATOR_CAPABILITY = org.pipelineframework.orchestrator.release.PipelineReleaseRuntimeCapabilities.COMMAND_EFFECT_COORDINATOR;
     public static final String QUERY_CAPTURE_CAPABILITY = org.pipelineframework.orchestrator.release.PipelineReleaseRuntimeCapabilities.QUERY_CAPTURE_DYNAMODB;
     public static final String CONNECTOR_CAPABILITY = "tpf.connector";
     public static final Map<String, BindingCapability> OPTIONAL_BINDING_CAPABILITIES = Map.of(
@@ -300,7 +303,8 @@ public final class AwsDurableHostedProfile {
             "The REST worker Lambda ZIP must own the entire compiled pipeline");
         boolean hasCommands = contract.steps().stream().anyMatch(step -> "command".equals(step.kind()));
         var effectBindings = deployment.bindings().stream()
-            .filter(binding -> COMMAND_EFFECT_CAPABILITY.equals(binding.capability()))
+            .filter(binding -> COMMAND_EFFECT_COORDINATOR_CAPABILITY.equals(binding.capability())
+                || COMMAND_EFFECT_CAPABILITY.equals(binding.capability()))
             .map(org.pipelineframework.orchestrator.release.PipelineReleaseDeployment.Binding::bindingId)
             .toList();
         require(effectBindings.size() == (hasCommands ? 1 : 0),

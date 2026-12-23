@@ -293,6 +293,7 @@ public final class AwsDurableDeploymentConfigSourceFactory implements ConfigSour
             "app-secrets-parameter-arn", "app-secrets-parameter-version");
         rejectDependencyBindings(context);
         var resolved = new java.util.HashMap<>(settings);
+        resolved.putAll(coordinatorCommandEffectTableSettings(context));
         if (value(context, PREFIX + "refreshable-rest-targets").isPresent()) {
             requireEqual(context, PREFIX + "refreshable-rest-targets", "true");
             rejectConfigured(context, "rest-target-version", "resume-token-secret-arn", "resume-token-secret-version");
@@ -384,6 +385,14 @@ public final class AwsDurableDeploymentConfigSourceFactory implements ConfigSour
         required(context, PREFIX + "rest-signing-region");
         required(context, "pipeline.orchestrator.worker.artifact-id");
         required(context, "pipeline.orchestrator.worker.artifact-digest");
+        if (value(context, PREFIX + "command-effect-table").filter(v -> !v.isBlank()).isPresent()
+            && value(context, "pipeline.command.effect-store.provider")
+                .map(String::trim)
+                .filter("coordinator"::equalsIgnoreCase)
+                .isPresent()) {
+            throw new IllegalArgumentException(
+                "Pinned worker cannot combine tpf.aws.durable.command-effect-table with pipeline.command.effect-store.provider=coordinator");
+        }
         var commandSettings = storeSettings(context, "command-effect-table", "pipeline.command.effect-store");
         var resolved = new java.util.HashMap<>(settings);
         resolved.putAll(commandSettings);
@@ -473,6 +482,25 @@ public final class AwsDurableDeploymentConfigSourceFactory implements ConfigSour
             }
             default -> throw new IllegalArgumentException("Unsupported transition worker placement");
         }
+    }
+
+    private Map<String, String> coordinatorCommandEffectTableSettings(ConfigSourceContext context) {
+        var table = value(context, PREFIX + "command-effect-table").filter(v -> !v.isBlank());
+        if (table.isEmpty()) {
+            return Map.of();
+        }
+        if (!table.orElseThrow().matches("[A-Za-z0-9_.-]{3,255}")) {
+            throw new IllegalArgumentException("Invalid durable table binding: command-effect-table");
+        }
+        String tableName = table.orElseThrow();
+        String key = "pipeline.command.effect-store.coordinator.table";
+        ConfigValue actual = context.getValue(key);
+        if (actual != null && actual.getConfigSourceOrdinal() >= PINNED_SOURCE_ORDINAL
+            && !tableName.equals(actual.getValue())) {
+            throw new IllegalArgumentException(
+                "Coordinator command-effect table conflicts with effective runtime configuration");
+        }
+        return Map.of(key, tableName);
     }
 
     private Map<String, String> storeSettings(ConfigSourceContext context, String binding, String prefix) {

@@ -499,6 +499,7 @@ class CanonicalFunctionHostCoordinatorTest {
 
     private static final PipelineOrchestratorConfig.WorkerConfig WORKER_CONFIG =
         new PipelineOrchestratorConfig.WorkerConfig() {
+            @Override public PipelineOrchestratorConfig.WorkerAwaitAuthorityConfig authority() { return null; }
             @Override public PipelineOrchestratorConfig.WorkerAwaitAuthorityConfig awaitAuthority() { return null; }
             @Override public String targetingMode() { return "local"; }
             @Override public Map<String, PipelineOrchestratorConfig.RegisteredRestTargetConfig> targets() { return Map.of(); }

@@ -267,6 +267,10 @@ public class RestTransitionWorkerResource {
             protocols = java.util.stream.Stream.concat(protocols.stream(),
                 java.util.stream.Stream.of(org.pipelineframework.command.CommandStepSupport.COMMAND_AUTHORITY_CAPABILITY)).distinct().toList();
         }
+        if (executionService.supportsCoordinatorCommandEffectAuthority()) {
+            protocols = java.util.stream.Stream.concat(protocols.stream(),
+                java.util.stream.Stream.of(org.pipelineframework.command.RestCommandEffectProtocol.PROTOCOL_CAPABILITY)).distinct().toList();
+        }
         return new PipelineWorkerCapability(
             PipelineWorkerCapability.PROTOCOL_VERSION,
             "rest",

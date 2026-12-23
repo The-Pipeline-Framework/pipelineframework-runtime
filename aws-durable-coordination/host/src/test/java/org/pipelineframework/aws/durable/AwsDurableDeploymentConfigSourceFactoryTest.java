@@ -557,6 +557,53 @@ class AwsDurableDeploymentConfigSourceFactoryTest {
                 request -> { parameters.add(request); return validParameterResponse(request); })).build())
             .isInstanceOf(IllegalArgumentException.class);
         assertThat(parameters).isEmpty();
+
+        // Coordinator-brokered CommandEffectStore cannot be combined with a direct DynamoDB command-effect-table.
+        parameters.clear();
+        assertThatThrownBy(() -> new SmallRyeConfigBuilder().withMapping(PipelineOrchestratorConfig.class)
+            .withSources(new PropertiesConfigSource(values, "deployment", 300))
+            .withSources(new PropertiesConfigSource(Map.of("pipeline.command.effect-store.provider", "coordinator"), "app", 250))
+            .withSources(new AwsDurableDeploymentConfigSourceFactory(
+                request -> { throw new AssertionError("Secrets Manager must not be read"); },
+                request -> { parameters.add(request); return validParameterResponse(request); })).build())
+            .isInstanceOf(IllegalArgumentException.class);
+        assertThat(parameters).isEmpty();
+
+        // Pinned worker with coordinator provider and zero DynamoDB table config validates cleanly.
+        values.remove("tpf.aws.durable.command-effect-table");
+        values.put("pipeline.command.effect-store.provider", "coordinator");
+        parameters.clear();
+        var coordinatorWorker = buildSsm(values, new ArrayList<>(), parameters, this::validParameterResponse);
+        assertThat(coordinatorWorker.getValue("pipeline.command.effect-store.provider", String.class))
+            .isEqualTo("coordinator");
+    }
+
+    @Test
+    void sharedRestMapsOptionalCoordinatorCommandEffectTableWithoutForcingDynamoStoreProvider() {
+        var values = validSsmConfiguration();
+        values.put("tpf.aws.durable.shared-rest-coordination", "true");
+        values.put("tpf.aws.durable.refreshable-rest-targets", "true");
+        values.put("tpf.aws.durable.rest-signing-region", "us-east-2");
+        values.put("tpf.aws.durable.rest-target-key", "tpf/rest-targets/shared.properties");
+        values.put("tpf.aws.durable.rest-worker-parameter-arn-prefix", "arn:aws:ssm:us-east-2:123456789012:parameter/tpf/worker-signing/shared/");
+        values.put("pipeline.orchestrator.control-plane.enabled", "true");
+        values.put("pipeline.orchestrator.control-plane.require-remote-worker", "true");
+        values.put("pipeline.orchestrator.control-plane.payload-materialization", "SERIALIZED");
+        values.put("pipeline.orchestrator.worker.targeting-mode", "registered-rest");
+        values.remove("tpf.aws.durable.worker-parameter-arn");
+        values.remove("tpf.aws.durable.worker-parameter-version");
+        values.remove("tpf.aws.durable.signing-source");
+        values.put("tpf.aws.durable.command-effect-table", "tpf-r4-ohio-command-effects");
+
+        var parameters = new ArrayList<GetParameterRequest>();
+        var config = buildSsm(values, new ArrayList<>(), parameters, this::validParameterResponse);
+        assertThat(config.getValue("pipeline.command.effect-store.coordinator.table", String.class))
+            .isEqualTo("tpf-r4-ohio-command-effects");
+        assertThat(config.getOptionalValue("pipeline.command.effect-store.provider", String.class)).isEmpty();
+
+        // Invalid table name fails closed before reading SSM.
+        values.put("tpf.aws.durable.command-effect-table", "bad table!");
+        assertNoProviderRead(values);
     }
 
     @Test

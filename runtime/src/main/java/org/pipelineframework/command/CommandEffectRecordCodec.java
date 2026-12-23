@@ -29,21 +29,32 @@ import com.google.protobuf.util.JsonFormat;
 import org.pipelineframework.config.pipeline.PipelineJson;
 
 /** Versioned, type-preserving durable representation of a Command effect record. */
-final class CommandEffectRecordCodec {
-    static final int SCHEMA_VERSION = 3;
+public final class CommandEffectRecordCodec {
+    public static final int SCHEMA_VERSION = 3;
     private static final int OCCURRENCE_SCHEMA_VERSION = 2;
     private static final int LEGACY_SCHEMA_VERSION = 1;
 
-    private static final String JSON_ENCODING = "json";
-    private static final String PROTOBUF_JSON_ENCODING = "protobuf-json";
+    private static final String JSON_ENCODING = CommandEffectTypedValue.JSON_ENCODING;
+    private static final String PROTOBUF_JSON_ENCODING = CommandEffectTypedValue.PROTOBUF_JSON_ENCODING;
     private static final JsonFormat.Printer PROTOBUF_PRINTER =
         JsonFormat.printer().omittingInsignificantWhitespace();
 
     private final ObjectMapper json;
     private final ClassLoader classLoader;
+    private final boolean opaque;
 
-    CommandEffectRecordCodec() {
-        this(PipelineJson.mapper(), defaultClassLoader());
+    public CommandEffectRecordCodec() {
+        this(PipelineJson.mapper(), defaultClassLoader(), false);
+    }
+
+    /** Creates an app-free codec that preserves exact typed JSON values without loading application classes. */
+    public static CommandEffectRecordCodec opaque() {
+        return new CommandEffectRecordCodec(PipelineJson.mapper(), CommandEffectRecordCodec.class.getClassLoader(), true);
+    }
+
+    /** Creates an app-free codec with an explicit ObjectMapper. */
+    public static CommandEffectRecordCodec opaque(ObjectMapper json) {
+        return new CommandEffectRecordCodec(json, CommandEffectRecordCodec.class.getClassLoader(), true);
     }
 
     private static ClassLoader defaultClassLoader() {
@@ -61,12 +72,17 @@ final class CommandEffectRecordCodec {
         }
     }
 
-    CommandEffectRecordCodec(ObjectMapper json, ClassLoader classLoader) {
-        this.json = Objects.requireNonNull(json, "json mapper must not be null");
-        this.classLoader = classLoader == null ? CommandEffectRecordCodec.class.getClassLoader() : classLoader;
+    public CommandEffectRecordCodec(ObjectMapper json, ClassLoader classLoader) {
+        this(json, classLoader, false);
     }
 
-    String encode(CommandEffectRecord record, String inputDeclaredType, String outputDeclaredType) {
+    private CommandEffectRecordCodec(ObjectMapper json, ClassLoader classLoader, boolean opaque) {
+        this.json = Objects.requireNonNull(json, "json mapper must not be null");
+        this.classLoader = classLoader == null ? CommandEffectRecordCodec.class.getClassLoader() : classLoader;
+        this.opaque = opaque;
+    }
+
+    public String encode(CommandEffectRecord record, String inputDeclaredType, String outputDeclaredType) {
         Objects.requireNonNull(record, "command effect record must not be null");
         requireText(inputDeclaredType, "input declared type");
         requireText(outputDeclaredType, "output declared type");
@@ -99,7 +115,7 @@ final class CommandEffectRecordCodec {
         }
     }
 
-    DecodedSnapshot decode(String encoded) {
+    public DecodedSnapshot decode(String encoded) {
         requireText(encoded, "encoded command effect record");
         JsonNode root;
         try {
@@ -129,7 +145,7 @@ final class CommandEffectRecordCodec {
         }
     }
 
-    static boolean supportsSchemaVersion(int schemaVersion) {
+    public static boolean supportsSchemaVersion(int schemaVersion) {
         return schemaVersion == LEGACY_SCHEMA_VERSION || schemaVersion == OCCURRENCE_SCHEMA_VERSION
             || schemaVersion == SCHEMA_VERSION;
     }
@@ -253,7 +269,11 @@ final class CommandEffectRecordCodec {
 
     /** Stable digest of the exact typed durable value, with recursively sorted object members. */
     String digest(Object value, String declaredType) {
-        resolve(declaredType); // Recovery never accepts an unresolved declared type.
+        if (opaque) {
+            requireText(declaredType, "declared type");
+        } else {
+            resolve(declaredType); // Recovery never accepts an unresolved declared type.
+        }
         try {
             var envelope = json.createObjectNode();
             envelope.put("declaredType", declaredType);
@@ -264,6 +284,67 @@ final class CommandEffectRecordCodec {
             throw failure;
         } catch (Exception failure) {
             throw new CommandEffectStoreException("Failed computing typed Command value digest", failure);
+        }
+    }
+
+    /** Encodes a worker-local typed value into a class-independent wire carrier. */
+    public Optional<CommandEffectTypedValue> encodeWireValue(Object value, Optional<String> declaredType) {
+        if (value == null) {
+            return Optional.empty();
+        }
+        if (value instanceof OpaqueTypedValue opaqueValue) {
+            try {
+                return Optional.of(new CommandEffectTypedValue(
+                    opaqueValue.runtimeType(),
+                    opaqueValue.encoding(),
+                    json.writeValueAsString(opaqueValue.value())));
+            } catch (Exception failure) {
+                throw new CommandEffectStoreException("Failed encoding opaque Command value", failure);
+            }
+        }
+        String runtimeType = value.getClass().getName();
+        if (declaredType != null && declaredType.isPresent()) {
+            String expectedType = declaredType.orElseThrow();
+            requireText(expectedType, "declared type");
+            verifyDeclaredType(expectedType, value.getClass());
+        }
+        try {
+            if (value instanceof MessageOrBuilder protobuf) {
+                return Optional.of(new CommandEffectTypedValue(
+                    runtimeType,
+                    PROTOBUF_JSON_ENCODING,
+                    PROTOBUF_PRINTER.print(protobuf)));
+            }
+            return Optional.of(new CommandEffectTypedValue(
+                runtimeType,
+                JSON_ENCODING,
+                json.writeValueAsString(value)));
+        } catch (Exception failure) {
+            throw new CommandEffectStoreException("Failed encoding durable value of type " + runtimeType, failure);
+        }
+    }
+
+    /** Decodes a wire carrier into an exact class-independent JSON tree without loading customer types. */
+    public OpaqueTypedValue decodeWireValue(CommandEffectTypedValue wireValue) {
+        Objects.requireNonNull(wireValue, "wire value must not be null");
+        if (wireValue.runtimeType() == null || wireValue.runtimeType().isBlank()) {
+            throw new IllegalArgumentException("runtime type must not be blank");
+        }
+        if (wireValue.encoding() == null || wireValue.encoding().isBlank()) {
+            throw new IllegalArgumentException("value encoding must not be blank");
+        }
+        if (wireValue.jsonValue() == null || wireValue.jsonValue().isBlank()) {
+            throw new IllegalArgumentException("wire value json must not be blank");
+        }
+        if (!JSON_ENCODING.equals(wireValue.encoding()) && !PROTOBUF_JSON_ENCODING.equals(wireValue.encoding())) {
+            throw new IllegalArgumentException("Unsupported durable Command value encoding " + wireValue.encoding());
+        }
+        try {
+            json.reader().with(StreamReadFeature.STRICT_DUPLICATE_DETECTION).readTree(wireValue.jsonValue());
+            JsonNode exact = decodeExactJsonRoot(wireValue.jsonValue());
+            return new OpaqueTypedValue(wireValue.runtimeType(), wireValue.encoding(), exact);
+        } catch (RuntimeException failure) {
+            throw new IllegalArgumentException("Malformed Command wire value JSON", failure);
         }
     }
 
@@ -293,32 +374,44 @@ final class CommandEffectRecordCodec {
             if (!binding.inputType().equals(inputType) || !binding.outputType().equals(outputType)
                 || (!record.command().equals(namedCommand) && !record.command().equals(providerCommand))
                 || !matchesDigest(binding.inputDigest(), record.input(), inputType)) {
-                throw new CommandEffectStoreException("Durable Command recovery binding does not match original typed input");
+                throw new CommandEffectValidationException("Durable Command recovery binding does not match original typed input");
             }
             if (attempt.reconciliationReceipt().isPresent()
                 && !matchesDigest(attempt.reconciliationReceipt().orElseThrow().outputDigest(),
                     attempt.output().orElseThrow(), outputType)) {
-                throw new CommandEffectStoreException("Durable Command receipt does not match typed output");
+                throw new CommandEffectValidationException("Durable Command receipt does not match typed output");
             }
             if (attempt.outcome().isPresent()) {
                 CommandOutcomeSnapshot outcome = attempt.outcome().orElseThrow();
                 if (!outcome.operationIdentity().equals(binding.operationIdentity())
                     || outcome.providerMajorVersion() != binding.providerMajorVersion()
                     || !outcome.configuration().equals(binding.operationConfiguration())) {
-                    throw new CommandEffectStoreException("Durable Command outcome does not match original provider/configuration");
+                    throw new CommandEffectValidationException("Durable Command outcome does not match original provider/configuration");
                 }
             }
         }
         if (record.currentAttempt().recoveryBinding().isPresent() && record.status() == CommandEffectStatus.SUCCEEDED
             && (!record.outcome().equals(record.currentAttempt().outcome())
                 || !digest(record.output(), outputType).equals(digest(record.currentAttempt().output().orElseThrow(), outputType)))) {
-            throw new CommandEffectStoreException("Durable Command success conflicts with current attempt output/outcome");
+            throw new CommandEffectValidationException("Durable Command success conflicts with current attempt output/outcome");
         }
     }
 
     private Optional<TypedValueSnapshot> encodeValue(Object value, String declaredType) {
         if (value == null) {
             return Optional.empty();
+        }
+        if (value instanceof OpaqueTypedValue opaqueValue) {
+            requireText(opaqueValue.runtimeType(), "runtime type");
+            requireText(opaqueValue.encoding(), "value encoding");
+            if (opaqueValue.value() == null) {
+                throw new CommandEffectStoreException("Opaque durable typed value is missing its JSON value");
+            }
+            if (!JSON_ENCODING.equals(opaqueValue.encoding()) && !PROTOBUF_JSON_ENCODING.equals(opaqueValue.encoding())) {
+                throw new CommandEffectStoreException("Unsupported durable Command value encoding " + opaqueValue.encoding());
+            }
+            return Optional.of(new TypedValueSnapshot(
+                opaqueValue.runtimeType(), opaqueValue.encoding(), opaqueValue.value()));
         }
         String runtimeType = value.getClass().getName();
         verifyDeclaredType(declaredType, value.getClass());
@@ -345,6 +438,21 @@ final class CommandEffectRecordCodec {
         if (snapshot.value() == null) {
             throw new CommandEffectStoreException("Durable typed value is missing its JSON value");
         }
+        if (!JSON_ENCODING.equals(snapshot.encoding()) && !PROTOBUF_JSON_ENCODING.equals(snapshot.encoding())) {
+            throw new CommandEffectStoreException(
+                "Unsupported durable Command value encoding " + snapshot.encoding());
+        }
+        if (opaque) {
+            try {
+                JsonNode exact = decodeExactJsonNode(encoded, pointer, JsonNode.class);
+                return Optional.of(new OpaqueTypedValue(snapshot.runtimeType(), snapshot.encoding(), exact));
+            } catch (CommandEffectStoreException failure) {
+                throw failure;
+            } catch (Exception failure) {
+                throw new CommandEffectStoreException(
+                    "Failed decoding opaque durable value as " + snapshot.runtimeType(), failure);
+            }
+        }
         Class<?> runtimeType = resolve(snapshot.runtimeType());
         verifyDeclaredType(declaredType, runtimeType);
         try {
@@ -362,6 +470,20 @@ final class CommandEffectRecordCodec {
         } catch (Exception failure) {
             throw new CommandEffectStoreException(
                 "Failed decoding durable value as " + runtimeType.getName(), failure);
+        }
+    }
+
+    private JsonNode decodeExactJsonRoot(String rawJson) {
+        try (JsonParser parser = json.createParser(rawJson)) {
+            JsonToken token = parser.nextToken();
+            if (token == null) {
+                throw new IllegalArgumentException("Missing JSON value");
+            }
+            JsonNode decoded = readExactNode(parser, token);
+            if (parser.nextToken() != null) {
+                throw new IllegalArgumentException("Unexpected trailing JSON tokens");
+            }
+            return decoded;
         }
     }
 
@@ -458,10 +580,10 @@ final class CommandEffectRecordCodec {
         return builder.build();
     }
 
-    private void verifyDeclaredType(String declaredType, Class<?> runtimeType) {
+    void verifyDeclaredType(String declaredType, Class<?> runtimeType) {
         Optional<Class<?>> resolved = tryResolve(declaredType);
         if (resolved.isPresent() && !resolved.orElseThrow().isAssignableFrom(runtimeType)) {
-            throw new CommandEffectStoreException(
+            throw new CommandEffectValidationException(
                 "Durable value type " + runtimeType.getName()
                     + " is incompatible with declared Command type " + declaredType);
         }
@@ -492,8 +614,10 @@ final class CommandEffectRecordCodec {
             return true;
         }
         String legacyDeclared = toLegacyJacksonTypeName(declaredType);
-        String legacyRuntime = value == null ? null : toLegacyJacksonTypeName(value.getClass().getName());
-        if (legacyDeclared.equals(declaredType) && (legacyRuntime == null || legacyRuntime.equals(value.getClass().getName()))) {
+        String currentRuntime = value == null ? null
+            : (value instanceof OpaqueTypedValue opaqueValue ? opaqueValue.runtimeType() : value.getClass().getName());
+        String legacyRuntime = currentRuntime == null ? null : toLegacyJacksonTypeName(currentRuntime);
+        if (legacyDeclared.equals(declaredType) && (legacyRuntime == null || legacyRuntime.equals(currentRuntime))) {
             return false;
         }
         return expectedDigest.equals(digestWithTypeNames(value, legacyDeclared, legacyRuntime));
@@ -570,7 +694,19 @@ final class CommandEffectRecordCodec {
         return value;
     }
 
-    record DecodedSnapshot(
+    public record OpaqueTypedValue(
+        String runtimeType,
+        String encoding,
+        JsonNode value
+    ) {
+        public OpaqueTypedValue {
+            requireText(runtimeType, "runtime type");
+            requireText(encoding, "value encoding");
+            Objects.requireNonNull(value, "opaque JSON value must not be null");
+        }
+    }
+
+    public record DecodedSnapshot(
         CommandEffectRecord record,
         String inputDeclaredType,
         String outputDeclaredType

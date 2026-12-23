@@ -81,13 +81,22 @@ public class RegisteredRestWorkerTargets implements PipelineTransitionWorker {
 
     private void validateTargets(Map<String, PipelineOrchestratorConfig.RegisteredRestTargetConfig> targets) {
         Set<List<String>> keys = new HashSet<>();
+        Set<List<String>> serializedWorkerEntries = new HashSet<>();
         for (var target : targets.values()) {
-            List<String> key = List.of(text(target.tenantId()), text(target.pipelineId()), text(target.workerId()));
+            String tenantId = text(target.tenantId());
+            String pipelineId = text(target.pipelineId());
+            String workerId = text(target.workerId());
+            List<String> key = List.of(tenantId, pipelineId, workerId);
             if (!keys.add(key)) throw new IllegalArgumentException("Duplicate scoped registered worker binding");
             text(target.contractVersion()); text(target.releaseVersion()); text(target.artifactId());
             text(target.artifactDigest()); text(target.sharedSecretRef());
-            if (serializedCoordination()) text(target.entryId().orElseThrow(() ->
-                new IllegalArgumentException("Serialized coordination requires a declared Release entry")));
+            if (serializedCoordination()) {
+                String entryId = text(target.entryId().orElseThrow(() ->
+                    new IllegalArgumentException("Serialized coordination requires a declared Release entry")));
+                if (!serializedWorkerEntries.add(List.of(workerId, entryId))) {
+                    throw new IllegalArgumentException("Duplicate serialized registered worker entry binding");
+                }
+            }
             if (!"rest".equals(target.protocol())) throw new IllegalArgumentException("Registered targeting supports REST only");
             endpoint(target.endpoint());
         }
@@ -303,6 +312,79 @@ public class RegisteredRestWorkerTargets implements PipelineTransitionWorker {
                             });
                     });
             }));
+        });
+    }
+
+    /** Server-verified worker identity derived strictly from registered target bindings. */
+    public record AuthenticatedCommandWorker(
+        String tenantId,
+        String pipelineId,
+        String contractVersion,
+        String releaseVersion,
+        String workerId,
+        String entryId,
+        String credentialRef
+    ) {
+        public AuthenticatedCommandWorker {
+            tenantId = text(tenantId);
+            pipelineId = text(pipelineId);
+            contractVersion = text(contractVersion);
+            releaseVersion = text(releaseVersion);
+            workerId = text(workerId);
+            entryId = text(entryId);
+            credentialRef = text(credentialRef);
+        }
+    }
+
+    /**
+     * Resolves and verifies a registered REST worker solely from its server-owned target and retained
+     * release binding. Derives tenant and release scope exclusively server-side.
+     */
+    public Uni<AuthenticatedCommandWorker> commandEffectAuthority(
+        String workerId,
+        String entryId,
+        boolean requireHealthyWorker
+    ) {
+        return Uni.createFrom().deferred(() -> {
+            if (!enabled(config) || !serializedCoordination()) {
+                throw new IllegalStateException("Remote Command effect authority is not enabled");
+            }
+            String canonicalWorkerId = text(workerId);
+            String canonicalEntryId = text(entryId);
+            return targets().chain(snapshot -> {
+                var candidates = snapshot.values().stream()
+                    .filter(target -> canonicalWorkerId.equals(target.workerId())
+                        && target.entryId().filter(canonicalEntryId::equals).isPresent())
+                    .toList();
+                if (candidates.size() != 1) {
+                    throw new IllegalStateException("Command effect caller has no unique pinned worker binding");
+                }
+                var target = candidates.getFirst();
+                return releases.get(target.tenantId(), target.pipelineId(), target.releaseVersion())
+                    .chain(release -> retainedBinding(release.orElseThrow(), target))
+                    .chain(binding -> {
+                        String reference = binding.dispatchBinding().orElseThrow().credentialRef();
+                        var authenticated = new AuthenticatedCommandWorker(
+                            target.tenantId(),
+                            target.pipelineId(),
+                            target.contractVersion(),
+                            target.releaseVersion(),
+                            target.workerId(),
+                            canonicalEntryId,
+                            reference);
+                        if (!requireHealthyWorker) {
+                            return prepareCredential(reference).replaceWith(authenticated);
+                        }
+                        return workers.list(target.tenantId(), target.pipelineId(), System.currentTimeMillis(),
+                                PipelineReleaseRuntimeBeans.workerStaleAfter(config))
+                            .chain(records -> {
+                                if (records.stream().noneMatch(record -> eligibleRecord(record, target))) {
+                                    throw new IllegalStateException("Command effect caller worker is unavailable");
+                                }
+                                return prepareCredential(reference).replaceWith(authenticated);
+                            });
+                    });
+            });
         });
     }
 

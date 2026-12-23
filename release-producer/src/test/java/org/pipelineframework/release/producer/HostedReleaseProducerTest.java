@@ -245,6 +245,30 @@ class HostedReleaseProducerTest {
         var produced = new DefaultPipelineReleaseProducer().produce(dynamoRequest);
         assertEquals(2, produced.schemaVersion());
         assertEquals("aws-durable-java21-rest-worker-v1", produced.deployment().profile());
+
+        // 3. Coordinator-brokered command-effects capability is accepted with RestCommandEffectStore and rejects mismatch.
+        var coordinatorDeployment = new PipelineReleaseDeployment(
+            "aws-durable-java21-rest-worker-v1",
+            List.of(new PipelineReleaseDeployment.Entry(
+                "worker", "worker", "worker-app", ".", getClass().getName(),
+                "AWS_DURABLE_REST_WORKER", List.of("command-effects"))),
+            List.of(new PipelineReleaseDeployment.Binding(
+                "command-effects", PipelineReleaseRuntimeCapabilities.COMMAND_EFFECT_COORDINATOR)),
+            new PipelineReleaseDeployment.Check("worker", payload, payload, 1000));
+        Path coordinatorRoot = Files.createDirectories(directory.resolve("rest-worker-coordinator"));
+        var coordinatorRequest = restWorkerCommandRequest(coordinatorRoot, contract, coordinatorDeployment,
+            "schemaVersion=1\ncommandEffectStore.provider=coordinator\ncommandEffectStore.recoverySupported=true\n"
+                + "commandEffectStore.selectedBeans=org.pipelineframework.command.RestCommandEffectStore\n");
+        var coordinatorProduced = new DefaultPipelineReleaseProducer().produce(coordinatorRequest);
+        assertEquals(2, coordinatorProduced.schemaVersion());
+        assertEquals("aws-durable-java21-rest-worker-v1", coordinatorProduced.deployment().profile());
+
+        Path mismatchRoot = Files.createDirectories(directory.resolve("rest-worker-coordinator-mismatch"));
+        var mismatchRequest = restWorkerCommandRequest(mismatchRoot, contract, coordinatorDeployment,
+            "schemaVersion=1\ncommandEffectStore.provider=dynamo\ncommandEffectStore.recoverySupported=true\n"
+                + "commandEffectStore.selectedBeans=org.pipelineframework.command.DynamoCommandEffectStore\n");
+        assertThrows(IllegalArgumentException.class,
+            () -> new DefaultPipelineReleaseProducer().produce(mismatchRequest));
     }
 
     private ReleaseProductionRequest restWorkerCommandRequest(

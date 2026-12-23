@@ -17,16 +17,18 @@ public class RemoteAwaitWorkerLifecycle {
     @Inject RestAwaitLifecycleClient client;
 
     public boolean enabled() {
-        return Optional.ofNullable(config).map(PipelineOrchestratorConfig::worker)
-            .map(PipelineOrchestratorConfig.WorkerConfig::awaitAuthority)
-            .flatMap(PipelineOrchestratorConfig.WorkerAwaitAuthorityConfig::baseUrl).isPresent();
+        try {
+            return WorkerAuthorityResolver.resolve(config).hasBaseUrl();
+        } catch (IllegalArgumentException conflicting) {
+            return false;
+        }
     }
 
     public boolean supported() {
         if (!enabled()) return false;
         try {
-            var settings = config.worker().awaitAuthority();
-            if (settings.workerId().isEmpty() || settings.entryId().isEmpty()
+            var settings = WorkerAuthorityResolver.resolve(config);
+            if (!settings.isComplete()
                 || config.workerRest().sharedSecretRef().isEmpty()) return false;
             var contract = identity.compiledContract().orElseThrow();
             for (var step : contract.steps()) {
@@ -52,14 +54,14 @@ public class RemoteAwaitWorkerLifecycle {
                 context.identityScope(), unitId, causationId, itemIndex, codec.encode(request),
                 Optional.ofNullable(assignee).filter(value -> !value.isBlank()),
                 Optional.ofNullable(group).filter(value -> !value.isBlank()), context.invocationPathForAwait());
-            var settings = config.worker().awaitAuthority();
+            var settings = WorkerAuthorityResolver.resolve(config);
             return client.register(URI.create(settings.baseUrl().orElseThrow()), secretRef(),
                 settings.workerId().orElseThrow(), settings.entryId().orElseThrow(), registration);
         });
     }
 
     public Uni<AwaitInteractionRecord> claim(AwaitExecutionContext context, AwaitInteractionRecord record) {
-        var settings = config.worker().awaitAuthority();
+        var settings = WorkerAuthorityResolver.resolve(config);
         return client.claimDispatch(URI.create(settings.baseUrl().orElseThrow()), secretRef(),
             settings.workerId().orElseThrow(), settings.entryId().orElseThrow(), requireScope(context),
             record.interactionId(), record.version());
@@ -75,7 +77,7 @@ public class RemoteAwaitWorkerLifecycle {
     public Uni<AwaitDispatchReportResult> report(AwaitExecutionContext context, AwaitInteractionRecord grant,
         AwaitDispatchReportKind kind, Map<String,Object> metadata, Optional<String> failure,
         Optional<CommandDispatchSettlement> settlement, Optional<Object> acknowledgement) {
-        var settings = config.worker().awaitAuthority();
+        var settings = WorkerAuthorityResolver.resolve(config);
         var request = new AwaitDispatchReportRequest(settings.workerId().orElseThrow(), settings.entryId().orElseThrow(),
             requireScope(context), grant.interactionId(), grant.version(), kind, metadata, failure, settlement,
             acknowledgement.map(framing::encode));
@@ -97,7 +99,7 @@ public class RemoteAwaitWorkerLifecycle {
 
     public Uni<TransitionAwaitSuspension> suspension(AwaitSuspendedException suspended, AwaitTransitionScope scope) {
         var occurrence = AwaitUnitOccurrence.fromUnitId(suspended.unitId()).orElseThrow();
-        var settings = config.worker().awaitAuthority();
+        var settings = WorkerAuthorityResolver.resolve(config);
         var request = new AwaitWorkerUnitRequest(settings.workerId().orElseThrow(), settings.entryId().orElseThrow(), scope,
             occurrence.stepId(), occurrence.stepIndex(), occurrence.identityScope(), suspended.unitId(), Optional.empty());
         return client.suspension(endpoint(), secretRef(), request);
@@ -112,13 +114,13 @@ public class RemoteAwaitWorkerLifecycle {
 
     private AwaitWorkerUnitRequest unitRequest(AwaitExecutionContext context, String unitId) {
         var occurrence = AwaitUnitOccurrence.fromUnitId(unitId).orElseThrow();
-        var settings = config.worker().awaitAuthority();
+        var settings = WorkerAuthorityResolver.resolve(config);
         return new AwaitWorkerUnitRequest(settings.workerId().orElseThrow(), settings.entryId().orElseThrow(),
             requireScope(context), occurrence.stepId(), occurrence.stepIndex(), occurrence.identityScope(), unitId,
             context.invocationPathForAwait());
     }
 
-    private URI endpoint() { return URI.create(config.worker().awaitAuthority().baseUrl().orElseThrow()); }
+    private URI endpoint() { return URI.create(WorkerAuthorityResolver.resolve(config).baseUrl().orElseThrow()); }
 
     private String secretRef() {
         return config.workerRest().sharedSecretRef().orElseThrow(() ->

@@ -84,4 +84,27 @@ class CommandStoreCapabilityBuildStepTest {
                     .requireRecoverable(capability));
         }
     }
+
+    @Test
+    void coordinatorCommandEffectStorePublishesRecoverableCoordinatorCapability() throws Exception {
+        String coordinatorBean = "org.pipelineframework.command.RestCommandEffectStore";
+        String coordinatorCap = PipelineReleaseRuntimeCapabilities.COMMAND_EFFECT_COORDINATOR;
+        var providers = List.of(
+            new DurableStoreCapabilityBuildItem(
+                DurableStoreCapabilityBuildItem.Kind.COMMAND_EFFECT,
+                coordinatorCap,
+                "coordinator",
+                coordinatorBean),
+            new DurableStoreCapabilityBuildItem(
+                DurableStoreCapabilityBuildItem.Kind.COMMAND_EFFECT,
+                PipelineReleaseRuntimeCapabilities.COMMAND_EFFECT_DYNAMODB,
+                "dynamo",
+                DYNAMO_COMMAND));
+        var durable = CommandStoreCapabilityBuildStep.facts(List.of(coordinatorBean), List.of(), providers);
+        var parsed = PipelineReleaseRuntimeCapabilities.parse(durable.encode());
+        assertEquals("coordinator", parsed.requireRecoverable(coordinatorCap).provider());
+        assertEquals(List.of(coordinatorBean), parsed.requireRecoverable(coordinatorCap).selectedBeans());
+        assertThrows(IllegalArgumentException.class,
+            () -> parsed.requireRecoverable(PipelineReleaseRuntimeCapabilities.COMMAND_EFFECT_DYNAMODB));
+    }
 }

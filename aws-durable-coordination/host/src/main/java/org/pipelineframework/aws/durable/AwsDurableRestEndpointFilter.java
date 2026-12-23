@@ -1,5 +1,6 @@
 package org.pipelineframework.aws.durable;
 
+import java.util.HashSet;
 import java.util.Optional;
 import java.util.Set;
 
@@ -12,6 +13,7 @@ import jakarta.ws.rs.core.Response;
 import jakarta.ws.rs.ext.Provider;
 import org.eclipse.microprofile.config.inject.ConfigProperty;
 import org.pipelineframework.awaitable.RestAwaitLifecycleProtocol;
+import org.pipelineframework.command.RestCommandEffectProtocol;
 import org.pipelineframework.orchestrator.RestTransitionWorkerProtocol;
 
 /** Limits each dedicated Lambda HTTP assembly to its authenticated transport routes. */
@@ -21,11 +23,17 @@ import org.pipelineframework.orchestrator.RestTransitionWorkerProtocol;
 public class AwsDurableRestEndpointFilter implements ContainerRequestFilter {
     private static final Set<String> WORKER_POSTS = Set.of(
         RestTransitionWorkerProtocol.EXECUTE_PATH, RestTransitionWorkerProtocol.AWAIT_VALUE_OPERATION_PATH);
-    private static final Set<String> LIFECYCLE_POSTS = Set.of(
-        RestAwaitLifecycleProtocol.REGISTRATION_PATH, RestAwaitLifecycleProtocol.DISPATCH_CLAIM_PATH,
-        RestAwaitLifecycleProtocol.REPORT_PATH, RestAwaitLifecycleProtocol.UNIT_PREPARE_PATH,
-        RestAwaitLifecycleProtocol.UNIT_SEAL_PATH, RestAwaitLifecycleProtocol.UNIT_SUSPENSION_PATH,
-        RestAwaitLifecycleProtocol.UNIT_RESUME_PATH, RestTransitionWorkerProtocol.ASYNC_CALLBACK_PATH);
+    private static final Set<String> LIFECYCLE_POSTS = lifecyclePosts();
+
+    private static Set<String> lifecyclePosts() {
+        var paths = new HashSet<String>(Set.of(
+            RestAwaitLifecycleProtocol.REGISTRATION_PATH, RestAwaitLifecycleProtocol.DISPATCH_CLAIM_PATH,
+            RestAwaitLifecycleProtocol.REPORT_PATH, RestAwaitLifecycleProtocol.UNIT_PREPARE_PATH,
+            RestAwaitLifecycleProtocol.UNIT_SEAL_PATH, RestAwaitLifecycleProtocol.UNIT_SUSPENSION_PATH,
+            RestAwaitLifecycleProtocol.UNIT_RESUME_PATH, RestTransitionWorkerProtocol.ASYNC_CALLBACK_PATH));
+        paths.addAll(RestCommandEffectProtocol.ALL_PATHS);
+        return Set.copyOf(paths);
+    }
 
     @Inject
     @ConfigProperty(name = "tpf.aws.durable.pinned-rest-worker", defaultValue = "false")
