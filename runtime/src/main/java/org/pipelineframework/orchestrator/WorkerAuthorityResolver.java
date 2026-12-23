@@ -29,11 +29,15 @@ public final class WorkerAuthorityResolver {
     }
 
     public static ResolvedAuthority resolve(PipelineOrchestratorConfig config) {
-        if (config == null || config.worker() == null) {
-            return new ResolvedAuthority(Optional.empty(), Optional.empty(), Optional.empty());
-        }
-        PipelineOrchestratorConfig.WorkerAwaitAuthorityConfig general = config.worker().authority();
-        PipelineOrchestratorConfig.WorkerAwaitAuthorityConfig await = config.worker().awaitAuthority();
+        return resolve(null, config);
+    }
+
+    public static ResolvedAuthority resolve(
+        PipelineOrchestratorConfig.WorkerAwaitAuthorityConfig general,
+        PipelineOrchestratorConfig config
+    ) {
+        PipelineOrchestratorConfig.WorkerAwaitAuthorityConfig await =
+            config == null || config.worker() == null ? null : config.worker().awaitAuthority();
         return new ResolvedAuthority(
             merge(general == null ? Optional.empty() : general.baseUrl(),
                 await == null ? Optional.empty() : await.baseUrl(),

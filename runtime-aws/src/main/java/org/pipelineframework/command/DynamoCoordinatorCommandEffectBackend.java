@@ -8,6 +8,7 @@ import jakarta.enterprise.context.ApplicationScoped;
 import jakarta.enterprise.inject.Instance;
 import jakarta.inject.Inject;
 import org.eclipse.microprofile.config.inject.ConfigProperty;
+import org.pipelineframework.orchestrator.RegisteredRestWorkerTargets;
 import software.amazon.awssdk.services.dynamodb.DynamoDbClient;
 
 /**
@@ -15,7 +16,8 @@ import software.amazon.awssdk.services.dynamodb.DynamoDbClient;
  *
  * <p>Operates strictly in app-free opaque mode over {@link DynamoCommandEffectStore} so the shared
  * Regional Coordinator never loads customer domain classes while preserving exact
- * {@code PersistedSnapshotV3} compatibility and conditional-revision concurrency guarantees.</p>
+ * {@code PersistedSnapshotV3} compatibility, {@code (tenantId, pipelineId)} partition isolation,
+ * active recovery-binding release pinning, and conditional-revision concurrency guarantees.</p>
  */
 @ApplicationScoped
 public class DynamoCoordinatorCommandEffectBackend implements CoordinatorCommandEffectBackend {
@@ -56,44 +58,68 @@ public class DynamoCoordinatorCommandEffectBackend implements CoordinatorCommand
     }
 
     @Override
-    public Uni<CommandEffectResponse> find(String verifiedTenantId, CommandEffectFindRequest request) {
-        return store().findEncoded(verifiedTenantId, request.commandId())
+    public Uni<CommandEffectResponse> find(
+        RegisteredRestWorkerTargets.AuthenticatedCommandWorker worker,
+        CommandEffectFindRequest request
+    ) {
+        return store().findEncoded(worker, request.commandId())
             .map(found -> found.map(CommandEffectResponse::of).orElseGet(CommandEffectResponse::empty));
     }
 
     @Override
-    public Uni<CommandEffectResponse> createPending(String verifiedTenantId, CommandEffectCreatePendingRequest request) {
-        return store().createPendingEncoded(verifiedTenantId, request).map(CommandEffectResponse::of);
+    public Uni<CommandEffectResponse> createPending(
+        RegisteredRestWorkerTargets.AuthenticatedCommandWorker worker,
+        CommandEffectCreatePendingRequest request
+    ) {
+        return store().createPendingEncoded(worker, request).map(CommandEffectResponse::of);
     }
 
     @Override
-    public Uni<CommandEffectResponse> createAttempt(String verifiedTenantId, CommandEffectCreateAttemptRequest request) {
-        return store().createAttemptEncoded(verifiedTenantId, request).map(CommandEffectResponse::of);
+    public Uni<CommandEffectResponse> createAttempt(
+        RegisteredRestWorkerTargets.AuthenticatedCommandWorker worker,
+        CommandEffectCreateAttemptRequest request
+    ) {
+        return store().createAttemptEncoded(worker, request).map(CommandEffectResponse::of);
     }
 
     @Override
-    public Uni<CommandEffectResponse> claimPendingDispatch(String verifiedTenantId, CommandEffectClaimDispatchRequest request) {
-        return store().claimPendingDispatchEncoded(verifiedTenantId, request).map(CommandEffectResponse::of);
+    public Uni<CommandEffectResponse> claimPendingDispatch(
+        RegisteredRestWorkerTargets.AuthenticatedCommandWorker worker,
+        CommandEffectClaimDispatchRequest request
+    ) {
+        return store().claimPendingDispatchEncoded(worker, request).map(CommandEffectResponse::of);
     }
 
     @Override
-    public Uni<CommandEffectResponse> reconcileSucceeded(String verifiedTenantId, CommandEffectReconcileSucceededRequest request) {
-        return store().reconcileSucceededEncoded(verifiedTenantId, request).map(CommandEffectResponse::of);
+    public Uni<CommandEffectResponse> reconcileSucceeded(
+        RegisteredRestWorkerTargets.AuthenticatedCommandWorker worker,
+        CommandEffectReconcileSucceededRequest request
+    ) {
+        return store().reconcileSucceededEncoded(worker, request).map(CommandEffectResponse::of);
     }
 
     @Override
-    public Uni<CommandEffectResponse> markDispatching(String verifiedTenantId, CommandEffectMarkDispatchingRequest request) {
-        return store().markDispatchingEncoded(verifiedTenantId, request).map(CommandEffectResponse::of);
+    public Uni<CommandEffectResponse> markDispatching(
+        RegisteredRestWorkerTargets.AuthenticatedCommandWorker worker,
+        CommandEffectMarkDispatchingRequest request
+    ) {
+        return store().markDispatchingEncoded(worker, request).map(CommandEffectResponse::of);
     }
 
     @Override
-    public Uni<CommandEffectResponse> markSucceeded(String verifiedTenantId, CommandEffectMarkSucceededRequest request) {
-        return store().markSucceededEncoded(verifiedTenantId, request).map(CommandEffectResponse::of);
+    public Uni<CommandEffectResponse> markSucceeded(
+        RegisteredRestWorkerTargets.AuthenticatedCommandWorker worker,
+        CommandEffectMarkSucceededRequest request
+    ) {
+        return store().markSucceededEncoded(worker, request).map(CommandEffectResponse::of);
     }
 
     @Override
-    public Uni<CommandEffectResponse> markOutcome(String verifiedTenantId, CommandEffectMarkOutcomeRequest request) {
-        return store().markOutcomeEncoded(verifiedTenantId, request).map(CommandEffectResponse::of);
+    public Uni<CommandEffectResponse> markOutcome(
+        RegisteredRestWorkerTargets.AuthenticatedCommandWorker worker,
+        CommandEffectMarkOutcomeRequest request
+    ) {
+        return store().markOutcomeEncoded(worker, request).map(CommandEffectResponse::of);
     }
 
     private DynamoCommandEffectStore store() {

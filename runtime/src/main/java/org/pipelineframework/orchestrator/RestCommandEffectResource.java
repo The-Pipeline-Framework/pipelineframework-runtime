@@ -21,6 +21,7 @@ import org.pipelineframework.command.CommandEffectCreateAttemptRequest;
 import org.pipelineframework.command.CommandEffectCreatePendingRequest;
 import org.pipelineframework.command.CommandEffectErrorResponse;
 import org.pipelineframework.command.CommandEffectFindRequest;
+import org.pipelineframework.command.CommandEffectForbiddenException;
 import org.pipelineframework.command.CommandEffectMarkDispatchingRequest;
 import org.pipelineframework.command.CommandEffectMarkOutcomeRequest;
 import org.pipelineframework.command.CommandEffectMarkSucceededRequest;
@@ -95,9 +96,10 @@ public class RestCommandEffectResource {
             CommandEffectFindRequest::entryId,
             CommandEffectFindRequest::requestedTenantId,
             req -> Optional.empty(),
-            true,
+            false,
+            false,
             timestamp, nonce, signature, body,
-            (auth, req, backend) -> backend.find(auth.tenantId(), req));
+            (auth, req, backend) -> backend.find(auth, req));
     }
 
     @POST @Path(RestCommandEffectProtocol.CREATE_PENDING_RESOURCE_PATH) @Blocking
@@ -115,8 +117,9 @@ public class RestCommandEffectResource {
             CommandEffectCreatePendingRequest::requestedTenantId,
             CommandEffectCreatePendingRequest::recoveryBinding,
             true,
+            false,
             timestamp, nonce, signature, body,
-            (auth, req, backend) -> backend.createPending(auth.tenantId(), req));
+            (auth, req, backend) -> backend.createPending(auth, req));
     }
 
     @POST @Path(RestCommandEffectProtocol.CREATE_ATTEMPT_RESOURCE_PATH) @Blocking
@@ -134,8 +137,9 @@ public class RestCommandEffectResource {
             CommandEffectCreateAttemptRequest::requestedTenantId,
             CommandEffectCreateAttemptRequest::recoveryBinding,
             true,
+            false,
             timestamp, nonce, signature, body,
-            (auth, req, backend) -> backend.createAttempt(auth.tenantId(), req));
+            (auth, req, backend) -> backend.createAttempt(auth, req));
     }
 
     @POST @Path(RestCommandEffectProtocol.CLAIM_PENDING_DISPATCH_RESOURCE_PATH) @Blocking
@@ -153,8 +157,9 @@ public class RestCommandEffectResource {
             req -> Optional.of(req.expected().tenantId()),
             req -> Optional.of(req.expected()),
             true,
+            false,
             timestamp, nonce, signature, body,
-            (auth, req, backend) -> backend.claimPendingDispatch(auth.tenantId(), req));
+            (auth, req, backend) -> backend.claimPendingDispatch(auth, req));
     }
 
     @POST @Path(RestCommandEffectProtocol.RECONCILE_SUCCEEDED_RESOURCE_PATH) @Blocking
@@ -172,8 +177,9 @@ public class RestCommandEffectResource {
             req -> Optional.of(req.expected().tenantId()),
             req -> Optional.of(req.expected()),
             false,
+            true,
             timestamp, nonce, signature, body,
-            (auth, req, backend) -> backend.reconcileSucceeded(auth.tenantId(), req));
+            (auth, req, backend) -> backend.reconcileSucceeded(auth, req));
     }
 
     @POST @Path(RestCommandEffectProtocol.MARK_DISPATCHING_RESOURCE_PATH) @Blocking
@@ -191,8 +197,9 @@ public class RestCommandEffectResource {
             CommandEffectMarkDispatchingRequest::requestedTenantId,
             req -> Optional.empty(),
             true,
+            false,
             timestamp, nonce, signature, body,
-            (auth, req, backend) -> backend.markDispatching(auth.tenantId(), req));
+            (auth, req, backend) -> backend.markDispatching(auth, req));
     }
 
     @POST @Path(RestCommandEffectProtocol.MARK_SUCCEEDED_RESOURCE_PATH) @Blocking
@@ -210,8 +217,9 @@ public class RestCommandEffectResource {
             CommandEffectMarkSucceededRequest::requestedTenantId,
             req -> Optional.empty(),
             false,
+            true,
             timestamp, nonce, signature, body,
-            (auth, req, backend) -> backend.markSucceeded(auth.tenantId(), req));
+            (auth, req, backend) -> backend.markSucceeded(auth, req));
     }
 
     @POST @Path(RestCommandEffectProtocol.MARK_OUTCOME_RESOURCE_PATH) @Blocking
@@ -229,8 +237,9 @@ public class RestCommandEffectResource {
             CommandEffectMarkOutcomeRequest::requestedTenantId,
             req -> Optional.empty(),
             false,
+            true,
             timestamp, nonce, signature, body,
-            (auth, req, backend) -> backend.markOutcome(auth.tenantId(), req));
+            (auth, req, backend) -> backend.markOutcome(auth, req));
     }
 
     private <T> Uni<Response> handle(
@@ -241,6 +250,7 @@ public class RestCommandEffectResource {
         Function<T, Optional<String>> requestedTenantExtractor,
         Function<T, Optional<CommandRecoveryBinding>> recoveryBindingExtractor,
         boolean requireHealthyWorker,
+        boolean terminalSettlement,
         String timestamp,
         String nonce,
         String signature,
@@ -281,14 +291,14 @@ public class RestCommandEffectResource {
         CoordinatorCommandEffectBackend backend = backendOpt.orElseThrow();
         var signal = signalContext();
         return authenticate(
-                identity.workerId(), identity.entryId(), path, timestamp, received, now, tolerance,
+                identity.workerId(), identity.entryId(), identity.tenantHint(), path, timestamp, received, now, tolerance,
                 nonce, signature, body, requireHealthyWorker)
             .chain(authenticatedOpt -> {
                 if (authenticatedOpt.isEmpty()) {
                     return response(Response.Status.UNAUTHORIZED);
                 }
                 RegisteredRestWorkerTargets.AuthenticatedCommandWorker auth = authenticatedOpt.orElseThrow();
-                int payloadCap = effectiveMaxPayloadBytes(auth.tenantId());
+                int payloadCap = effectiveMaxPayloadBytes(auth.tenantId(), terminalSettlement);
                 if (payloadCap > 0 && body.length > payloadCap) {
                     return errorResponse(Response.Status.REQUEST_ENTITY_TOO_LARGE,
                         CommandEffectErrorResponse.CODE_PAYLOAD_TOO_LARGE,
@@ -309,6 +319,8 @@ public class RestCommandEffectResource {
                 return operation.apply(auth, request, backend)
                     .map(result -> Response.ok(result).build());
             })
+            .onFailure(CommandEffectForbiddenException.class)
+            .recoverWithItem(failure -> Response.status(Response.Status.FORBIDDEN).build())
             .onFailure(CommandEffectConflictException.class)
             .recoverWithItem(failure -> Response.status(Response.Status.CONFLICT)
                 .entity(new CommandEffectErrorResponse(
@@ -357,7 +369,7 @@ public class RestCommandEffectResource {
         return true;
     }
 
-    private int effectiveMaxPayloadBytes(String tenantId) {
+    private int effectiveMaxPayloadBytes(String tenantId, boolean terminalSettlement) {
         CoordinatorStepUsageRecorder recorder = activeStepUsageRecorder();
         int cap = recorder != null
             ? recorder.effectiveMaxTransitionPayloadBytes(tenantId)
@@ -365,7 +377,11 @@ public class RestCommandEffectResource {
         if (cap <= 0) {
             return MAX_REQUEST_BODY_BYTES;
         }
-        return Math.min(cap, MAX_REQUEST_BODY_BYTES);
+        // Terminal settlement (markSucceeded, reconcileSucceeded, markOutcome) carries JSON-escaped output
+        // strings plus recovery/outcome metadata for an already-dispatched provider effect; grant 2x Lock 4
+        // envelope headroom while still strictly clamping to DynamoDB's 300 KiB ceiling.
+        long effective = terminalSettlement ? Math.max((long) cap, (long) cap * 2L) : cap;
+        return (int) Math.min(effective, MAX_REQUEST_BODY_BYTES);
     }
 
     private CoordinatorStepUsageRecorder activeStepUsageRecorder() {
@@ -406,6 +422,7 @@ public class RestCommandEffectResource {
     private Uni<Optional<RegisteredRestWorkerTargets.AuthenticatedCommandWorker>> authenticate(
         String workerId,
         String entryId,
+        Optional<String> tenantHint,
         String path,
         String timestamp,
         long received,
@@ -416,7 +433,8 @@ public class RestCommandEffectResource {
         byte[] body,
         boolean requireHealthyWorker
     ) {
-        return Uni.createFrom().deferred(() -> workers.commandEffectAuthority(workerId, entryId, requireHealthyWorker))
+        return Uni.createFrom().deferred(() -> workers.commandEffectAuthority(
+                workerId, entryId, tenantHint, requireHealthyWorker))
             .map(auth -> {
                 String secret = WorkerSecretSupport.resolve(
                     null, auth.credentialRef(), secrets, "unused", "retained worker credential reference");
@@ -457,7 +475,26 @@ public class RestCommandEffectResource {
     }
 
     @JsonIgnoreProperties(ignoreUnknown = true)
-    private record AuthIdentity(String workerId, String entryId) {
+    private record AuthIdentity(
+        String workerId,
+        String entryId,
+        String requestedTenantId,
+        AuthTenantHolder expected,
+        AuthTenantHolder recoveryBinding
+    ) {
+        Optional<String> tenantHint() {
+            String raw = requestedTenantId != null ? requestedTenantId
+                : (expected != null && expected.tenantId() != null ? expected.tenantId()
+                    : (recoveryBinding != null ? recoveryBinding.tenantId() : null));
+            if (raw == null || raw.isBlank() || !raw.equals(raw.trim())) {
+                return Optional.empty();
+            }
+            return Optional.of(raw);
+        }
+    }
+
+    @JsonIgnoreProperties(ignoreUnknown = true)
+    private record AuthTenantHolder(String tenantId) {
     }
 
     private java.util.concurrent.Executor signalContext() {

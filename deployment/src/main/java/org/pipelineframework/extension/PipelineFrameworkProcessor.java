@@ -27,6 +27,7 @@ import org.eclipse.microprofile.config.ConfigProvider;
 import org.pipelineframework.command.CommandEffectStoreConfig;
 import org.pipelineframework.command.RestCommandEffectStore;
 import org.pipelineframework.orchestrator.PolyglotRuntimeConfig;
+import org.pipelineframework.orchestrator.WorkerAuthorityConfig;
 import org.pipelineframework.orchestrator.release.PipelineReleaseRuntimeCapabilities;
 import org.pipelineframework.query.QueryCaptureStoreConfig;
 import org.pipelineframework.runtime.PipelineShutdownListener;
@@ -65,7 +66,8 @@ public class PipelineFrameworkProcessor {
         return UnremovableBeanBuildItem.beanTypes(
             QueryCaptureStoreConfig.class,
             CommandEffectStoreConfig.class,
-            PolyglotRuntimeConfig.class);
+            PolyglotRuntimeConfig.class,
+            WorkerAuthorityConfig.class);
     }
 
     @BuildStep

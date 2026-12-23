@@ -81,22 +81,13 @@ public class RegisteredRestWorkerTargets implements PipelineTransitionWorker {
 
     private void validateTargets(Map<String, PipelineOrchestratorConfig.RegisteredRestTargetConfig> targets) {
         Set<List<String>> keys = new HashSet<>();
-        Set<List<String>> serializedWorkerEntries = new HashSet<>();
         for (var target : targets.values()) {
-            String tenantId = text(target.tenantId());
-            String pipelineId = text(target.pipelineId());
-            String workerId = text(target.workerId());
-            List<String> key = List.of(tenantId, pipelineId, workerId);
+            List<String> key = List.of(text(target.tenantId()), text(target.pipelineId()), text(target.workerId()));
             if (!keys.add(key)) throw new IllegalArgumentException("Duplicate scoped registered worker binding");
             text(target.contractVersion()); text(target.releaseVersion()); text(target.artifactId());
             text(target.artifactDigest()); text(target.sharedSecretRef());
-            if (serializedCoordination()) {
-                String entryId = text(target.entryId().orElseThrow(() ->
-                    new IllegalArgumentException("Serialized coordination requires a declared Release entry")));
-                if (!serializedWorkerEntries.add(List.of(workerId, entryId))) {
-                    throw new IllegalArgumentException("Duplicate serialized registered worker entry binding");
-                }
-            }
+            if (serializedCoordination()) text(target.entryId().orElseThrow(() ->
+                new IllegalArgumentException("Serialized coordination requires a declared Release entry")));
             if (!"rest".equals(target.protocol())) throw new IllegalArgumentException("Registered targeting supports REST only");
             endpoint(target.endpoint());
         }
@@ -345,17 +336,40 @@ public class RegisteredRestWorkerTargets implements PipelineTransitionWorker {
         String entryId,
         boolean requireHealthyWorker
     ) {
+        return commandEffectAuthority(workerId, entryId, Optional.empty(), requireHealthyWorker);
+    }
+
+    /**
+     * Resolves and verifies a registered REST worker from its server-owned target and retained
+     * release binding. When multiple tenants happen to reuse a templated {@code (workerId, entryId)}
+     * pair, an optional caller tenant hint narrows candidate selection before HMAC verification
+     * against that candidate's retained credential; any remaining ambiguity fails closed.
+     */
+    public Uni<AuthenticatedCommandWorker> commandEffectAuthority(
+        String workerId,
+        String entryId,
+        Optional<String> tenantHint,
+        boolean requireHealthyWorker
+    ) {
         return Uni.createFrom().deferred(() -> {
             if (!enabled(config) || !serializedCoordination()) {
                 throw new IllegalStateException("Remote Command effect authority is not enabled");
             }
             String canonicalWorkerId = text(workerId);
             String canonicalEntryId = text(entryId);
+            Optional<String> canonicalTenantHint = tenantHint == null ? Optional.empty()
+                : tenantHint.filter(v -> v != null && !v.isBlank() && v.equals(v.trim()));
             return targets().chain(snapshot -> {
                 var candidates = snapshot.values().stream()
                     .filter(target -> canonicalWorkerId.equals(target.workerId())
                         && target.entryId().filter(canonicalEntryId::equals).isPresent())
                     .toList();
+                if (candidates.size() > 1 && canonicalTenantHint.isPresent()) {
+                    String hint = canonicalTenantHint.orElseThrow();
+                    candidates = candidates.stream()
+                        .filter(target -> hint.equals(target.tenantId()))
+                        .toList();
+                }
                 if (candidates.size() != 1) {
                     throw new IllegalStateException("Command effect caller has no unique pinned worker binding");
                 }

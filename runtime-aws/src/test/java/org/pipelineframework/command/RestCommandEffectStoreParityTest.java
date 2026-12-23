@@ -45,16 +45,26 @@ class RestCommandEffectStoreParityTest {
     private static final String TENANT_A = "tenant-alpha";
     private static final String TENANT_B = "tenant-beta";
     private static final String PIPELINE_A = "org.example.alpha";
+    private static final String PIPELINE_A2 = "org.example.alpha.other";
     private static final String PIPELINE_B = "org.example.beta";
     private static final String CONTRACT = "sha256:contract-v1";
     private static final String RELEASE = "1.0.0";
+    private static final String RELEASE_2 = "2.0.0";
     private static final String WORKER_A = "worker-alpha-1";
+    private static final String WORKER_A2 = "worker-alpha-other-1";
+    private static final String WORKER_A_V2 = "worker-alpha-v2";
     private static final String WORKER_B = "worker-beta-1";
     private static final String ENTRY_A = "entry-alpha";
+    private static final String ENTRY_A2 = "entry-alpha-other";
+    private static final String ENTRY_A_V2 = "entry-alpha-v2";
     private static final String ENTRY_B = "entry-beta";
     private static final String SECRET_REF_A = "ssm:worker-alpha-secret";
+    private static final String SECRET_REF_A2 = "ssm:worker-alpha-other-secret";
+    private static final String SECRET_REF_A_V2 = "ssm:worker-alpha-v2-secret";
     private static final String SECRET_REF_B = "ssm:worker-beta-secret";
     private static final String SECRET_A = "worker-alpha-super-secret-value-32chars";
+    private static final String SECRET_A2 = "worker-alpha-other-secret-value-32chars";
+    private static final String SECRET_A_V2 = "worker-alpha-v2-secret-value-32chars";
     private static final String SECRET_B = "worker-beta-super-secret-value-32chars";
     private static final Duration TIMEOUT = Duration.ofSeconds(10);
 
@@ -62,6 +72,8 @@ class RestCommandEffectStoreParityTest {
     private RestCommandEffectResource resource;
     private RestCommandEffectClient client;
     private RestCommandEffectStore storeA;
+    private RestCommandEffectStore storeA2;
+    private RestCommandEffectStore storeAV2;
     private RestCommandEffectStore storeB;
     private PipelineOrchestratorConfig config;
     private PipelineOrchestratorBudgetsConfig budgetsConfig;
@@ -72,6 +84,7 @@ class RestCommandEffectStoreParityTest {
     private URI origin;
     private final AtomicInteger maxPayloadBytes = new AtomicInteger(65_536);
     private final AtomicBoolean failDynamoNext = new AtomicBoolean(false);
+    private final AtomicBoolean workerAHealthy = new AtomicBoolean(true);
     private final AtomicInteger dynamoCalls = new AtomicInteger(0);
 
     public record PaymentCommandInput(String orderId, BigDecimal amount, String currency) {}
@@ -97,15 +110,29 @@ class RestCommandEffectStoreParityTest {
 
         secrets = mock(ControlPlaneSecretResolver.class);
         when(secrets.resolve(SECRET_REF_A)).thenReturn(SECRET_A);
+        when(secrets.resolve(SECRET_REF_A2)).thenReturn(SECRET_A2);
+        when(secrets.resolve(SECRET_REF_A_V2)).thenReturn(SECRET_A_V2);
         when(secrets.resolve(SECRET_REF_B)).thenReturn(SECRET_B);
 
         var targets = mock(RegisteredRestWorkerTargets.class);
-        when(targets.commandEffectAuthority(anyString(), anyString(), anyBoolean())).thenAnswer(inv -> {
+        when(targets.commandEffectAuthority(anyString(), anyString(), any(), anyBoolean())).thenAnswer(inv -> {
             String workerId = inv.getArgument(0);
             String entryId = inv.getArgument(1);
+            boolean requireHealthy = inv.getArgument(3);
             if (WORKER_A.equals(workerId) && ENTRY_A.equals(entryId)) {
+                if (requireHealthy && !workerAHealthy.get()) {
+                    return Uni.createFrom().failure(new IllegalStateException("Worker A is draining"));
+                }
                 return Uni.createFrom().item(new RegisteredRestWorkerTargets.AuthenticatedCommandWorker(
                     TENANT_A, PIPELINE_A, CONTRACT, RELEASE, WORKER_A, ENTRY_A, SECRET_REF_A));
+            }
+            if (WORKER_A2.equals(workerId) && ENTRY_A2.equals(entryId)) {
+                return Uni.createFrom().item(new RegisteredRestWorkerTargets.AuthenticatedCommandWorker(
+                    TENANT_A, PIPELINE_A2, CONTRACT, RELEASE, WORKER_A2, ENTRY_A2, SECRET_REF_A2));
+            }
+            if (WORKER_A_V2.equals(workerId) && ENTRY_A_V2.equals(entryId)) {
+                return Uni.createFrom().item(new RegisteredRestWorkerTargets.AuthenticatedCommandWorker(
+                    TENANT_A, PIPELINE_A, CONTRACT, RELEASE_2, WORKER_A_V2, ENTRY_A_V2, SECRET_REF_A_V2));
             }
             if (WORKER_B.equals(workerId) && ENTRY_B.equals(entryId)) {
                 return Uni.createFrom().item(new RegisteredRestWorkerTargets.AuthenticatedCommandWorker(
@@ -167,6 +194,8 @@ class RestCommandEffectStoreParityTest {
         origin = URI.create("http://127.0.0.1:" + server.getAddress().getPort());
         client = new RestCommandEffectClient(config, secrets, null);
         storeA = new RestCommandEffectStore(origin, SECRET_REF_A, WORKER_A, ENTRY_A, client);
+        storeA2 = new RestCommandEffectStore(origin, SECRET_REF_A2, WORKER_A2, ENTRY_A2, client);
+        storeAV2 = new RestCommandEffectStore(origin, SECRET_REF_A_V2, WORKER_A_V2, ENTRY_A_V2, client);
         storeB = new RestCommandEffectStore(origin, SECRET_REF_B, WORKER_B, ENTRY_B, client);
         rawHttp = HttpClient.newBuilder().followRedirects(HttpClient.Redirect.NEVER).build();
     }
@@ -238,10 +267,10 @@ class RestCommandEffectStoreParityTest {
         assertEquals(output, succeeded.output());
         assertEquals(Optional.of(outcome), succeeded.outcome());
 
-        // 4. Direct DynamoCommandEffectStore reads the EXACT PersistedSnapshotV3 row written by Coordinator!
-        var directDynamo = new DynamoCommandEffectStore(dynamo.client(), TABLE);
-        CommandEffectRecord directRead = directDynamo.find(TENANT_A, "cmd-pay-1")
-            .await().atMost(TIMEOUT).orElseThrow();
+        // 4. Typed CommandEffectRecordCodec decodes the EXACT PersistedSnapshotV3 row written by Coordinator
+        // under the Coordinator's (tenantId, pipelineId, commandId) partition!
+        String storedRecordJson = dynamo.latestRecordJson(TENANT_A, PIPELINE_A, "cmd-pay-1");
+        CommandEffectRecord directRead = new CommandEffectRecordCodec().decode(storedRecordJson).record();
         assertEquals(succeeded, directRead);
 
         // 5. Deliberate REISSUE attempt appends occurrence 2 cleanly.
@@ -586,6 +615,105 @@ class RestCommandEffectStoreParityTest {
         assertTrue(missingResp.body().contains(CommandEffectErrorResponse.CODE_NOT_FOUND), missingResp.body());
     }
 
+    @Test
+    void enforcesSameTenantCrossPipelinePartitioningAndReleaseScopedRecoveryBinding() {
+        String sharedCommandId = "invoice-99";
+        var inputA = new PaymentCommandInput("pipe-a-order", new BigDecimal("50.00"), "USD");
+        var reqA = request(TENANT_A, PIPELINE_A, "exec-pipe-a", sharedCommandId, "occ-pa", "att-pa", inputA);
+        var bindingA = recoveryBinding(reqA, inputA);
+
+        storeA.createPending(reqA, bindingA, 9_000L).await().atMost(TIMEOUT);
+        storeA.claimPendingDispatch(bindingA, 9_100L).await().atMost(TIMEOUT);
+
+        // Different pipeline within the SAME tenant cannot read or mutate pipeline A's Command effect.
+        assertTrue(storeA2.find(TENANT_A, sharedCommandId).await().atMost(TIMEOUT).isEmpty(),
+            "Worker for a different pipeline in the same tenant must not read pipeline A's Command effect");
+        CommandEffectStoreException crossPipeMutate = assertThrows(CommandEffectStoreException.class, () ->
+            storeA2.markSucceeded(TENANT_A, sharedCommandId, "att-pa",
+                new PaymentCommandOutput("forged", BigDecimal.ONE), 9_150L).await().atMost(TIMEOUT));
+        assertTrue(crossPipeMutate.getMessage().contains("404"), crossPipeMutate.getMessage());
+
+        // Different pipeline in the same tenant can independently own the same raw commandId without colliding.
+        var inputA2 = new PaymentCommandInput("pipe-a2-order", new BigDecimal("75.00"), "EUR");
+        var reqA2 = request(TENANT_A, PIPELINE_A2, "exec-pipe-a2", sharedCommandId, "occ-pa2", "att-pa2", inputA2);
+        storeA2.createPending(reqA2, 9_160L).await().atMost(TIMEOUT);
+        assertEquals(inputA2, storeA2.find(TENANT_A, sharedCommandId).await().atMost(TIMEOUT).orElseThrow().input());
+
+        // A newer release of the SAME pipeline cannot mutate release 1's active bound attempt (HTTP 403).
+        CommandEffectStoreException crossReleaseMutate = assertThrows(CommandEffectStoreException.class, () ->
+            storeAV2.markSucceeded(TENANT_A, sharedCommandId, "att-pa",
+                new PaymentCommandOutput("wrong-release", new BigDecimal("50.00")), 9_200L).await().atMost(TIMEOUT));
+        assertTrue(crossReleaseMutate.getMessage().contains("403"), crossReleaseMutate.getMessage());
+
+        // Original release 1 settles cleanly; release 2 of the SAME pipeline can then read/replay SUCCEEDED.
+        var settledOutput = new PaymentCommandOutput("rcpt-pa", new BigDecimal("50.00"));
+        storeA.markSucceeded(TENANT_A, sharedCommandId, "att-pa", settledOutput,
+            outcomeSnapshot(CommandEffectStatus.SUCCEEDED, "ok"), 9_300L).await().atMost(TIMEOUT);
+        CommandEffectRecord replayedByV2 = storeAV2.find(TENANT_A, sharedCommandId).await().atMost(TIMEOUT).orElseThrow();
+        assertEquals(CommandEffectStatus.SUCCEEDED, replayedByV2.status());
+        assertEquals(settledOutput, replayedByV2.output());
+    }
+
+    @Test
+    void allowsDrainingWorkerToCompleteColdMarkSucceededWhileBlockingNewAdmission() {
+        var input = new PaymentCommandInput("ord-drain", BigDecimal.TEN, "USD");
+        var req = request(TENANT_A, PIPELINE_A, "exec-drain", "cmd-drain-1", "occ-dr", "att-dr", input);
+        storeA.createPending(req, 10_000L).await().atMost(TIMEOUT);
+        storeA.markDispatching(TENANT_A, "cmd-drain-1", "att-dr", 10_100L).await().atMost(TIMEOUT);
+
+        // Worker A transitions to draining/unhealthy after external dispatch already began.
+        workerAHealthy.set(false);
+        try {
+            // New admission fails closed (401).
+            var newReq = request(TENANT_A, PIPELINE_A, "exec-drain-2", "cmd-drain-2", "occ-dr2", "att-dr2", input);
+            CommandEffectStoreException deniedAdmission = assertThrows(CommandEffectStoreException.class,
+                () -> storeA.createPending(newReq, 10_200L).await().atMost(TIMEOUT));
+            assertTrue(deniedAdmission.getMessage().contains("401"), deniedAdmission.getMessage());
+
+            // Cold store instance (no cached outputDeclaredType) can still read metadata and settle SUCCEEDED!
+            var coldDrainingStore = new RestCommandEffectStore(origin, SECRET_REF_A, WORKER_A, ENTRY_A, client);
+            var out = new PaymentCommandOutput("rcpt-drain", BigDecimal.TEN);
+            CommandEffectRecord settled = coldDrainingStore.markSucceeded(
+                TENANT_A, "cmd-drain-1", "att-dr", out, 10_300L).await().atMost(TIMEOUT);
+            assertEquals(CommandEffectStatus.SUCCEEDED, settled.status());
+            assertEquals(out, settled.output());
+        } finally {
+            workerAHealthy.set(true);
+        }
+    }
+
+    @Test
+    void grantsBoundedSettlementHeadroomForEscapedOutputsWhileCappingAdmissionAtLock4() {
+        // Set Lock 4 cap to 1024 bytes: admission > 1024 fails with 413, while terminal settlement
+        // carrying escaped output + metadata up to 2x cap (2048 bytes, still <= 300 KiB) succeeds.
+        maxPayloadBytes.set(1_024);
+        var smallInput = new PaymentCommandInput("ord-settle", BigDecimal.ONE, "USD");
+        var req = request(TENANT_A, PIPELINE_A, "exec-settle", "cmd-settle-1", "occ-s", "att-s", smallInput);
+        storeA.createPending(req, 11_000L).await().atMost(TIMEOUT);
+        storeA.markDispatching(TENANT_A, "cmd-settle-1", "att-s", 11_100L).await().atMost(TIMEOUT);
+
+        // Admission over 1024 bytes is rejected with 413.
+        var bigInput = new PaymentCommandInput("x".repeat(1_200), BigDecimal.ONE, "USD");
+        var bigReq = request(TENANT_A, PIPELINE_A, "exec-big-2", "cmd-big-2", "occ-b2", "att-b2", bigInput);
+        assertThrows(CommandEffectPayloadTooLargeException.class,
+            () -> storeA.createPending(bigReq, 11_150L).await().atMost(TIMEOUT));
+
+        // Settlement body around ~1400 bytes (> 1024 Lock 4 cap, <= 2048 settlement headroom) succeeds!
+        var mediumOutput = new PaymentCommandOutput("r".repeat(1_100), BigDecimal.ONE);
+        CommandEffectRecord settled = storeA.markSucceeded(
+            TENANT_A, "cmd-settle-1", "att-s", mediumOutput, 11_200L).await().atMost(TIMEOUT);
+        assertEquals(CommandEffectStatus.SUCCEEDED, settled.status());
+        assertEquals(mediumOutput, settled.output());
+
+        // Settlement exceeding 2x headroom (> 2048 bytes) still fails with 413!
+        var req2 = request(TENANT_A, PIPELINE_A, "exec-settle-2", "cmd-settle-2", "occ-s2", "att-s2", smallInput);
+        storeA.createPending(req2, 11_300L).await().atMost(TIMEOUT);
+        storeA.markDispatching(TENANT_A, "cmd-settle-2", "att-s2", 11_350L).await().atMost(TIMEOUT);
+        var hugeOutput = new PaymentCommandOutput("r".repeat(2_400), BigDecimal.ONE);
+        assertThrows(CommandEffectPayloadTooLargeException.class, () -> storeA.markSucceeded(
+            TENANT_A, "cmd-settle-2", "att-s2", hugeOutput, 11_400L).await().atMost(TIMEOUT));
+    }
+
     private HttpResponse<String> sendSignedRaw(String path, byte[] body, String ts, String nonce, String sig) throws Exception {
         return rawHttp.send(HttpRequest.newBuilder(origin.resolve(path))
             .header("Content-Type", "application/json")
@@ -708,6 +836,16 @@ class RestCommandEffectStoreParityTest {
                 }
             }
             return result;
+        }
+
+        String latestRecordJson(String tenantId, String pipelineId, String commandId) {
+            var encoder = Base64.getUrlEncoder().withoutPadding();
+            String pk = encoder.encodeToString(tenantId.getBytes(StandardCharsets.UTF_8))
+                + "." + encoder.encodeToString(pipelineId.getBytes(StandardCharsets.UTF_8))
+                + "." + encoder.encodeToString(commandId.getBytes(StandardCharsets.UTF_8));
+            NavigableMap<Long, Map<String, AttributeValue>> revisions = partitions.get(pk);
+            assertNotNull(revisions, "Missing Coordinator partition for (" + tenantId + ", " + pipelineId + ", " + commandId + ")");
+            return revisions.lastEntry().getValue().get(DynamoCommandEffectStore.RECORD_JSON).s();
         }
     }
 }

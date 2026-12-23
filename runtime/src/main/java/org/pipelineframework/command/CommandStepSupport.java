@@ -450,6 +450,8 @@ public class CommandStepSupport {
             .onItem().<O>transformToUni(ignored -> this.<I, O>dispatchLegacyConnector(operation, request)
                 .onFailure(failure -> !isNonRetryable(failure))
                 .transform(failure -> CommandRetryableEffectException.mark(request.commandId(), failure))
+                .onFailure().call(failure -> recordFailure(
+                    store, request, failure, System.currentTimeMillis(), effectStartNanos).replaceWithVoid())
                 .onItem().transformToUni(output -> {
                     if (output != null) {
                         new CommandEffectRecordCodec().verifyDeclaredType(
@@ -464,9 +466,7 @@ public class CommandStepSupport {
                         .invoke(record -> CommandEffectMetrics.recordTerminalTransition(
                             request.descriptor(), CommandEffectStatus.SUCCEEDED, effectStartNanos))
                         .replaceWith(output);
-                })
-                .onFailure().call(failure -> recordFailure(
-                    store, request, failure, System.currentTimeMillis(), effectStartNanos).replaceWithVoid()));
+                }));
     }
 
     private <I, O> Uni<O> executeNative(

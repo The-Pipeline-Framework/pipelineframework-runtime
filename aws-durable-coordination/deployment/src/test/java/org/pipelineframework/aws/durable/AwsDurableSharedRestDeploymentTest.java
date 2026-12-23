@@ -11,6 +11,7 @@ import org.yaml.snakeyaml.Yaml;
 import org.yaml.snakeyaml.nodes.MappingNode;
 import org.yaml.snakeyaml.nodes.Node;
 import org.yaml.snakeyaml.nodes.ScalarNode;
+import org.yaml.snakeyaml.nodes.SequenceNode;
 import static org.junit.jupiter.api.Assertions.*;
 
 class AwsDurableSharedRestDeploymentTest {
@@ -172,8 +173,49 @@ class AwsDurableSharedRestDeploymentTest {
         commandEffectStatements.getFirst().required("Action").forEach(a -> actions.add(a.asText()));
         assertEquals(java.util.Set.of("dynamodb:PutItem", "dynamodb:Query"), actions);
 
+        // Verify the IAM Resource carries the real CloudFormation !GetAtt intrinsic tag (not a bare string).
+        try (var input = getClass().getResourceAsStream("/aws-durable-shared-rest.yaml")) {
+            assertNotNull(input);
+            var nodes = new Yaml().compose(new InputStreamReader(input, StandardCharsets.UTF_8));
+            Node policies = navigate(nodes, "Resources", "CoordinationRole", "Properties", "Policies");
+            var matchedCommandResources = new java.util.ArrayList<Node>();
+            for (Node policy : assertInstanceOf(SequenceNode.class, policies).getValue()) {
+                Node stmts = navigate(policy, "PolicyDocument", "Statement");
+                for (Node stmt : assertInstanceOf(SequenceNode.class, stmts).getValue()) {
+                    if (!(stmt instanceof MappingNode stmtMap)) continue;
+                    Node actionNode = findValue(stmtMap, "Action");
+                    boolean hasPutItem = actionNode instanceof SequenceNode seq && seq.getValue().stream()
+                        .anyMatch(item -> item instanceof ScalarNode s && "dynamodb:PutItem".equals(s.getValue()));
+                    Node resourceNode = findValue(stmtMap, "Resource");
+                    if (hasPutItem && resourceNode instanceof ScalarNode s && "CommandEffectTable.Arn".equals(s.getValue())) {
+                        matchedCommandResources.add(resourceNode);
+                    }
+                }
+            }
+            assertEquals(1, matchedCommandResources.size(), "Expected exactly one CommandEffectTable IAM statement");
+            assertEquals("!GetAtt", matchedCommandResources.getFirst().getTag().getValue());
+            assertEquals("CommandEffectTable.Arn", assertInstanceOf(ScalarNode.class, matchedCommandResources.getFirst()).getValue());
+        }
+
         assertFalse(worker.toString().contains("dynamodb:"),
             "Pinned customer worker template must remain completely free of DynamoDB IAM");
+    }
+
+    private static Node navigate(Node node, String... path) {
+        Node current = node;
+        for (String key : path) {
+            current = findValue(assertInstanceOf(MappingNode.class, current), key);
+            assertNotNull(current, "Missing YAML path key: " + key);
+        }
+        return current;
+    }
+
+    private static Node findValue(MappingNode mapping, String key) {
+        return mapping.getValue().stream()
+            .filter(pair -> pair.getKeyNode() instanceof ScalarNode scalar && key.equals(scalar.getValue()))
+            .map(org.yaml.snakeyaml.nodes.NodeTuple::getValueNode)
+            .findFirst()
+            .orElse(null);
     }
 
     private static JsonNode template(String name) throws Exception {

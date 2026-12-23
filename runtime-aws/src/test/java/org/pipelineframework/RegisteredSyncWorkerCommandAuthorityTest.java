@@ -285,15 +285,20 @@ class RegisteredSyncWorkerCommandAuthorityTest {
         var coordinator = startSharedCoordinator(contract, gateway.origin(), Optional.of(coordinatorDynamo));
 
         // 1. Misconfigured RestCommandEffectStore (missing authority base-url) fails closed at capability probe!
-        var misconfiguredCfg = new SmallRyeConfigBuilder().withMapping(PipelineOrchestratorConfig.class).withValidateUnknown(false)
+        var misconfiguredRaw = new SmallRyeConfigBuilder()
+            .withMapping(PipelineOrchestratorConfig.class)
+            .withMapping(WorkerAuthorityConfig.class)
+            .withValidateUnknown(false)
             .withDefaultValue("pipeline.orchestrator.mode", "SYNC")
             .withDefaultValue("pipeline.orchestrator.worker.allow-loopback-http", "true")
             .withDefaultValue("pipeline.orchestrator.worker.rest.server-enabled", "true")
             .withDefaultValue("pipeline.orchestrator.worker.rest.shared-secret-ref", SECRET_REF)
-            .build().getConfigMapping(PipelineOrchestratorConfig.class);
+            .build();
+        var misconfiguredCfg = misconfiguredRaw.getConfigMapping(PipelineOrchestratorConfig.class);
+        var misconfiguredAuthCfg = misconfiguredRaw.getConfigMapping(WorkerAuthorityConfig.class);
         var misconfiguredClient = new RestCommandEffectClient(misconfiguredCfg, ref -> SECRET, null);
         closeables.add(misconfiguredClient::close);
-        var misconfiguredStore = new RestCommandEffectStore(misconfiguredCfg, misconfiguredClient);
+        var misconfiguredStore = new RestCommandEffectStore(misconfiguredCfg, misconfiguredAuthCfg, misconfiguredClient);
         var misconfiguredWorker = startSyncWorker(contract, provider, misconfiguredStore, Optional.empty(), false);
         gateway.attach(misconfiguredWorker);
         var unavailable = coordinator.targets.check(new PipelineWorkerAvailabilityRequest(
@@ -303,7 +308,10 @@ class RegisteredSyncWorkerCommandAuthorityTest {
         misconfiguredWorker.close();
 
         // 2. Worker wired ONLY with RestCommandEffectStore (zero worker-side DynamoDB client!) via generalized authority.*
-        var workerCfg = new SmallRyeConfigBuilder().withMapping(PipelineOrchestratorConfig.class).withValidateUnknown(false)
+        var workerRaw = new SmallRyeConfigBuilder()
+            .withMapping(PipelineOrchestratorConfig.class)
+            .withMapping(WorkerAuthorityConfig.class)
+            .withValidateUnknown(false)
             .withDefaultValue("pipeline.orchestrator.mode", "SYNC")
             .withDefaultValue("pipeline.orchestrator.worker.allow-loopback-http", "true")
             .withDefaultValue("pipeline.orchestrator.worker.rest.server-enabled", "true")
@@ -311,10 +319,12 @@ class RegisteredSyncWorkerCommandAuthorityTest {
             .withDefaultValue("pipeline.orchestrator.worker.authority.base-url", coordinator.lifecycleOrigin().toASCIIString())
             .withDefaultValue("pipeline.orchestrator.worker.authority.worker-id", WORKER_ID)
             .withDefaultValue("pipeline.orchestrator.worker.authority.entry-id", ENTRY_ID)
-            .build().getConfigMapping(PipelineOrchestratorConfig.class);
+            .build();
+        var workerCfg = workerRaw.getConfigMapping(PipelineOrchestratorConfig.class);
+        var workerAuthCfg = workerRaw.getConfigMapping(WorkerAuthorityConfig.class);
         var workerCmdClient = new RestCommandEffectClient(workerCfg, ref -> SECRET, null);
         closeables.add(workerCmdClient::close);
-        var workerStore1 = new RestCommandEffectStore(workerCfg, workerCmdClient);
+        var workerStore1 = new RestCommandEffectStore(workerCfg, workerAuthCfg, workerCmdClient);
         var worker1 = startSyncWorker(contract, provider, workerStore1, Optional.of(coordinator.lifecycleOrigin()), false);
         gateway.attach(worker1);
 
@@ -335,7 +345,7 @@ class RegisteredSyncWorkerCommandAuthorityTest {
             "Coordinator DynamoDB table must record PENDING -> DISPATCHING -> SUCCEEDED immutable revisions");
 
         // 4. Fresh zero-DynamoDB worker (Lambda restart) replays duplicate commandId idempotently without re-dispatching!
-        var workerStore2 = new RestCommandEffectStore(workerCfg, workerCmdClient);
+        var workerStore2 = new RestCommandEffectStore(workerCfg, workerAuthCfg, workerCmdClient);
         var worker2 = startSyncWorker(contract, provider, workerStore2, Optional.of(coordinator.lifecycleOrigin()), false);
         gateway.attach(worker2);
         worker1.close();

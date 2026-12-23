@@ -13,6 +13,7 @@ import jakarta.inject.Inject;
 import org.pipelineframework.connector.CommandRecoveryBinding;
 import org.pipelineframework.orchestrator.DurableStoreMetadata;
 import org.pipelineframework.orchestrator.PipelineOrchestratorConfig;
+import org.pipelineframework.orchestrator.WorkerAuthorityConfig;
 import org.pipelineframework.orchestrator.WorkerAuthorityResolver;
 
 /**
@@ -30,6 +31,7 @@ public class RestCommandEffectStore implements CommandEffectStore, DurableStoreM
     private static final int MAX_KNOWN_OUTPUT_TYPES = 4_096;
 
     private final PipelineOrchestratorConfig config;
+    private final WorkerAuthorityConfig workerAuthorityConfig;
     private final RestCommandEffectClient client;
     private final CommandEffectRecordCodec codec;
     private final FixedAuthority fixedAuthority;
@@ -38,9 +40,11 @@ public class RestCommandEffectStore implements CommandEffectStore, DurableStoreM
     @Inject
     public RestCommandEffectStore(
         PipelineOrchestratorConfig config,
+        WorkerAuthorityConfig workerAuthorityConfig,
         RestCommandEffectClient client
     ) {
         this.config = Objects.requireNonNull(config, "orchestrator config must not be null");
+        this.workerAuthorityConfig = workerAuthorityConfig;
         this.client = Objects.requireNonNull(client, "rest command effect client must not be null");
         this.codec = new CommandEffectRecordCodec();
         this.fixedAuthority = null;
@@ -66,6 +70,7 @@ public class RestCommandEffectStore implements CommandEffectStore, DurableStoreM
         CommandEffectRecordCodec codec
     ) {
         this.config = null;
+        this.workerAuthorityConfig = null;
         this.client = Objects.requireNonNull(client, "rest command effect client must not be null");
         this.codec = Objects.requireNonNull(codec, "command effect codec must not be null");
         this.fixedAuthority = new FixedAuthority(
@@ -121,15 +126,24 @@ public class RestCommandEffectStore implements CommandEffectStore, DurableStoreM
             requireText(tenantId, "tenantId");
             requireText(commandId, "commandId");
             FixedAuthority authority = resolveAuthority();
-            var request = new CommandEffectFindRequest(
-                authority.workerId(),
-                authority.entryId(),
-                Optional.of(tenantId),
-                commandId);
-            return client.send(authority.origin(), authority.credentialRef(), RestCommandEffectProtocol.FIND_PATH, request)
-                .map(response -> response.encodedSnapshotJson()
-                    .map(json -> decodeVerified(json, tenantId, commandId)));
+            return findDecoded(authority, tenantId, commandId)
+                .map(found -> found.map(CommandEffectRecordCodec.DecodedSnapshot::record));
         });
+    }
+
+    private Uni<Optional<CommandEffectRecordCodec.DecodedSnapshot>> findDecoded(
+        FixedAuthority authority,
+        String tenantId,
+        String commandId
+    ) {
+        var request = new CommandEffectFindRequest(
+            authority.workerId(),
+            authority.entryId(),
+            Optional.of(tenantId),
+            commandId);
+        return client.send(authority.origin(), authority.credentialRef(), RestCommandEffectProtocol.FIND_PATH, request)
+            .map(response -> response.encodedSnapshotJson()
+                .map(json -> decodeVerifiedSnapshot(json, tenantId, commandId)));
     }
 
     @Override
@@ -403,10 +417,13 @@ public class RestCommandEffectStore implements CommandEffectStore, DurableStoreM
                 return sendMarkSucceeded(authority, tenantId, commandId, attemptId, encodedOutput, outcome, nowEpochMs);
             }
             // Cold store instance with no cached outputDeclaredType: inspect current record before remote commit
-            // so incompatible output types fail before mutating DynamoDB (matching direct DynamoCommandEffectStore).
-            return find(tenantId, commandId).chain(ignored -> {
-                Optional<CommandEffectTypedValue> encodedOutput = codec.encodeWireValue(
-                    output, lookupOutputType(tenantId, commandId));
+            // and keep the fetched declared type locally so concurrent cache eviction cannot skip validation.
+            return findDecoded(authority, tenantId, commandId).chain(found -> {
+                Optional<String> fetchedOutputType = found
+                    .map(CommandEffectRecordCodec.DecodedSnapshot::outputDeclaredType)
+                    .map(String::trim)
+                    .filter(type -> !type.isEmpty());
+                Optional<CommandEffectTypedValue> encodedOutput = codec.encodeWireValue(output, fetchedOutputType);
                 return sendMarkSucceeded(authority, tenantId, commandId, attemptId, encodedOutput, outcome, nowEpochMs);
             });
         });
@@ -563,6 +580,14 @@ public class RestCommandEffectStore implements CommandEffectStore, DurableStoreM
     }
 
     private CommandEffectRecord decodeVerified(String snapshotJson, String expectedTenantId, String expectedCommandId) {
+        return decodeVerifiedSnapshot(snapshotJson, expectedTenantId, expectedCommandId).record();
+    }
+
+    private CommandEffectRecordCodec.DecodedSnapshot decodeVerifiedSnapshot(
+        String snapshotJson,
+        String expectedTenantId,
+        String expectedCommandId
+    ) {
         CommandEffectRecordCodec.DecodedSnapshot decoded = codec.decode(snapshotJson);
         if (!expectedTenantId.equals(decoded.record().tenantId())
             || !expectedCommandId.equals(decoded.record().commandId())) {
@@ -570,7 +595,7 @@ public class RestCommandEffectStore implements CommandEffectStore, DurableStoreM
                 "Coordinator returned Command effect for unexpected tenant or commandId");
         }
         rememberOutputType(expectedTenantId, expectedCommandId, decoded.outputDeclaredType());
-        return decoded.record();
+        return decoded;
     }
 
     private void rememberOutputType(String tenantId, String commandId, String outputDeclaredType) {
@@ -595,7 +620,8 @@ public class RestCommandEffectStore implements CommandEffectStore, DurableStoreM
         if (fixedAuthority != null) {
             return fixedAuthority;
         }
-        WorkerAuthorityResolver.ResolvedAuthority resolved = WorkerAuthorityResolver.resolve(config);
+        WorkerAuthorityResolver.ResolvedAuthority resolved =
+            WorkerAuthorityResolver.resolve(workerAuthorityConfig, config);
         String baseUrl = resolved.baseUrl().orElseThrow(() ->
             new CommandEffectStoreException("Coordinator Command effect authority base URL is not configured"));
         URI origin = WorkerAuthorityResolver.requireOrigin(URI.create(baseUrl), config.worker().allowLoopbackHttp());

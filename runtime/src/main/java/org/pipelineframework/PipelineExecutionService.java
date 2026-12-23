@@ -149,6 +149,9 @@ public class PipelineExecutionService implements PipelineTransitionWorker {
   PipelineOrchestratorConfig orchestratorConfig;
 
   @Inject
+  org.pipelineframework.orchestrator.WorkerAuthorityConfig workerAuthorityConfig;
+
+  @Inject
   org.pipelineframework.awaitable.RemoteAwaitWorkerLifecycle remoteAwaitLifecycle;
 
   @Inject
@@ -610,8 +613,17 @@ public class PipelineExecutionService implements PipelineTransitionWorker {
       TransitionPayloadCodec framing = payloadCodec();
       var encodedInput = new org.pipelineframework.orchestrator.SerializedTransitionPayload(
           command.payloadTypeId(), command.payloadEncoding(), command.payload());
-      boolean canonical = remoteAwaitLifecycle != null && remoteAwaitLifecycle.enabled()
-          || org.pipelineframework.orchestrator.CompiledCanonicalTransitionPayloadCodec.containsCanonicalPayload(framing, encodedInput);
+      boolean explicitAwaitAuthority = orchestratorConfig != null
+          && orchestratorConfig.worker() != null
+          && orchestratorConfig.worker().awaitAuthority() != null
+          && orchestratorConfig.worker().awaitAuthority().baseUrl().filter(v -> !v.isBlank()).isPresent();
+      boolean canonical = org.pipelineframework.orchestrator.CompiledCanonicalTransitionPayloadCodec.containsCanonicalPayload(framing, encodedInput)
+          || explicitAwaitAuthority
+          || (remoteAwaitLifecycle != null && remoteAwaitLifecycle.enabled()
+              && command.currentStepIndex() == 0
+              && releaseIdentityResolver().compiledContract()
+                  .filter(contract -> !contract.canonicalTypes().isEmpty())
+                  .isPresent());
       transitionCodec = canonical ? new org.pipelineframework.orchestrator.CompiledTransitionBoundaryCodec(
           framing, releaseIdentityResolver().compiledContract().orElseThrow(), command) : framing;
       decodedCommand = command.toCommand(transitionCodec);
@@ -827,7 +839,7 @@ public class PipelineExecutionService implements PipelineTransitionWorker {
               java.util.Map.of(),
               command.pageContext(),
               command.awaitOccurrenceCause(), rehydratedInput.invocationPath(),
-              hasWorkerAuthorityBaseUrl(orchestratorConfig)
+              hasWorkerAuthorityBaseUrl(workerAuthorityConfig, orchestratorConfig)
                   ? java.util.Optional.of(new org.pipelineframework.awaitable.AwaitTransitionScope(
                       envelope.tenantId(), envelope.executionId(), envelope.pipelineId(), envelope.contractVersion(),
                       envelope.releaseVersion(), envelope.executionVersion(), envelope.transitionKey()))
@@ -999,12 +1011,15 @@ public class PipelineExecutionService implements PipelineTransitionWorker {
     return remoteAwaitLifecycle != null && remoteAwaitLifecycle.supported() && supportsCanonicalTransitions();
   }
 
-  static boolean hasWorkerAuthorityBaseUrl(PipelineOrchestratorConfig config) {
-    if (config == null || config.worker() == null) {
+  static boolean hasWorkerAuthorityBaseUrl(
+      org.pipelineframework.orchestrator.WorkerAuthorityConfig workerAuthorityConfig,
+      PipelineOrchestratorConfig config) {
+    if (workerAuthorityConfig == null && (config == null || config.worker() == null)) {
       return false;
     }
     try {
-      return org.pipelineframework.orchestrator.WorkerAuthorityResolver.resolve(config).baseUrl().isPresent();
+      return org.pipelineframework.orchestrator.WorkerAuthorityResolver
+          .resolve(workerAuthorityConfig, config).baseUrl().isPresent();
     } catch (IllegalArgumentException conflict) {
       return false;
     }

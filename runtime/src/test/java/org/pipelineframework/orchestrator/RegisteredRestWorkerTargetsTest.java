@@ -368,7 +368,7 @@ public class RegisteredRestWorkerTargetsTest {
         assertEquals(1, aCalls.get());
     }
 
-    @Test void serializedCoordinationRejectsDuplicateWorkerAndEntryAcrossTenants() {
+    @Test void serializedCoordinationAllowsDuplicateWorkerAndEntryAcrossTenantsWithoutBreakingRoutingSnapshot() {
         var duplicate = new java.util.HashMap<String, String>();
         duplicate.put("pipeline.orchestrator.control-plane.payload-materialization", "SERIALIZED");
         duplicate.put("pipeline.orchestrator.worker.targets.A.entry-id", "shared-entry");
@@ -376,10 +376,10 @@ public class RegisteredRestWorkerTargetsTest {
         duplicate.put("pipeline.orchestrator.worker.targets.B.tenant-id", "tenant-b");
         duplicate.put("pipeline.orchestrator.worker.targets.B.pipeline-id", "pipeline-b");
         duplicate.put("pipeline.orchestrator.worker.targets.B.worker-id", "A");
-        assertThrows(IllegalArgumentException.class, () -> configure(duplicate));
-
-        duplicate.put("pipeline.orchestrator.worker.targets.B.worker-id", "B");
         assertDoesNotThrow(() -> configure(duplicate));
+        // Without a tenant hint, ambiguous (workerId, entryId) fails closed for command-effect authority.
+        assertThrows(RuntimeException.class, () ->
+            targets.commandEffectAuthority("A", "shared-entry", Optional.empty(), false).await().indefinitely());
     }
 
     @TestFactory Stream<DynamicTest> unsafeOrUnsupportedConfigurationRejected() {

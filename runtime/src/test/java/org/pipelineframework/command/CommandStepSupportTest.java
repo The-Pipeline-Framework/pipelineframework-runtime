@@ -330,6 +330,41 @@ class CommandStepSupportTest {
   }
 
   @Test
+  void legacyPostDispatchOutputValidationFailureDoesNotMarkCompletedEffectRetryable() {
+    PipelineExecutionContextHolder.set(new PipelineExecutionContext("tenant", "exec-bad-out", 4));
+    var typedDescriptor = new CommandDescriptor(
+        descriptor.stepId(),
+        descriptor.command(),
+        CommandInput.class.getName(),
+        CommandOutput.class.getName(),
+        StaticCommandIdGenerator.class.getName(),
+        CommandDuplicatePolicy.RETURN_RECORDED,
+        Map.of());
+    var badOutputConnector = new CommandConnector<CommandInput, Object>() {
+      final java.util.concurrent.atomic.AtomicInteger calls = new java.util.concurrent.atomic.AtomicInteger();
+      @Override public String command() { return typedDescriptor.command(); }
+      @Override public Uni<Object> execute(CommandRequest<CommandInput> request) {
+        calls.incrementAndGet();
+        return Uni.createFrom().item(Integer.valueOf(42));
+      }
+    };
+    var localSupport = new CommandStepSupport(
+        List.of(badOutputConnector),
+        List.of(store),
+        config(OrchestratorMode.QUEUE_ASYNC));
+
+    assertThrows(CommandEffectValidationException.class, () ->
+        localSupport.<CommandInput, CommandOutput>execute(
+            typedDescriptor, new StaticCommandIdGenerator(), new CommandInput("doc-1"))
+            .await().atMost(Duration.ofSeconds(5)));
+
+    assertEquals(1, badOutputConnector.calls.get());
+    CommandEffectRecord recorded = store.find("tenant", "cmd-doc-1").await().atMost(Duration.ofSeconds(5)).orElseThrow();
+    assertEquals(CommandEffectStatus.DISPATCHING, recorded.status(),
+        "Post-dispatch output validation failure must keep DISPATCHING and never mark an already-executed effect FAILED_RETRYABLE");
+  }
+
+  @Test
   void rejectsMultipleEffectStores() {
     PipelineExecutionContextHolder.set(new PipelineExecutionContext("tenant", "exec-1", 4));
     CommandStepSupport duplicateStoreSupport = new CommandStepSupport(
