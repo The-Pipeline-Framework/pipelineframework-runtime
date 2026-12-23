@@ -9,6 +9,7 @@ import org.jboss.jandex.DotName;
 import org.junit.jupiter.api.Test;
 import org.pipelineframework.command.CommandEffectStoreConfig;
 import org.pipelineframework.orchestrator.PolyglotRuntimeConfig;
+import org.pipelineframework.orchestrator.WorkerAuthorityConfig;
 import org.pipelineframework.query.QueryCaptureStoreConfig;
 
 class PipelineFrameworkProcessorTest {
@@ -22,7 +23,8 @@ class PipelineFrameworkProcessorTest {
             Set.of(
                 DotName.createSimple(QueryCaptureStoreConfig.class),
                 DotName.createSimple(CommandEffectStoreConfig.class),
-                DotName.createSimple(PolyglotRuntimeConfig.class)),
+                DotName.createSimple(PolyglotRuntimeConfig.class),
+                DotName.createSimple(WorkerAuthorityConfig.class)),
             item.getClassNames());
         // Verify Quarkus 4 config-mapping discovery sees the annotations on the indexed runtime module
         assertEquals("pipeline.query.capture-store",
@@ -31,6 +33,8 @@ class PipelineFrameworkProcessorTest {
             CommandEffectStoreConfig.class.getAnnotation(io.smallrye.config.ConfigMapping.class).prefix());
         assertEquals("pipeline.polyglot",
             PolyglotRuntimeConfig.class.getAnnotation(io.smallrye.config.ConfigMapping.class).prefix());
+        assertEquals("pipeline.orchestrator.worker.authority",
+            WorkerAuthorityConfig.class.getAnnotation(io.smallrye.config.ConfigMapping.class).prefix());
     }
 
     @Test

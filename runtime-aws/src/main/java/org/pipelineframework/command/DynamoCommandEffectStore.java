@@ -11,7 +11,9 @@ import java.util.function.Supplier;
 import jakarta.enterprise.context.ApplicationScoped;
 import jakarta.inject.Inject;
 import org.pipelineframework.connector.CommandRecoveryBinding;
+import org.pipelineframework.execution.PipelineExecutionContext;
 import org.pipelineframework.orchestrator.DurableStoreMetadata;
+import org.pipelineframework.orchestrator.RegisteredRestWorkerTargets;
 
 import io.quarkus.arc.properties.IfBuildProperty;
 import io.smallrye.mutiny.Uni;
@@ -49,6 +51,11 @@ public class DynamoCommandEffectStore implements CommandEffectStore, DurableStor
     @Inject
     public DynamoCommandEffectStore(DynamoDbClient client, CommandEffectStoreConfig config) {
         this(client, Objects.requireNonNull(config, "command effect store config must not be null").dynamo().table());
+    }
+
+    /** Creates an app-free DynamoDB store preserving exact PersistedSnapshotV3 JSON without loading customer classes. */
+    public static DynamoCommandEffectStore opaque(DynamoDbClient client, String tableName) {
+        return new DynamoCommandEffectStore(client, tableName, CommandEffectRecordCodec.opaque());
     }
 
     /** Creates a store for an explicitly managed client and table. The client remains caller-owned. */
@@ -334,37 +341,283 @@ public class DynamoCommandEffectStore implements CommandEffectStore, DurableStor
             current -> current.record().failedWithStatus(attemptId, status, failure, outcome, nowEpochMs));
     }
 
+    Uni<Optional<String>> findEncoded(
+        RegisteredRestWorkerTargets.AuthenticatedCommandWorker worker,
+        String commandId
+    ) {
+        Objects.requireNonNull(worker, "authenticated worker must not be null");
+        Optional<String> pipelineScope = Optional.of(worker.pipelineId());
+        return blockingEncoded("find Command effect", () -> latest(pipelineScope, worker.tenantId(), commandId)
+            .map(found -> codec.encode(found.record(), found.inputDeclaredType(), found.outputDeclaredType())));
+    }
+
+    Uni<String> createPendingEncoded(
+        RegisteredRestWorkerTargets.AuthenticatedCommandWorker worker,
+        CommandEffectCreatePendingRequest request
+    ) {
+        Objects.requireNonNull(worker, "authenticated worker must not be null");
+        Objects.requireNonNull(request, "createPending request must not be null");
+        Optional<String> pipelineScope = Optional.of(worker.pipelineId());
+        return blockingEncoded("create pending Command effect", () -> {
+            Object decodedInput = request.input().map(codec::decodeWireValue).orElse(null);
+            CommandEffectRecord unbound = new CommandEffectRecord(
+                worker.tenantId(),
+                request.executionId(),
+                request.stepId(),
+                request.command(),
+                request.commandId(),
+                CommandEffectStatus.PENDING,
+                decodedInput,
+                null,
+                null,
+                null,
+                Optional.empty(),
+                List.of(new CommandEffectAttemptRecord(
+                    request.attemptId(),
+                    request.occurrenceId(),
+                    1,
+                    request.executionId(),
+                    CommandAttemptPurpose.INITIAL,
+                    CommandEffectStatus.PENDING,
+                    Optional.empty(),
+                    null,
+                    null,
+                    Optional.empty(),
+                    Optional.empty(),
+                    request.nowEpochMs(),
+                    request.nowEpochMs())),
+                request.nowEpochMs(),
+                request.nowEpochMs());
+            CommandEffectRecord pending;
+            try {
+                pending = request.recoveryBinding().map(unbound::bindRecovery).orElse(unbound);
+            } catch (IllegalArgumentException | IllegalStateException failure) {
+                throw new CommandEffectConflictException(
+                    "Invalid Command effect reservation for commandId " + request.commandId(), failure);
+            }
+            StoredRevision initial = new StoredRevision(
+                0L, pending, request.inputDeclaredType(), request.outputDeclaredType());
+            return append(pipelineScope, initial, "Command effect already exists for commandId " + request.commandId());
+        });
+    }
+
+    Uni<String> createAttemptEncoded(
+        RegisteredRestWorkerTargets.AuthenticatedCommandWorker worker,
+        CommandEffectCreateAttemptRequest request
+    ) {
+        Objects.requireNonNull(worker, "authenticated worker must not be null");
+        Objects.requireNonNull(request, "createAttempt request must not be null");
+        Optional<String> pipelineScope = Optional.of(worker.pipelineId());
+        return transitionEncoded(pipelineScope, worker.tenantId(), request.commandId(), current -> {
+            if (!current.inputDeclaredType().equals(request.inputDeclaredType())
+                || !current.outputDeclaredType().equals(request.outputDeclaredType())) {
+                throw new IllegalArgumentException(
+                    "Attempt request types do not match the recorded Command effect " + request.commandId());
+            }
+            CommandDescriptor descriptor = new CommandDescriptor(
+                request.stepId(),
+                request.command(),
+                request.inputDeclaredType(),
+                request.outputDeclaredType(),
+                "coordinator-brokered",
+                CommandDuplicatePolicy.RETURN_RECORDED,
+                Map.of());
+            PipelineExecutionContext executionContext = new PipelineExecutionContext(worker.tenantId(), request.executionId(), 0);
+            CommandRequest<Object> synthetic = new CommandRequest<>(
+                descriptor,
+                request.commandId(),
+                request.occurrenceId(),
+                request.attemptId(),
+                current.record().input(),
+                executionContext,
+                Map.of());
+            CommandEffectRecord appended = current.record().appendAttempt(synthetic, request.admission(), request.nowEpochMs());
+            return request.recoveryBinding().map(appended::bindRecovery).orElse(appended);
+        });
+    }
+
+    Uni<String> claimPendingDispatchEncoded(
+        RegisteredRestWorkerTargets.AuthenticatedCommandWorker worker,
+        CommandEffectClaimDispatchRequest request
+    ) {
+        Objects.requireNonNull(worker, "authenticated worker must not be null");
+        Objects.requireNonNull(request, "claimPendingDispatch request must not be null");
+        Optional<String> pipelineScope = Optional.of(worker.pipelineId());
+        return transitionEncoded(pipelineScope, worker.tenantId(), request.expected().commandId(),
+            current -> current.record().claimPendingDispatch(request.expected(), request.nowEpochMs()));
+    }
+
+    Uni<String> reconcileSucceededEncoded(
+        RegisteredRestWorkerTargets.AuthenticatedCommandWorker worker,
+        CommandEffectReconcileSucceededRequest request
+    ) {
+        Objects.requireNonNull(worker, "authenticated worker must not be null");
+        Objects.requireNonNull(request, "reconcileSucceeded request must not be null");
+        Optional<String> pipelineScope = Optional.of(worker.pipelineId());
+        return blockingEncoded("reconcile Command effect", () -> {
+            Object decodedOutput = codec.decodeWireValue(request.output());
+            return applyTransition(pipelineScope, worker.tenantId(), request.expected().commandId(), current ->
+                current.record().reconcileSucceeded(
+                    request.expected(),
+                    request.expectedStatus(),
+                    decodedOutput,
+                    request.outcome(),
+                    request.receipt(),
+                    request.nowEpochMs())).encoded();
+        });
+    }
+
+    Uni<String> markDispatchingEncoded(
+        RegisteredRestWorkerTargets.AuthenticatedCommandWorker worker,
+        CommandEffectMarkDispatchingRequest request
+    ) {
+        Objects.requireNonNull(worker, "authenticated worker must not be null");
+        Objects.requireNonNull(request, "markDispatching request must not be null");
+        Optional<String> pipelineScope = Optional.of(worker.pipelineId());
+        return transitionEncoded(pipelineScope, worker.tenantId(), request.commandId(), current -> {
+            verifyBoundAttemptScope(worker, current.record(), request.attemptId());
+            String effectiveAttemptId = request.attemptId().orElseGet(() -> current.record().currentAttempt().attemptId());
+            return current.record().dispatching(effectiveAttemptId, request.nowEpochMs());
+        });
+    }
+
+    Uni<String> markSucceededEncoded(
+        RegisteredRestWorkerTargets.AuthenticatedCommandWorker worker,
+        CommandEffectMarkSucceededRequest request
+    ) {
+        Objects.requireNonNull(worker, "authenticated worker must not be null");
+        Objects.requireNonNull(request, "markSucceeded request must not be null");
+        Optional<String> pipelineScope = Optional.of(worker.pipelineId());
+        return blockingEncoded("mark succeeded Command effect", () -> {
+            Object decodedOutput = request.output().map(codec::decodeWireValue).orElse(null);
+            return applyTransition(pipelineScope, worker.tenantId(), request.commandId(), current -> {
+                verifyBoundAttemptScope(worker, current.record(), request.attemptId());
+                if (request.attemptId().isPresent()) {
+                    String attemptId = request.attemptId().orElseThrow();
+                    return request.outcome().isPresent()
+                        ? current.record().succeeded(attemptId, decodedOutput, request.outcome().orElseThrow(), request.nowEpochMs())
+                        : current.record().succeeded(attemptId, decodedOutput, request.nowEpochMs());
+                }
+                CommandEffectRecord source = legacyCompletionSource(current.record(), request.nowEpochMs());
+                String attemptId = source.currentAttempt().attemptId();
+                return request.outcome().isPresent()
+                    ? source.succeeded(attemptId, decodedOutput, request.outcome().orElseThrow(), request.nowEpochMs())
+                    : source.succeeded(attemptId, decodedOutput, request.nowEpochMs());
+            }).encoded();
+        });
+    }
+
+    Uni<String> markOutcomeEncoded(
+        RegisteredRestWorkerTargets.AuthenticatedCommandWorker worker,
+        CommandEffectMarkOutcomeRequest request
+    ) {
+        Objects.requireNonNull(worker, "authenticated worker must not be null");
+        Objects.requireNonNull(request, "markOutcome request must not be null");
+        Optional<String> pipelineScope = Optional.of(worker.pipelineId());
+        return transitionEncoded(pipelineScope, worker.tenantId(), request.commandId(), current -> {
+            verifyBoundAttemptScope(worker, current.record(), request.attemptId());
+            String errorClass = request.errorClass().orElse(null);
+            String errorMessage = request.errorMessage().orElse(null);
+            CommandOutcomeSnapshot outcome = request.outcome().orElse(null);
+            if (request.attemptId().isPresent()) {
+                return current.record().failedWithStatus(
+                    request.attemptId().orElseThrow(),
+                    request.status(),
+                    errorClass,
+                    errorMessage,
+                    outcome,
+                    request.nowEpochMs());
+            }
+            CommandEffectRecord source = legacyCompletionSource(current.record(), request.nowEpochMs());
+            return source.failedWithStatus(
+                source.currentAttempt().attemptId(),
+                request.status(),
+                errorClass,
+                errorMessage,
+                outcome,
+                request.nowEpochMs());
+        });
+    }
+
+    private static void verifyBoundAttemptScope(
+        RegisteredRestWorkerTargets.AuthenticatedCommandWorker worker,
+        CommandEffectRecord record,
+        Optional<String> attemptId
+    ) {
+        CommandEffectAttemptRecord target = attemptId.isPresent()
+            ? record.attempts().stream()
+                .filter(attempt -> attemptId.orElseThrow().equals(attempt.attemptId()))
+                .findFirst()
+                .orElse(record.currentAttempt())
+            : record.currentAttempt();
+        if (target.recoveryBinding().isEmpty()) {
+            return;
+        }
+        CommandRecoveryBinding binding = target.recoveryBinding().orElseThrow();
+        if (!worker.tenantId().equals(binding.tenantId())
+            || !worker.pipelineId().equals(binding.pipelineId())
+            || !worker.contractVersion().equals(binding.contractVersion())
+            || !worker.releaseVersion().equals(binding.releaseVersion())) {
+            throw new CommandEffectForbiddenException(
+                "Worker release scope does not match active Command recovery binding");
+        }
+    }
+
     private Uni<CommandEffectRecord> transition(
         String tenantId,
         String commandId,
         Function<StoredRevision, CommandEffectRecord> transition
     ) {
-        return blocking("transition Command effect", () -> {
-            StoredRevision current = latest(tenantId, commandId)
-                .orElseThrow(() -> new CommandEffectStoreException(
-                    "No Command effect record found for commandId " + commandId));
-            CommandEffectRecord updated;
-            try {
-                updated = transition.apply(current);
-            } catch (IllegalArgumentException | IllegalStateException failure) {
-                throw new CommandEffectConflictException(
-                    "Illegal or stale Command effect transition for commandId " + commandId,
-                    failure);
-            }
-            StoredRevision next = new StoredRevision(
-                Math.incrementExact(current.revision()),
-                updated,
-                current.inputDeclaredType(),
-                current.outputDeclaredType());
-            append(next, "Concurrent Command effect transition for commandId " + commandId);
-            return updated;
-        });
+        return blocking("transition Command effect",
+            () -> applyTransition(Optional.empty(), tenantId, commandId, transition).record());
+    }
+
+    private Uni<String> transitionEncoded(
+        Optional<String> pipelineScope,
+        String tenantId,
+        String commandId,
+        Function<StoredRevision, CommandEffectRecord> transition
+    ) {
+        return blockingEncoded("transition Command effect",
+            () -> applyTransition(pipelineScope, tenantId, commandId, transition).encoded());
+    }
+
+    private TransitionResult applyTransition(
+        Optional<String> pipelineScope,
+        String tenantId,
+        String commandId,
+        Function<StoredRevision, CommandEffectRecord> transition
+    ) {
+        StoredRevision current = latest(pipelineScope, tenantId, commandId)
+            .orElseThrow(() -> new CommandEffectNotFoundException(
+                "No Command effect record found for commandId " + commandId));
+        CommandEffectRecord updated;
+        try {
+            updated = transition.apply(current);
+        } catch (CommandEffectForbiddenException failure) {
+            throw failure;
+        } catch (IllegalArgumentException | IllegalStateException failure) {
+            throw new CommandEffectConflictException(
+                "Illegal or stale Command effect transition for commandId " + commandId,
+                failure);
+        }
+        StoredRevision next = new StoredRevision(
+            Math.incrementExact(current.revision()),
+            updated,
+            current.inputDeclaredType(),
+            current.outputDeclaredType());
+        String encoded = append(pipelineScope, next, "Concurrent Command effect transition for commandId " + commandId);
+        return new TransitionResult(updated, encoded);
     }
 
     private Optional<StoredRevision> latest(String tenantId, String commandId) {
+        return latest(Optional.empty(), tenantId, commandId);
+    }
+
+    private Optional<StoredRevision> latest(Optional<String> pipelineScope, String tenantId, String commandId) {
         requireText(tenantId, "tenantId");
         requireText(commandId, "commandId");
-        String key = commandKey(tenantId, commandId);
+        String key = commandKey(pipelineScope, tenantId, commandId);
         try {
             List<Map<String, AttributeValue>> items = client.query(QueryRequest.builder()
                 .tableName(tableName)
@@ -390,6 +643,16 @@ public class DynamoCommandEffectStore implements CommandEffectStore, DurableStor
                 throw new CommandEffectStoreException(
                     "Durable Command effect key does not match its encoded authority record");
             }
+            if (pipelineScope.isPresent()) {
+                String expectedPipeline = pipelineScope.orElseThrow();
+                for (CommandEffectAttemptRecord attempt : decoded.record().attempts()) {
+                    if (attempt.recoveryBinding().isPresent()
+                        && !expectedPipeline.equals(attempt.recoveryBinding().orElseThrow().pipelineId())) {
+                        throw new CommandEffectForbiddenException(
+                            "Durable Command effect record belongs to a different pipeline");
+                    }
+                }
+            }
             return Optional.of(new StoredRevision(
                 revision,
                 decoded.record(),
@@ -403,17 +666,21 @@ public class DynamoCommandEffectStore implements CommandEffectStore, DurableStor
         }
     }
 
-    private void append(StoredRevision revision, String conflictMessage) {
+    private String append(StoredRevision revision, String conflictMessage) {
+        return append(Optional.empty(), revision, conflictMessage);
+    }
+
+    private String append(Optional<String> pipelineScope, StoredRevision revision, String conflictMessage) {
         String encoded = codec.encode(
             revision.record(), revision.inputDeclaredType(), revision.outputDeclaredType());
         int recordBytes = encoded.getBytes(StandardCharsets.UTF_8).length;
         if (recordBytes > MAX_RECORD_BYTES) {
-            throw new CommandEffectStoreException(
+            throw new CommandEffectPayloadTooLargeException(
                 "Durable Command effect record is " + recordBytes + " bytes; maximum is "
                     + MAX_RECORD_BYTES + ". Carry large content with PayloadReference.");
         }
         Map<String, AttributeValue> item = Map.of(
-            COMMAND_KEY, stringValue(commandKey(revision.record().tenantId(), revision.record().commandId())),
+            COMMAND_KEY, stringValue(commandKey(pipelineScope, revision.record().tenantId(), revision.record().commandId())),
             REVISION, numberValue(revision.revision()),
             SCHEMA_VERSION, numberValue(CommandEffectRecordCodec.SCHEMA_VERSION),
             RECORD_JSON, stringValue(encoded));
@@ -426,6 +693,7 @@ public class DynamoCommandEffectStore implements CommandEffectStore, DurableStor
                     "#commandKey", COMMAND_KEY,
                     "#revision", REVISION))
                 .build());
+            return encoded;
         } catch (ConditionalCheckFailedException failure) {
             throw new CommandEffectConflictException(conflictMessage, failure);
         } catch (DynamoDbException failure) {
@@ -439,6 +707,18 @@ public class DynamoCommandEffectStore implements CommandEffectStore, DurableStor
             try {
                 return supplier.get();
             } catch (CommandEffectStoreException failure) {
+                throw failure;
+            } catch (RuntimeException failure) {
+                throw new CommandEffectStoreException("Failed to " + operation, failure);
+            }
+        }).runSubscriptionOn(Infrastructure.getDefaultWorkerPool());
+    }
+
+    private <T> Uni<T> blockingEncoded(String operation, Supplier<T> supplier) {
+        return Uni.createFrom().item(() -> {
+            try {
+                return supplier.get();
+            } catch (CommandEffectStoreException | IllegalArgumentException failure) {
                 throw failure;
             } catch (RuntimeException failure) {
                 throw new CommandEffectStoreException("Failed to " + operation, failure);
@@ -483,7 +763,10 @@ public class DynamoCommandEffectStore implements CommandEffectStore, DurableStor
             : record;
     }
 
-    private static String commandKey(String tenantId, String commandId) {
+    private static String commandKey(Optional<String> pipelineScope, String tenantId, String commandId) {
+        if (pipelineScope != null && pipelineScope.isPresent()) {
+            return encodeKeyPart(tenantId) + "." + encodeKeyPart(pipelineScope.orElseThrow()) + "." + encodeKeyPart(commandId);
+        }
         return encodeKeyPart(tenantId) + "." + encodeKeyPart(commandId);
     }
 
@@ -525,6 +808,9 @@ public class DynamoCommandEffectStore implements CommandEffectStore, DurableStor
         if (value == null || value.isBlank()) {
             throw new CommandEffectStoreException(field + " must not be blank");
         }
+    }
+
+    private record TransitionResult(CommandEffectRecord record, String encoded) {
     }
 
     private record StoredRevision(

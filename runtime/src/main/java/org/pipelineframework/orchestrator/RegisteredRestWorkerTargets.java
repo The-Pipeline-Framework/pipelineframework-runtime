@@ -306,6 +306,102 @@ public class RegisteredRestWorkerTargets implements PipelineTransitionWorker {
         });
     }
 
+    /** Server-verified worker identity derived strictly from registered target bindings. */
+    public record AuthenticatedCommandWorker(
+        String tenantId,
+        String pipelineId,
+        String contractVersion,
+        String releaseVersion,
+        String workerId,
+        String entryId,
+        String credentialRef
+    ) {
+        public AuthenticatedCommandWorker {
+            tenantId = text(tenantId);
+            pipelineId = text(pipelineId);
+            contractVersion = text(contractVersion);
+            releaseVersion = text(releaseVersion);
+            workerId = text(workerId);
+            entryId = text(entryId);
+            credentialRef = text(credentialRef);
+        }
+    }
+
+    /**
+     * Resolves and verifies a registered REST worker solely from its server-owned target and retained
+     * release binding. Derives tenant and release scope exclusively server-side.
+     */
+    public Uni<AuthenticatedCommandWorker> commandEffectAuthority(
+        String workerId,
+        String entryId,
+        boolean requireHealthyWorker
+    ) {
+        return commandEffectAuthority(workerId, entryId, Optional.empty(), requireHealthyWorker);
+    }
+
+    /**
+     * Resolves and verifies a registered REST worker from its server-owned target and retained
+     * release binding. When multiple tenants happen to reuse a templated {@code (workerId, entryId)}
+     * pair, an optional caller tenant hint narrows candidate selection before HMAC verification
+     * against that candidate's retained credential; any remaining ambiguity fails closed.
+     */
+    public Uni<AuthenticatedCommandWorker> commandEffectAuthority(
+        String workerId,
+        String entryId,
+        Optional<String> tenantHint,
+        boolean requireHealthyWorker
+    ) {
+        return Uni.createFrom().deferred(() -> {
+            if (!enabled(config) || !serializedCoordination()) {
+                throw new IllegalStateException("Remote Command effect authority is not enabled");
+            }
+            String canonicalWorkerId = text(workerId);
+            String canonicalEntryId = text(entryId);
+            Optional<String> canonicalTenantHint = tenantHint == null ? Optional.empty()
+                : tenantHint.filter(v -> v != null && !v.isBlank() && v.equals(v.trim()));
+            return targets().chain(snapshot -> {
+                var candidates = snapshot.values().stream()
+                    .filter(target -> canonicalWorkerId.equals(target.workerId())
+                        && target.entryId().filter(canonicalEntryId::equals).isPresent())
+                    .toList();
+                if (candidates.size() > 1 && canonicalTenantHint.isPresent()) {
+                    String hint = canonicalTenantHint.orElseThrow();
+                    candidates = candidates.stream()
+                        .filter(target -> hint.equals(target.tenantId()))
+                        .toList();
+                }
+                if (candidates.size() != 1) {
+                    throw new IllegalStateException("Command effect caller has no unique pinned worker binding");
+                }
+                var target = candidates.getFirst();
+                return releases.get(target.tenantId(), target.pipelineId(), target.releaseVersion())
+                    .chain(release -> retainedBinding(release.orElseThrow(), target))
+                    .chain(binding -> {
+                        String reference = binding.dispatchBinding().orElseThrow().credentialRef();
+                        var authenticated = new AuthenticatedCommandWorker(
+                            target.tenantId(),
+                            target.pipelineId(),
+                            target.contractVersion(),
+                            target.releaseVersion(),
+                            target.workerId(),
+                            canonicalEntryId,
+                            reference);
+                        if (!requireHealthyWorker) {
+                            return prepareCredential(reference).replaceWith(authenticated);
+                        }
+                        return workers.list(target.tenantId(), target.pipelineId(), System.currentTimeMillis(),
+                                PipelineReleaseRuntimeBeans.workerStaleAfter(config))
+                            .chain(records -> {
+                                if (records.stream().noneMatch(record -> eligibleRecord(record, target))) {
+                                    throw new IllegalStateException("Command effect caller worker is unavailable");
+                                }
+                                return prepareCredential(reference).replaceWith(authenticated);
+                            });
+                    });
+            });
+        });
+    }
+
     private ExecutionStateStore executions() {
         return executionStores.stream().filter(store -> store.providerName().equalsIgnoreCase(config.stateProvider()))
             .max(java.util.Comparator.comparingInt(ExecutionStateStore::priority)).orElseThrow();

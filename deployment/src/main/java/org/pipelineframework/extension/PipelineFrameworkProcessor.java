@@ -17,12 +17,18 @@
 package org.pipelineframework.extension;
 
 import io.quarkus.arc.deployment.UnremovableBeanBuildItem;
+import io.quarkus.deployment.annotations.BuildProducer;
 import io.quarkus.deployment.annotations.BuildStep;
 import io.quarkus.deployment.builditem.FeatureBuildItem;
 import io.quarkus.deployment.builditem.IndexDependencyBuildItem;
+import io.quarkus.deployment.builditem.RunTimeConfigurationDefaultBuildItem;
 import io.quarkus.deployment.builditem.ShutdownListenerBuildItem;
+import org.eclipse.microprofile.config.ConfigProvider;
 import org.pipelineframework.command.CommandEffectStoreConfig;
+import org.pipelineframework.command.RestCommandEffectStore;
 import org.pipelineframework.orchestrator.PolyglotRuntimeConfig;
+import org.pipelineframework.orchestrator.WorkerAuthorityConfig;
+import org.pipelineframework.orchestrator.release.PipelineReleaseRuntimeCapabilities;
 import org.pipelineframework.query.QueryCaptureStoreConfig;
 import org.pipelineframework.runtime.PipelineShutdownListener;
 
@@ -32,6 +38,7 @@ import org.pipelineframework.runtime.PipelineShutdownListener;
 public class PipelineFrameworkProcessor {
 
     private static final String FEATURE_NAME = "pipelineframework";
+    private static final String COMMAND_EFFECT_PROVIDER_KEY = "pipeline.command.effect-store.provider";
 
     /**
      * Default constructor for PipelineFrameworkProcessor.
@@ -59,6 +66,28 @@ public class PipelineFrameworkProcessor {
         return UnremovableBeanBuildItem.beanTypes(
             QueryCaptureStoreConfig.class,
             CommandEffectStoreConfig.class,
-            PolyglotRuntimeConfig.class);
+            PolyglotRuntimeConfig.class,
+            WorkerAuthorityConfig.class);
+    }
+
+    @BuildStep
+    void contributeCoordinatorDurableStore(BuildProducer<DurableStoreCapabilityBuildItem> producer) {
+        producer.produce(new DurableStoreCapabilityBuildItem(
+            DurableStoreCapabilityBuildItem.Kind.COMMAND_EFFECT,
+            PipelineReleaseRuntimeCapabilities.COMMAND_EFFECT_COORDINATOR,
+            "coordinator",
+            RestCommandEffectStore.class.getName()));
+    }
+
+    @BuildStep
+    void defaultCoordinatorRuntimeProvider(BuildProducer<RunTimeConfigurationDefaultBuildItem> runtimeDefaults) {
+        boolean coordinatorSelectedAtBuildTime = ConfigProvider.getConfig()
+            .getOptionalValue(COMMAND_EFFECT_PROVIDER_KEY, String.class)
+            .map(String::trim)
+            .filter("coordinator"::equals)
+            .isPresent();
+        if (coordinatorSelectedAtBuildTime) {
+            runtimeDefaults.produce(new RunTimeConfigurationDefaultBuildItem(COMMAND_EFFECT_PROVIDER_KEY, "coordinator"));
+        }
     }
 }

@@ -5,6 +5,7 @@ import jakarta.ws.rs.core.Response;
 import jakarta.ws.rs.core.UriInfo;
 import org.junit.jupiter.api.Test;
 import org.pipelineframework.awaitable.RestAwaitLifecycleProtocol;
+import org.pipelineframework.command.RestCommandEffectProtocol;
 import org.pipelineframework.orchestrator.RestTransitionWorkerProtocol;
 
 import static org.mockito.ArgumentMatchers.any;
@@ -19,6 +20,16 @@ class AwsDurableRestEndpointFilterTest {
         var registration = request("POST", RestAwaitLifecycleProtocol.REGISTRATION_PATH);
         filter.filter(registration);
         verify(registration, never()).abortWith(any());
+
+        for (String commandPath : RestCommandEffectProtocol.ALL_PATHS) {
+            var post = request("POST", commandPath);
+            filter.filter(post);
+            verify(post, never()).abortWith(any());
+
+            var get = request("GET", commandPath);
+            filter.filter(get);
+            verify(get).abortWith(argThat(response -> response.getStatus() == Response.Status.NOT_FOUND.getStatusCode()));
+        }
 
         var admin = request("POST", "/tpf/admin/tenants/tenant/pipelines/pipeline/workers/register");
         filter.filter(admin);
@@ -41,6 +52,12 @@ class AwsDurableRestEndpointFilterTest {
         var callback = request("POST", RestAwaitLifecycleProtocol.REPORT_PATH);
         filter.filter(callback);
         verify(callback).abortWith(any());
+
+        for (String commandPath : RestCommandEffectProtocol.ALL_PATHS) {
+            var blocked = request("POST", commandPath);
+            filter.filter(blocked);
+            verify(blocked).abortWith(argThat(response -> response.getStatus() == Response.Status.NOT_FOUND.getStatusCode()));
+        }
     }
 
     private static ContainerRequestContext request(String method, String path) {

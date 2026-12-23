@@ -450,17 +450,23 @@ public class CommandStepSupport {
             .onItem().<O>transformToUni(ignored -> this.<I, O>dispatchLegacyConnector(operation, request)
                 .onFailure(failure -> !isNonRetryable(failure))
                 .transform(failure -> CommandRetryableEffectException.mark(request.commandId(), failure))
-                .onItem().transformToUni(output -> store.markSucceeded(
-                        request.executionContext().tenantId(),
-                        request.commandId(),
-                        request.attemptId(),
-                        output,
-                        System.currentTimeMillis())
-                    .invoke(record -> CommandEffectMetrics.recordTerminalTransition(
-                        request.descriptor(), CommandEffectStatus.SUCCEEDED, effectStartNanos))
-                    .replaceWith(output))
                 .onFailure().call(failure -> recordFailure(
-                    store, request, failure, System.currentTimeMillis(), effectStartNanos).replaceWithVoid()));
+                    store, request, failure, System.currentTimeMillis(), effectStartNanos).replaceWithVoid())
+                .onItem().transformToUni(output -> {
+                    if (output != null) {
+                        new CommandEffectRecordCodec().verifyDeclaredType(
+                            request.descriptor().outputType(), output.getClass());
+                    }
+                    return store.markSucceeded(
+                            request.executionContext().tenantId(),
+                            request.commandId(),
+                            request.attemptId(),
+                            output,
+                            System.currentTimeMillis())
+                        .invoke(record -> CommandEffectMetrics.recordTerminalTransition(
+                            request.descriptor(), CommandEffectStatus.SUCCEEDED, effectStartNanos))
+                        .replaceWith(output);
+                }));
     }
 
     private <I, O> Uni<O> executeNative(
@@ -820,9 +826,15 @@ public class CommandStepSupport {
                 succeeded.confirmation(), succeeded.references());
             @SuppressWarnings("unchecked")
             O output = (O) succeeded.output();
-            return Uni.createFrom().deferred(() -> store.markSucceeded(
-                    request.executionContext().tenantId(), request.commandId(), request.attemptId(),
-                    output, snapshot, System.currentTimeMillis()))
+            return Uni.createFrom().deferred(() -> {
+                    if (output != null) {
+                        new CommandEffectRecordCodec().verifyDeclaredType(
+                            request.descriptor().outputType(), output.getClass());
+                    }
+                    return store.markSucceeded(
+                        request.executionContext().tenantId(), request.commandId(), request.attemptId(),
+                        output, snapshot, System.currentTimeMillis());
+                })
                 .invoke(ignored -> CommandEffectMetrics.recordTerminalTransition(
                     request.descriptor(), CommandEffectStatus.SUCCEEDED, effectStartNanos))
                 .replaceWith(output)
@@ -1002,7 +1014,26 @@ public class CommandStepSupport {
             return false;
         }
         try {
-            return selectSingleStore().filter(CommandStepSupport::isRecoverableEffectStore).isPresent();
+            return selectSingleStore()
+                .filter(CommandStepSupport::isRecoverableEffectStore)
+                .filter(store -> !(store instanceof RestCommandEffectStore remote) || remote.isConfigured())
+                .isPresent();
+        } catch (IllegalStateException ambiguous) {
+            return false;
+        }
+    }
+
+    /** True when remote Command authority is backed by a configured Coordinator-brokered effect store. */
+    public boolean supportsCoordinatorCommandEffectAuthority() {
+        if (!supportsRemoteCommandAuthority()) {
+            return false;
+        }
+        try {
+            return selectSingleStore()
+                .filter(RestCommandEffectStore.class::isInstance)
+                .map(RestCommandEffectStore.class::cast)
+                .filter(RestCommandEffectStore::isConfigured)
+                .isPresent();
         } catch (IllegalStateException ambiguous) {
             return false;
         }

@@ -368,6 +368,20 @@ public class RegisteredRestWorkerTargetsTest {
         assertEquals(1, aCalls.get());
     }
 
+    @Test void serializedCoordinationAllowsDuplicateWorkerAndEntryAcrossTenantsWithoutBreakingRoutingSnapshot() {
+        var duplicate = new java.util.HashMap<String, String>();
+        duplicate.put("pipeline.orchestrator.control-plane.payload-materialization", "SERIALIZED");
+        duplicate.put("pipeline.orchestrator.worker.targets.A.entry-id", "shared-entry");
+        duplicate.put("pipeline.orchestrator.worker.targets.B.entry-id", "shared-entry");
+        duplicate.put("pipeline.orchestrator.worker.targets.B.tenant-id", "tenant-b");
+        duplicate.put("pipeline.orchestrator.worker.targets.B.pipeline-id", "pipeline-b");
+        duplicate.put("pipeline.orchestrator.worker.targets.B.worker-id", "A");
+        assertDoesNotThrow(() -> configure(duplicate));
+        // Without a tenant hint, ambiguous (workerId, entryId) fails closed for command-effect authority.
+        assertThrows(RuntimeException.class, () ->
+            targets.commandEffectAuthority("A", "shared-entry", Optional.empty(), false).await().indefinitely());
+    }
+
     @TestFactory Stream<DynamicTest> unsafeOrUnsupportedConfigurationRejected() {
         return Stream.of(Map.of("pipeline.orchestrator.worker.targets.A.endpoint", "http://example.com"),
             Map.of("pipeline.orchestrator.worker.targets.A.endpoint", aEndpoint + "?redirect=1"),

@@ -11,6 +11,7 @@ import org.yaml.snakeyaml.Yaml;
 import org.yaml.snakeyaml.nodes.MappingNode;
 import org.yaml.snakeyaml.nodes.Node;
 import org.yaml.snakeyaml.nodes.ScalarNode;
+import org.yaml.snakeyaml.nodes.SequenceNode;
 import static org.junit.jupiter.api.Assertions.*;
 
 class AwsDurableSharedRestDeploymentTest {
@@ -51,7 +52,7 @@ class AwsDurableSharedRestDeploymentTest {
         var attachment = worker.required("Resources");
         int platformResources = resources.size() - 1; // The retained-grant loop adds policies only for retained publications.
         assertTrue(resources.has("Fn::ForEach::RetainedWorkerTargetReadPolicies"));
-        assertEquals(Map.of("platform", 58, "expense", 68, "both", 78, "retained", 88),
+        assertEquals(Map.of("platform", 59, "expense", 69, "both", 79, "retained", 89),
             Map.of("platform", platformResources, "expense", platformResources + attachment.size(),
                 "both", platformResources + 2 * attachment.size(),
                 "retained", platformResources + 3 * attachment.size()));
@@ -129,7 +130,92 @@ class AwsDurableSharedRestDeploymentTest {
             assertIntrinsic(nodes, "!GetAtt", "DurableDlq.QueueName", "Outputs", "DurableDlqName", "Value");
             assertIntrinsic(nodes, "!GetAtt", "RepairFailureDlq.QueueName", "Outputs", "RepairFailureDlqName", "Value");
             assertIntrinsic(nodes, "!GetAtt", "StreamFailureDlq.QueueName", "Outputs", "StreamFailureDlqName", "Value");
+            assertIntrinsic(nodes, "!Ref", "CommandEffectTable", "Resources", "LifecycleFunction", "Properties",
+                "Environment", "Variables", "TPF_AWS_DURABLE_COMMAND_EFFECT_TABLE");
+            assertIntrinsic(nodes, "!Ref", "CommandEffectTable", "Outputs", "CommandEffectTableName", "Value");
+            assertIntrinsic(nodes, "!GetAtt", "CommandEffectTable.Arn", "Outputs", "CommandEffectTableArn", "Value");
+            assertIntrinsic(nodes, "!Sub", "${AWS::StackName}-command-effects", "Resources", "CommandEffectTable",
+                "Properties", "TableName");
         }
+    }
+
+    @Test
+    void sharedRestProvisionsOnDemandCommandEffectTableOnlyForCoordinator() throws Exception {
+        var shared = template("aws-durable-shared-rest.yaml");
+        var worker = template("aws-durable-pinned-worker.yaml");
+        var table = shared.required("Resources").required("CommandEffectTable");
+        assertEquals("AWS::DynamoDB::Table", table.required("Type").asText());
+        assertEquals("Retain", table.required("DeletionPolicy").asText());
+        assertEquals("Retain", table.required("UpdateReplacePolicy").asText());
+        var props = table.required("Properties");
+        assertEquals("PAY_PER_REQUEST", props.required("BillingMode").asText());
+        assertTrue(props.required("SSESpecification").required("SSEEnabled").asBoolean());
+        assertTrue(props.required("DeletionProtectionEnabled").asBoolean());
+        assertTrue(props.required("PointInTimeRecoverySpecification").required("PointInTimeRecoveryEnabled").asBoolean());
+        assertEquals("command_key", props.required("KeySchema").get(0).required("AttributeName").asText());
+        assertEquals("HASH", props.required("KeySchema").get(0).required("KeyType").asText());
+        assertEquals("revision", props.required("KeySchema").get(1).required("AttributeName").asText());
+        assertEquals("RANGE", props.required("KeySchema").get(1).required("KeyType").asText());
+        assertEquals("S", props.required("AttributeDefinitions").get(0).required("AttributeType").asText());
+        assertEquals("N", props.required("AttributeDefinitions").get(1).required("AttributeType").asText());
+
+        var statements = shared.required("Resources").required("CoordinationRole")
+            .path("Properties").path("Policies").get(0).path("PolicyDocument").required("Statement");
+        var commandEffectStatements = new java.util.ArrayList<JsonNode>();
+        statements.forEach(stmt -> {
+            JsonNode resource = stmt.path("Resource");
+            if (resource.isString() && "CommandEffectTable.Arn".equals(resource.asString())) {
+                commandEffectStatements.add(stmt);
+            }
+        });
+        assertEquals(1, commandEffectStatements.size(), "CoordinationRole must grant least-privilege CommandEffectTable access");
+        var actions = new java.util.HashSet<String>();
+        commandEffectStatements.getFirst().required("Action").forEach(a -> actions.add(a.asText()));
+        assertEquals(java.util.Set.of("dynamodb:PutItem", "dynamodb:Query"), actions);
+
+        // Verify the IAM Resource carries the real CloudFormation !GetAtt intrinsic tag (not a bare string).
+        try (var input = getClass().getResourceAsStream("/aws-durable-shared-rest.yaml")) {
+            assertNotNull(input);
+            var nodes = new Yaml().compose(new InputStreamReader(input, StandardCharsets.UTF_8));
+            Node policies = navigate(nodes, "Resources", "CoordinationRole", "Properties", "Policies");
+            var matchedCommandResources = new java.util.ArrayList<Node>();
+            for (Node policy : assertInstanceOf(SequenceNode.class, policies).getValue()) {
+                Node stmts = navigate(policy, "PolicyDocument", "Statement");
+                for (Node stmt : assertInstanceOf(SequenceNode.class, stmts).getValue()) {
+                    if (!(stmt instanceof MappingNode stmtMap)) continue;
+                    Node actionNode = findValue(stmtMap, "Action");
+                    boolean hasPutItem = actionNode instanceof SequenceNode seq && seq.getValue().stream()
+                        .anyMatch(item -> item instanceof ScalarNode s && "dynamodb:PutItem".equals(s.getValue()));
+                    Node resourceNode = findValue(stmtMap, "Resource");
+                    if (hasPutItem && resourceNode instanceof ScalarNode s && "CommandEffectTable.Arn".equals(s.getValue())) {
+                        matchedCommandResources.add(resourceNode);
+                    }
+                }
+            }
+            assertEquals(1, matchedCommandResources.size(), "Expected exactly one CommandEffectTable IAM statement");
+            assertEquals("!GetAtt", matchedCommandResources.getFirst().getTag().getValue());
+            assertEquals("CommandEffectTable.Arn", assertInstanceOf(ScalarNode.class, matchedCommandResources.getFirst()).getValue());
+        }
+
+        assertFalse(worker.toString().contains("dynamodb:"),
+            "Pinned customer worker template must remain completely free of DynamoDB IAM");
+    }
+
+    private static Node navigate(Node node, String... path) {
+        Node current = node;
+        for (String key : path) {
+            current = findValue(assertInstanceOf(MappingNode.class, current), key);
+            assertNotNull(current, "Missing YAML path key: " + key);
+        }
+        return current;
+    }
+
+    private static Node findValue(MappingNode mapping, String key) {
+        return mapping.getValue().stream()
+            .filter(pair -> pair.getKeyNode() instanceof ScalarNode scalar && key.equals(scalar.getValue()))
+            .map(org.yaml.snakeyaml.nodes.NodeTuple::getValueNode)
+            .findFirst()
+            .orElse(null);
     }
 
     private static JsonNode template(String name) throws Exception {

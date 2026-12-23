@@ -291,11 +291,24 @@ class AwsDurableHostedProfileTest {
             new PipelineReleaseDeployment(AwsDurableHostedProfile.REST_WORKER_PROFILE_ID, List.of(boundEntry), List.of(effectBinding), check));
         assertThatCode(() -> AwsDurableHostedProfile.requireRestWorkerRelease(valid, commandContract)).doesNotThrowAnyException();
 
+        var coordinatorBinding = new PipelineReleaseDeployment.Binding("command-effects", AwsDurableHostedProfile.COMMAND_EFFECT_COORDINATOR_CAPABILITY);
+        var validCoordinator = new PipelineReleaseDescriptor(2, "pipe", "contract", "rel-1", "worker", List.of(artifact),
+            new PipelineReleaseDeployment(AwsDurableHostedProfile.REST_WORKER_PROFILE_ID, List.of(boundEntry), List.of(coordinatorBinding), check));
+        assertThatCode(() -> AwsDurableHostedProfile.requireRestWorkerRelease(validCoordinator, commandContract)).doesNotThrowAnyException();
+
+        var dualBinding = new PipelineReleaseDescriptor(2, "pipe", "contract", "rel-1", "worker", List.of(artifact),
+            new PipelineReleaseDeployment(AwsDurableHostedProfile.REST_WORKER_PROFILE_ID, List.of(boundEntry),
+                List.of(coordinatorBinding, new PipelineReleaseDeployment.Binding("command-effects-dynamo", AwsDurableHostedProfile.COMMAND_EFFECT_CAPABILITY)), check));
+        assertThatThrownBy(() -> AwsDurableHostedProfile.requireRestWorkerRelease(dualBinding, commandContract))
+            .isInstanceOf(UnsupportedOperationException.class);
+
         var nonCommandContract = new PipelineContractDescriptor(3, "pipe", "contract", "hash", "FUNCTION", "REST", "app", false,
             "PIPELINE_RUNTIME", List.of(new PipelineBundleStepDescriptor(0, "Submit", "internal", "ONE_TO_ONE",
                 "com.customer.Input", "com.customer.Output", "com.customer.Submit", "com.customer.Submit", Map.of())),
             PipelineBundleCapabilities.defaults(), canonicalTypes, "catalog");
         assertThatThrownBy(() -> AwsDurableHostedProfile.requireRestWorkerRelease(valid, nonCommandContract))
+            .isInstanceOf(UnsupportedOperationException.class);
+        assertThatThrownBy(() -> AwsDurableHostedProfile.requireRestWorkerRelease(validCoordinator, nonCommandContract))
             .isInstanceOf(UnsupportedOperationException.class);
         assertThatCode(() -> AwsDurableHostedProfile.requireRestWorkerRelease(missingBinding, nonCommandContract))
             .doesNotThrowAnyException();

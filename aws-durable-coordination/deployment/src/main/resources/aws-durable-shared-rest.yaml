@@ -156,6 +156,23 @@ Resources:
       TimeToLiveSpecification: {AttributeName: expires_at_epoch_s, Enabled: true}
       PointInTimeRecoverySpecification: {PointInTimeRecoveryEnabled: true}
 
+  CommandEffectTable:
+    Type: AWS::DynamoDB::Table
+    DeletionPolicy: Retain
+    UpdateReplacePolicy: Retain
+    Properties:
+      TableName: !Sub '${AWS::StackName}-command-effects'
+      SSESpecification: {SSEEnabled: true}
+      DeletionProtectionEnabled: true
+      BillingMode: PAY_PER_REQUEST
+      AttributeDefinitions:
+        - {AttributeName: command_key, AttributeType: S}
+        - {AttributeName: revision, AttributeType: N}
+      KeySchema:
+        - {AttributeName: command_key, KeyType: HASH}
+        - {AttributeName: revision, KeyType: RANGE}
+      PointInTimeRecoverySpecification: {PointInTimeRecoveryEnabled: true}
+
   WorkDlq:
     DeletionPolicy: Retain
     UpdateReplacePolicy: Retain
@@ -297,6 +314,9 @@ Resources:
               - Effect: Allow
                 Action: [dynamodb:GetItem, dynamodb:PutItem, dynamodb:ConditionCheckItem, dynamodb:Query]
                 Resource: [!GetAtt CallbackBindingTable.Arn, !Sub '${CallbackBindingTable.Arn}/index/*']
+              - Effect: Allow
+                Action: [dynamodb:PutItem, dynamodb:Query]
+                Resource: !GetAtt CommandEffectTable.Arn
               - Effect: Allow
                 Action: [dynamodb:DescribeStream, dynamodb:GetRecords, dynamodb:GetShardIterator, dynamodb:ListStreams]
                 Resource: [!Ref AwaitInteractionStreamArn, !Ref ExecutionStateStreamArn, !GetAtt CallbackBindingTable.StreamArn]
@@ -468,6 +488,7 @@ Resources:
           TPF_AWS_DURABLE_ACTION_TIMEOUT_SECONDS: !Sub '${ActionTimeoutSeconds}'
           TPF_AWS_DURABLE_CALLBACK_RETENTION_SECONDS: '7776000'
           TPF_AWS_DURABLE_BINDING_TABLE: !Ref CallbackBindingTable
+          TPF_AWS_DURABLE_COMMAND_EFFECT_TABLE: !Ref CommandEffectTable
           TPF_AWS_DURABLE_BINDING_STREAM_ARN: !GetAtt CallbackBindingTable.StreamArn
           TPF_AWS_DURABLE_AWAIT_STREAM_ARN: !Ref AwaitInteractionStreamArn
           TPF_AWS_DURABLE_EXECUTION_STREAM_ARN: !Ref ExecutionStateStreamArn
@@ -526,6 +547,7 @@ Resources:
           TPF_AWS_DURABLE_ACTION_TIMEOUT_SECONDS: !Sub '${ActionTimeoutSeconds}'
           TPF_AWS_DURABLE_CALLBACK_RETENTION_SECONDS: '7776000'
           TPF_AWS_DURABLE_BINDING_TABLE: !Ref CallbackBindingTable
+          TPF_AWS_DURABLE_COMMAND_EFFECT_TABLE: !Ref CommandEffectTable
           TPF_AWS_DURABLE_BINDING_STREAM_ARN: !GetAtt CallbackBindingTable.StreamArn
           TPF_AWS_DURABLE_AWAIT_STREAM_ARN: !Ref AwaitInteractionStreamArn
           TPF_AWS_DURABLE_EXECUTION_STREAM_ARN: !Ref ExecutionStateStreamArn
@@ -588,6 +610,7 @@ Resources:
           TPF_AWS_DURABLE_ACTION_TIMEOUT_SECONDS: !Sub '${ActionTimeoutSeconds}'
           TPF_AWS_DURABLE_CALLBACK_RETENTION_SECONDS: '7776000'
           TPF_AWS_DURABLE_BINDING_TABLE: !Ref CallbackBindingTable
+          TPF_AWS_DURABLE_COMMAND_EFFECT_TABLE: !Ref CommandEffectTable
           TPF_AWS_DURABLE_BINDING_STREAM_ARN: !GetAtt CallbackBindingTable.StreamArn
           TPF_AWS_DURABLE_AWAIT_STREAM_ARN: !Ref AwaitInteractionStreamArn
           TPF_AWS_DURABLE_EXECUTION_STREAM_ARN: !Ref ExecutionStateStreamArn
@@ -646,6 +669,7 @@ Resources:
           TPF_AWS_DURABLE_ACTION_TIMEOUT_SECONDS: !Sub '${ActionTimeoutSeconds}'
           TPF_AWS_DURABLE_CALLBACK_RETENTION_SECONDS: '7776000'
           TPF_AWS_DURABLE_BINDING_TABLE: !Ref CallbackBindingTable
+          TPF_AWS_DURABLE_COMMAND_EFFECT_TABLE: !Ref CommandEffectTable
           TPF_AWS_DURABLE_BINDING_STREAM_ARN: !GetAtt CallbackBindingTable.StreamArn
           TPF_AWS_DURABLE_AWAIT_STREAM_ARN: !Ref AwaitInteractionStreamArn
           TPF_AWS_DURABLE_EXECUTION_STREAM_ARN: !Ref ExecutionStateStreamArn
@@ -704,6 +728,7 @@ Resources:
           TPF_AWS_DURABLE_ACTION_TIMEOUT_SECONDS: !Sub '${ActionTimeoutSeconds}'
           TPF_AWS_DURABLE_CALLBACK_RETENTION_SECONDS: '7776000'
           TPF_AWS_DURABLE_BINDING_TABLE: !Ref CallbackBindingTable
+          TPF_AWS_DURABLE_COMMAND_EFFECT_TABLE: !Ref CommandEffectTable
           TPF_AWS_DURABLE_BINDING_STREAM_ARN: !GetAtt CallbackBindingTable.StreamArn
           TPF_AWS_DURABLE_AWAIT_STREAM_ARN: !Ref AwaitInteractionStreamArn
           TPF_AWS_DURABLE_EXECUTION_STREAM_ARN: !Ref ExecutionStateStreamArn
@@ -762,6 +787,7 @@ Resources:
           TPF_AWS_DURABLE_ACTION_TIMEOUT_SECONDS: !Sub '${ActionTimeoutSeconds}'
           TPF_AWS_DURABLE_CALLBACK_RETENTION_SECONDS: '7776000'
           TPF_AWS_DURABLE_BINDING_TABLE: !Ref CallbackBindingTable
+          TPF_AWS_DURABLE_COMMAND_EFFECT_TABLE: !Ref CommandEffectTable
           TPF_AWS_DURABLE_BINDING_STREAM_ARN: !GetAtt CallbackBindingTable.StreamArn
           TPF_AWS_DURABLE_AWAIT_STREAM_ARN: !Ref AwaitInteractionStreamArn
           TPF_AWS_DURABLE_EXECUTION_STREAM_ARN: !Ref ExecutionStateStreamArn
@@ -820,6 +846,7 @@ Resources:
           TPF_AWS_DURABLE_ACTION_TIMEOUT_SECONDS: !Sub '${ActionTimeoutSeconds}'
           TPF_AWS_DURABLE_CALLBACK_RETENTION_SECONDS: '7776000'
           TPF_AWS_DURABLE_BINDING_TABLE: !Ref CallbackBindingTable
+          TPF_AWS_DURABLE_COMMAND_EFFECT_TABLE: !Ref CommandEffectTable
           TPF_AWS_DURABLE_BINDING_STREAM_ARN: !GetAtt CallbackBindingTable.StreamArn
           TPF_AWS_DURABLE_AWAIT_STREAM_ARN: !Ref AwaitInteractionStreamArn
           TPF_AWS_DURABLE_EXECUTION_STREAM_ARN: !Ref ExecutionStateStreamArn
@@ -878,6 +905,7 @@ Resources:
           TPF_AWS_DURABLE_ACTION_TIMEOUT_SECONDS: !Sub '${ActionTimeoutSeconds}'
           TPF_AWS_DURABLE_CALLBACK_RETENTION_SECONDS: '7776000'
           TPF_AWS_DURABLE_BINDING_TABLE: !Ref CallbackBindingTable
+          TPF_AWS_DURABLE_COMMAND_EFFECT_TABLE: !Ref CommandEffectTable
           TPF_AWS_DURABLE_BINDING_STREAM_ARN: !GetAtt CallbackBindingTable.StreamArn
           TPF_AWS_DURABLE_AWAIT_STREAM_ARN: !Ref AwaitInteractionStreamArn
           TPF_AWS_DURABLE_EXECUTION_STREAM_ARN: !Ref ExecutionStateStreamArn
@@ -1158,3 +1186,5 @@ Outputs:
   IngressVersionArn: {Value: !Ref IngressVersion}
   DurableVersionArn: {Value: !Ref DurableVersion}
   ActionVersionArn: {Value: !Ref ActionVersion}
+  CommandEffectTableName: {Value: !Ref CommandEffectTable}
+  CommandEffectTableArn: {Value: !GetAtt CommandEffectTable.Arn}

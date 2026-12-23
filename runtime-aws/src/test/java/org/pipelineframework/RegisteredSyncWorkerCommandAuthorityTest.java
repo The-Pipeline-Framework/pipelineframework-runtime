@@ -277,6 +277,103 @@ class RegisteredSyncWorkerCommandAuthorityTest {
     }
 
     @Test
+    void executesAndReplaysCommandOverCoordinatorBrokeredStoreWithZeroWorkerDynamoDb() throws Exception {
+        var coordinatorDynamo = new ConditionalRevisionDynamoTable();
+        var provider = new ScriptedCommandProvider();
+        var contract = ordinaryCommandContract();
+        var gateway = startWorkerGateway();
+        var coordinator = startSharedCoordinator(contract, gateway.origin(), Optional.of(coordinatorDynamo));
+
+        // 1. Misconfigured RestCommandEffectStore (missing authority base-url) fails closed at capability probe!
+        var misconfiguredRaw = new SmallRyeConfigBuilder()
+            .withMapping(PipelineOrchestratorConfig.class)
+            .withMapping(WorkerAuthorityConfig.class)
+            .withValidateUnknown(false)
+            .withDefaultValue("pipeline.orchestrator.mode", "SYNC")
+            .withDefaultValue("pipeline.orchestrator.worker.allow-loopback-http", "true")
+            .withDefaultValue("pipeline.orchestrator.worker.rest.server-enabled", "true")
+            .withDefaultValue("pipeline.orchestrator.worker.rest.shared-secret-ref", SECRET_REF)
+            .build();
+        var misconfiguredCfg = misconfiguredRaw.getConfigMapping(PipelineOrchestratorConfig.class);
+        var misconfiguredAuthCfg = misconfiguredRaw.getConfigMapping(WorkerAuthorityConfig.class);
+        var misconfiguredClient = new RestCommandEffectClient(misconfiguredCfg, ref -> SECRET, null);
+        closeables.add(misconfiguredClient::close);
+        var misconfiguredStore = new RestCommandEffectStore(misconfiguredCfg, misconfiguredAuthCfg, misconfiguredClient);
+        var misconfiguredWorker = startSyncWorker(contract, provider, misconfiguredStore, Optional.empty(), false);
+        gateway.attach(misconfiguredWorker);
+        var unavailable = coordinator.targets.check(new PipelineWorkerAvailabilityRequest(
+            TENANT, PIPELINE_ID, CONTRACT_VERSION, RELEASE_VERSION, ARTIFACT_ID, ARTIFACT_DIGEST))
+            .await().atMost(TIMEOUT);
+        assertFalse(unavailable.available(), "Unconfigured RestCommandEffectStore must not advertise command-authority-v1");
+        misconfiguredWorker.close();
+
+        // 2. Worker wired ONLY with RestCommandEffectStore (zero worker-side DynamoDB client!) via generalized authority.*
+        var workerRaw = new SmallRyeConfigBuilder()
+            .withMapping(PipelineOrchestratorConfig.class)
+            .withMapping(WorkerAuthorityConfig.class)
+            .withValidateUnknown(false)
+            .withDefaultValue("pipeline.orchestrator.mode", "SYNC")
+            .withDefaultValue("pipeline.orchestrator.worker.allow-loopback-http", "true")
+            .withDefaultValue("pipeline.orchestrator.worker.rest.server-enabled", "true")
+            .withDefaultValue("pipeline.orchestrator.worker.rest.shared-secret-ref", SECRET_REF)
+            .withDefaultValue("pipeline.orchestrator.worker.authority.base-url", coordinator.lifecycleOrigin().toASCIIString())
+            .withDefaultValue("pipeline.orchestrator.worker.authority.worker-id", WORKER_ID)
+            .withDefaultValue("pipeline.orchestrator.worker.authority.entry-id", ENTRY_ID)
+            .build();
+        var workerCfg = workerRaw.getConfigMapping(PipelineOrchestratorConfig.class);
+        var workerAuthCfg = workerRaw.getConfigMapping(WorkerAuthorityConfig.class);
+        var workerCmdClient = new RestCommandEffectClient(workerCfg, ref -> SECRET, null);
+        closeables.add(workerCmdClient::close);
+        var workerStore1 = new RestCommandEffectStore(workerCfg, workerAuthCfg, workerCmdClient);
+        var worker1 = startSyncWorker(contract, provider, workerStore1, Optional.of(coordinator.lifecycleOrigin()), false);
+        gateway.attach(worker1);
+
+        var availability = coordinator.targets.check(new PipelineWorkerAvailabilityRequest(
+            TENANT, PIPELINE_ID, CONTRACT_VERSION, RELEASE_VERSION, ARTIFACT_ID, ARTIFACT_DIGEST))
+            .await().atMost(TIMEOUT);
+        assertTrue(availability.available());
+        assertTrue(availability.capability().workerProtocols().contains(CommandStepSupport.COMMAND_AUTHORITY_CAPABILITY));
+        assertTrue(availability.capability().workerProtocols().contains(RestCommandEffectProtocol.PROTOCOL_CAPABILITY));
+
+        // 3. Execute real kind: command step through strictly app-free Coordinator into Coordinator-owned DynamoDB table!
+        TypedDurablePayload input1 = canonicalPayload(contract, "OrderInput", new OrderInput("ord-brokered-1"));
+        ExecutionRecord<Object, Object> first = coordinator.admitAndProcess(TENANT, "exec-brokered-1", input1);
+        assertEquals(ExecutionStatus.SUCCEEDED, first.status());
+        assertEquals(1, provider.dispatchCalls.get());
+        assertEquals("dispatched:ord-brokered-1#1", canonicalField(first.resultPayload(), "receipt"));
+        assertTrue(coordinatorDynamo.conditionalPutCalls.get() >= 3,
+            "Coordinator DynamoDB table must record PENDING -> DISPATCHING -> SUCCEEDED immutable revisions");
+
+        // 4. Fresh zero-DynamoDB worker (Lambda restart) replays duplicate commandId idempotently without re-dispatching!
+        var workerStore2 = new RestCommandEffectStore(workerCfg, workerAuthCfg, workerCmdClient);
+        var worker2 = startSyncWorker(contract, provider, workerStore2, Optional.of(coordinator.lifecycleOrigin()), false);
+        gateway.attach(worker2);
+        worker1.close();
+
+        TypedDurablePayload dupInput = canonicalPayload(contract, "OrderInput", new OrderInput("ord-brokered-1"));
+        ExecutionRecord<Object, Object> replay = coordinator.admitAndProcess(TENANT, "exec-brokered-replay", dupInput);
+        assertEquals(ExecutionStatus.SUCCEEDED, replay.status());
+        assertEquals(1, provider.dispatchCalls.get(), "Duplicate command across fresh worker must not re-dispatch");
+        assertEquals("dispatched:ord-brokered-1#1", canonicalField(replay.resultPayload(), "receipt"));
+
+        // 5. Ambiguous outcome reconciliation over Coordinator-brokered store without re-dispatching!
+        provider.nextOutcome.set(invocation -> new CommandOutcome.Ambiguous<>("brokered-timeout", List.of()));
+        TypedDurablePayload ambigInput = canonicalPayload(contract, "OrderInput", new OrderInput("ord-brokered-ambig"));
+        ExecutionRecord<Object, Object> ambiguous = coordinator.admitAndProcess(TENANT, "exec-brokered-ambig", ambigInput);
+        assertEquals(ExecutionStatus.FAILED, ambiguous.status());
+        assertEquals(2, provider.dispatchCalls.get());
+
+        coordinator.runAppFree(() -> coordinator.coordinator.redriveExecution(TENANT, ambiguous.executionId(), ambiguous.version(), true,
+            ExecutionRedriveIntent.REPLAY, "reconcile-brokered")
+            .await().atMost(TIMEOUT));
+        ExecutionRecord<Object, Object> reconciled = coordinator.process(TENANT, ambiguous.executionId());
+        assertEquals(ExecutionStatus.SUCCEEDED, reconciled.status());
+        assertEquals(2, provider.dispatchCalls.get(), "Brokered reconciliation must not re-dispatch");
+        assertEquals(1, provider.reconcileCalls.get());
+        assertEquals("dispatched:ord-brokered-ambig#2", canonicalField(reconciled.resultPayload(), "receipt"));
+    }
+
+    @Test
     void executesCommandWithDeferredAwaitCallbackAndSettlementAcrossAppFreeCoordinatorAndSyncWorker() throws Exception {
         var dynamoTable = new ConditionalRevisionDynamoTable();
         var provider = new ScriptedCommandProvider();
@@ -328,7 +425,15 @@ class RegisteredSyncWorkerCommandAuthorityTest {
     // -------------------------------------------------------------------------
 
     private CoordinatorHarness startSharedCoordinator(PipelineContractDescriptor contract, URI initialWorkerOrigin) throws Exception {
-        var harness = new CoordinatorHarness(contract, initialWorkerOrigin);
+        return startSharedCoordinator(contract, initialWorkerOrigin, Optional.empty());
+    }
+
+    private CoordinatorHarness startSharedCoordinator(
+        PipelineContractDescriptor contract,
+        URI initialWorkerOrigin,
+        Optional<ConditionalRevisionDynamoTable> coordinatorCommandTable
+    ) throws Exception {
+        var harness = new CoordinatorHarness(contract, initialWorkerOrigin, coordinatorCommandTable);
         closeables.add(harness);
         return harness;
     }
@@ -351,7 +456,11 @@ class RegisteredSyncWorkerCommandAuthorityTest {
         final ExecutorService lifecycleExecutor;
         final PipelineContractDescriptor contract;
 
-        CoordinatorHarness(PipelineContractDescriptor contract, URI initialOrigin) throws Exception {
+        CoordinatorHarness(
+            PipelineContractDescriptor contract,
+            URI initialOrigin,
+            Optional<ConditionalRevisionDynamoTable> coordinatorCommandTable
+        ) throws Exception {
             this.contract = contract;
             this.workerOrigin.set(initialOrigin);
             this.resumeTokens = construct(AwaitResumeTokenService.class, new Class<?>[]{String.class},
@@ -558,6 +667,53 @@ class RegisteredSyncWorkerCommandAuthorityTest {
                     exchange.close();
                 }
             });
+            if (coordinatorCommandTable.isPresent()) {
+                var table = coordinatorCommandTable.orElseThrow();
+                var commandEffectResource = new RestCommandEffectResource(
+                    config,
+                    null,
+                    targets,
+                    (ControlPlaneSecretResolver) ref -> SECRET,
+                    new DynamoCoordinatorCommandEffectBackend(table.client(), TABLE));
+                setField(commandEffectResource, "requestContext", reqCtx);
+                lifecycleServer.createContext(RestCommandEffectProtocol.ROOT, exchange -> {
+                    try {
+                        byte[] body = exchange.getRequestBody().readAllBytes();
+                        var headers = exchange.getRequestHeaders();
+                        String ts = headers.getFirst(TransitionWorkerSignature.TIMESTAMP_HEADER);
+                        String nonce = headers.getFirst(TransitionWorkerSignature.NONCE_HEADER);
+                        String sig = headers.getFirst(TransitionWorkerSignature.SIGNATURE_HEADER);
+                        Uni<Response> pending = switch (exchange.getRequestURI().getPath()) {
+                            case RestCommandEffectProtocol.FIND_PATH -> commandEffectResource.find(ts, nonce, sig, body);
+                            case RestCommandEffectProtocol.CREATE_PENDING_PATH -> commandEffectResource.createPending(ts, nonce, sig, body);
+                            case RestCommandEffectProtocol.CREATE_ATTEMPT_PATH -> commandEffectResource.createAttempt(ts, nonce, sig, body);
+                            case RestCommandEffectProtocol.CLAIM_PENDING_DISPATCH_PATH -> commandEffectResource.claimPendingDispatch(ts, nonce, sig, body);
+                            case RestCommandEffectProtocol.RECONCILE_SUCCEEDED_PATH -> commandEffectResource.reconcileSucceeded(ts, nonce, sig, body);
+                            case RestCommandEffectProtocol.MARK_DISPATCHING_PATH -> commandEffectResource.markDispatching(ts, nonce, sig, body);
+                            case RestCommandEffectProtocol.MARK_SUCCEEDED_PATH -> commandEffectResource.markSucceeded(ts, nonce, sig, body);
+                            case RestCommandEffectProtocol.MARK_OUTCOME_PATH -> commandEffectResource.markOutcome(ts, nonce, sig, body);
+                            default -> Uni.createFrom().item(Response.status(404).build());
+                        };
+                        try (Response response = pending.await().atMost(TIMEOUT)) {
+                            byte[] payload = response.getEntity() == null
+                                ? new byte[0]
+                                : PipelineJson.mapper().writeValueAsBytes(response.getEntity());
+                            exchange.getResponseHeaders().set("Content-Type", "application/json");
+                            exchange.sendResponseHeaders(response.getStatus(), payload.length == 0 ? -1 : payload.length);
+                            if (payload.length > 0) {
+                                exchange.getResponseBody().write(payload);
+                            }
+                        }
+                    } catch (Throwable failure) {
+                        failure.printStackTrace(System.err);
+                        byte[] payload = String.valueOf(failure).getBytes(java.nio.charset.StandardCharsets.UTF_8);
+                        exchange.sendResponseHeaders(500, payload.length);
+                        exchange.getResponseBody().write(payload);
+                    } finally {
+                        exchange.close();
+                    }
+                });
+            }
             lifecycleServer.start();
         }
 
