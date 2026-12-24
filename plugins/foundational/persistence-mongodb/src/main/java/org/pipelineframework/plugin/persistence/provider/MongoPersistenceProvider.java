@@ -269,6 +269,10 @@ public class MongoPersistenceProvider implements PersistenceProvider<Object> {
     }
 
     private static Throwable wrapPartialBulkFailure(List<Object> batch, MongoBulkWriteException failure) {
+        if (failure.getWriteConcernError() != null) {
+            // Write concern errors leave the prefix unconfirmed at the requested durability level.
+            return failure;
+        }
         List<BulkWriteError> errors = failure.getWriteErrors();
         if (errors == null || errors.isEmpty()) {
             return failure;

@@ -186,7 +186,7 @@ public class PersistenceManager {
         if (failure == null) {
             return PersistenceFailureKind.UNKNOWN;
         }
-        return resolveProviderForMetadata(entity, false)
+        return resolveProviderForMetadata(entity, true)
             .map(resolved -> {
                 PersistenceFailureKind kind = resolved.classifyFailure(failure);
                 return kind != null ? kind : PersistenceFailureKind.UNKNOWN;
