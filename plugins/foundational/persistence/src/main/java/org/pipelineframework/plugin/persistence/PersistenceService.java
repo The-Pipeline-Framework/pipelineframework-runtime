@@ -44,6 +44,7 @@ import org.pipelineframework.config.StepConfig;
 import org.pipelineframework.parallelism.OrderingRequirement;
 import org.pipelineframework.parallelism.ParallelismHints;
 import org.pipelineframework.parallelism.ThreadSafety;
+import org.pipelineframework.persistence.PersistenceFailureKind;
 import org.pipelineframework.service.ReactiveStreamSideEffectService;
 import org.pipelineframework.step.Configurable;
 import org.pipelineframework.step.NonRetryableException;
@@ -232,7 +233,8 @@ public class PersistenceService<T> implements ReactiveStreamSideEffectService<T>
         Uni<List<Object>> batchWrite = withStreamRetry(
             () -> executeWithProviderContext(sampleRep, batchOp),
             retryPolicy,
-            true);
+            true,
+            sampleRep);
         return batchWrite
             .onItem().transform(ignored -> DemandDrivenBatchOperator.BatchOutcome.success(items))
             .onFailure().recoverWithUni(failure -> handleBatchFailure(items, immutableReps, failure, retryPolicy));
@@ -257,11 +259,12 @@ public class PersistenceService<T> implements ReactiveStreamSideEffectService<T>
         Throwable failure,
         Optional<StreamRetryPolicy> retryPolicy
     ) {
+        Object sampleRep = representations != null && !representations.isEmpty() ? representations.getFirst() : null;
         if (failure instanceof PartialBatchPersistenceException partial) {
             int committedCount = Math.min(partial.committedEntities().size(), items.size());
             List<T> alreadyCommitted = items.subList(0, committedCount);
             Throwable cause = partial.getCause() != null ? partial.getCause() : partial;
-            if (isTransientDbError(cause)) {
+            if (isTransientDbError(sampleRep, cause)) {
                 logger.error("Transient database error while persisting partial batch", cause);
                 return Uni.createFrom().item(
                     DemandDrivenBatchOperator.BatchOutcome.partialFailure(alreadyCommitted, cause));
@@ -269,7 +272,7 @@ public class PersistenceService<T> implements ReactiveStreamSideEffectService<T>
             List<T> remaining = items.subList(committedCount, items.size());
             return persistItemsIndividually(remaining, alreadyCommitted, retryPolicy);
         }
-        if (isTransientDbError(failure)) {
+        if (isTransientDbError(sampleRep, failure)) {
             logger.error("Transient database error while persisting batch", failure);
             return Uni.createFrom().failure(failure);
         }
@@ -321,6 +324,15 @@ public class PersistenceService<T> implements ReactiveStreamSideEffectService<T>
         Optional<StreamRetryPolicy> retryPolicy,
         boolean transientBatchOnly
     ) {
+        return withStreamRetry(operationSupplier, retryPolicy, transientBatchOnly, null);
+    }
+
+    private <R> Uni<R> withStreamRetry(
+        Supplier<Uni<R>> operationSupplier,
+        Optional<StreamRetryPolicy> retryPolicy,
+        boolean transientBatchOnly,
+        Object sampleRepresentation
+    ) {
         Uni<R> deferred = Uni.createFrom().deferred(() -> {
             Uni<R> result = operationSupplier.get();
             if (result == null) {
@@ -336,7 +348,7 @@ public class PersistenceService<T> implements ReactiveStreamSideEffectService<T>
             if (failure == null || failure instanceof PartialBatchPersistenceException) {
                 return false;
             }
-            if (transientBatchOnly && !isTransientDbError(failure)) {
+            if (transientBatchOnly && !isTransientDbError(sampleRepresentation, failure)) {
                 return false;
             }
             return policy.retryPredicate().test(failure);
@@ -417,7 +429,7 @@ public class PersistenceService<T> implements ReactiveStreamSideEffectService<T>
         Uni<R> recoveredUni = usedNativeConflictHandling
             ? persistUni
             : persistUni
-                .onFailure(this::isRecoverablePrimaryKeyDuplicate)
+                .onFailure(failure -> isRecoverablePrimaryKeyDuplicate(representation, failure))
                 .recoverWithUni(failure -> handleDuplicateKey(representation, failure, recoveryUseVertx, recoveryProviderSafe));
         if (applyDeadline) {
             recoveredUni = recoveredUni.ifNoItem().after(Duration.ofSeconds(timeoutSeconds)).fail();
@@ -425,7 +437,7 @@ public class PersistenceService<T> implements ReactiveStreamSideEffectService<T>
         return recoveredUni
             .onItem().invoke(result -> logger.debugf("Successfully persisted entity: %s", result != null ? result.getClass().getName() : "null"))
             .onFailure().invoke(failure -> logger.error("Failed to persist entity", failure))
-            .onFailure().transform(failure -> isTransientDbError(failure)
+            .onFailure().transform(failure -> isTransientDbError(representation, failure)
                 ? failure
                 : new NonRetryableException("Non-transient persistence error", failure));
     }
@@ -447,36 +459,66 @@ public class PersistenceService<T> implements ReactiveStreamSideEffectService<T>
 
     /**
      * Determine whether persistence operations should run reactively or be offloaded to a blocking
-     * context based on {@code persistence.provider.class}.
+     * context based on the resolved {@link org.pipelineframework.persistence.PersistenceProvider}.
      *
-     * @return {@code false} for {@code JdbcSqlPersistenceProvider}, {@code true} for reactive SQL
-     *         or default providers
+     * @return {@code false} when the active provider declares {@code isBlocking() == true},
+     *         {@code true} otherwise
      */
     private boolean shouldUseVertxContext() {
         return shouldUseVertxContext(null);
     }
 
     private boolean shouldUseVertxContext(Object sampleRepresentation) {
-        if (config == null || config.providerClass().isEmpty()) {
-            return persistenceManager == null || !persistenceManager.usesBlockingProvider(sampleRepresentation);
-        }
-        String configured = config.providerClass().orElse("").trim();
-        if (configured.isBlank()) {
-            return persistenceManager == null || !persistenceManager.usesBlockingProvider(sampleRepresentation);
-        }
-        if (configured.equals(PersistenceConstants.JDBC_SQL_PROVIDER_CLASS)
-            || configured.equals(PersistenceConstants.JDBC_SQL_PROVIDER_SIMPLE)) {
-            return false;
-        }
-        if (configured.equals(PersistenceConstants.REACTIVE_SQL_PROVIDER_CLASS)
-            || configured.equals(PersistenceConstants.REACTIVE_SQL_PROVIDER_SIMPLE)) {
+        if (persistenceManager == null) {
             return true;
         }
-        throw new IllegalStateException(
-            "Unknown persistence.provider.class value '" + configured + "'. "
-                + "Supported built-in values are "
-                + PersistenceConstants.REACTIVE_SQL_PROVIDER_CLASS + " and "
-                + PersistenceConstants.JDBC_SQL_PROVIDER_CLASS + ".");
+        persistenceManager.validateConfiguredProvider();
+        return !persistenceManager.usesBlockingProvider(sampleRepresentation);
+    }
+
+    private PersistenceFailureKind classifyWithProvider(Object representation, Throwable failure) {
+        if (persistenceManager == null || failure == null) {
+            return PersistenceFailureKind.UNKNOWN;
+        }
+        PersistenceFailureKind kind = persistenceManager.classifyFailure(representation, failure);
+        return kind != null ? kind : PersistenceFailureKind.UNKNOWN;
+    }
+
+    private boolean isTransientDbError(Object representation, Throwable failure) {
+        if (isDeadlineTimeout(failure)) {
+            return true;
+        }
+        PersistenceFailureKind kind = classifyWithProvider(representation, failure);
+        return switch (kind) {
+            case TRANSIENT -> true;
+            case PRIMARY_KEY_DUPLICATE, SECONDARY_UNIQUE_VIOLATION, NON_RETRYABLE -> false;
+            case UNKNOWN -> isTransientDbError(failure);
+        };
+    }
+
+    private boolean isRecoverablePrimaryKeyDuplicate(Object representation, Throwable failure) {
+        PersistenceFailureKind kind = classifyWithProvider(representation, failure);
+        return switch (kind) {
+            case PRIMARY_KEY_DUPLICATE -> true;
+            case SECONDARY_UNIQUE_VIOLATION, TRANSIENT, NON_RETRYABLE -> false;
+            case UNKNOWN -> isRecoverablePrimaryKeyDuplicate(failure);
+        };
+    }
+
+    private static boolean isDeadlineTimeout(Throwable failure) {
+        Throwable current = failure;
+        while (current != null) {
+            if (current instanceof io.smallrye.mutiny.TimeoutException
+                || current instanceof java.util.concurrent.TimeoutException) {
+                return true;
+            }
+            Throwable next = current.getCause();
+            if (next == current) {
+                break;
+            }
+            current = next;
+        }
+        return false;
     }
 
     private <R> Uni<R> executeSingleAttempt(

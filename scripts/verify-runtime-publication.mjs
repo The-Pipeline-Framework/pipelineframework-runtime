@@ -23,6 +23,8 @@ export const expectedDeployability = new Map([
   ['pipelineframework-aws-durable-coordination-host', true],
   ['pipelineframework-aws-durable-coordination-deployment', true],
   ['persistence-plugin', true],
+  ['persistence-sql-plugin', true],
+  ['persistence-mongodb-plugin', true],
   ['cache-plugin', true],
   ['repository-plugin', true],
   ['framework-plugins', false],

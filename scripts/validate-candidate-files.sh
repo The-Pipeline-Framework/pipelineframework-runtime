@@ -41,6 +41,8 @@ coords = [
     ("org.pipelineframework", "pipelineframework-aws-durable-coordination-deployment", "jar"),
     ("org.pipelineframework", "cache-plugin", "jar"),
     ("org.pipelineframework", "persistence-plugin", "jar"),
+    ("org.pipelineframework", "persistence-sql-plugin", "jar"),
+    ("org.pipelineframework", "persistence-mongodb-plugin", "jar"),
     ("org.pipelineframework", "repository-plugin", "jar"),
 ]
 required_keys = {"schemaVersion", "repository", "sourceRepository", "component", "sourceSha",

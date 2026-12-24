@@ -29,7 +29,6 @@ import org.junit.jupiter.api.Test;
 import org.mockito.Mock;
 import org.mockito.MockitoAnnotations;
 import org.pipelineframework.persistence.PersistenceProvider;
-import org.pipelineframework.plugin.persistence.provider.ReactiveSqlPersistenceProvider;
 
 import static org.junit.jupiter.api.Assertions.*;
 import static org.mockito.Mockito.*;
@@ -97,16 +96,17 @@ class PersistenceManagerTest {
     void persist_WithSupportedProvider_ShouldUseProvider() {
         TestEntity entity = new TestEntity();
 
-        ReactiveSqlPersistenceProvider reactiveSqlProvider = mock(ReactiveSqlPersistenceProvider.class);
-        when(reactiveSqlProvider.supports(entity)).thenReturn(true);
-        when(reactiveSqlProvider.supportsThreadContext())
+        @SuppressWarnings("unchecked")
+        PersistenceProvider<Object> reactiveProvider = mock(PersistenceProvider.class);
+        when(reactiveProvider.supports(entity)).thenReturn(true);
+        when(reactiveProvider.supportsThreadContext())
                 .thenReturn(true);
-        when(reactiveSqlProvider.persist(entity)).thenReturn(Uni.createFrom().item(entity));
-        when(reactiveSqlProvider.type()).thenReturn(Object.class);
+        when(reactiveProvider.persist(entity)).thenReturn(Uni.createFrom().item(entity));
+        when(reactiveProvider.type()).thenReturn(Object.class);
 
         // Set up the mock instance to use our specific default provider
         when(mockProviderInstance.isUnsatisfied()).thenReturn(false);
-        when(mockProviderInstance.stream()).thenReturn(java.util.stream.Stream.of(reactiveSqlProvider));
+        when(mockProviderInstance.stream()).thenReturn(java.util.stream.Stream.of(reactiveProvider));
 
         // Re-initialize the provider list in the PersistenceManager
         reinitializeProviders();
@@ -117,9 +117,9 @@ class PersistenceManagerTest {
         subscriber.awaitItem();
 
         assertSame(entity, subscriber.getItem());
-        verify(reactiveSqlProvider).supports(entity);
-        verify(reactiveSqlProvider).supportsThreadContext();
-        verify(reactiveSqlProvider).persist(entity);
+        verify(reactiveProvider).supports(entity);
+        verify(reactiveProvider).supportsThreadContext();
+        verify(reactiveProvider).persist(entity);
     }
 
     @Test

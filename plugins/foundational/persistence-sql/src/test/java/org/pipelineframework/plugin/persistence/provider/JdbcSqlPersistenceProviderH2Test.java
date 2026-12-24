@@ -34,7 +34,6 @@ import org.pipelineframework.persistence.sql.SqlColumnType;
 import org.pipelineframework.persistence.sql.SqlParameterSink;
 import org.pipelineframework.persistence.sql.SqlTableSpec;
 import org.pipelineframework.plugin.persistence.PersistenceConfig;
-import org.pipelineframework.plugin.persistence.PersistenceConstants;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertThrows;
@@ -91,16 +90,20 @@ class JdbcSqlPersistenceProviderH2Test {
         when(dsInstance.get()).thenReturn(ds);
 
         SnapshotSqlAdapterRegistry registry = new SnapshotSqlAdapterRegistry(List.of(ADAPTER));
-        PersistenceConfig cfg = config("h2", true);
+        PersistenceConfig cfg = config();
+        SqlPersistenceConfig sqlCfg = () -> "h2";
+        SchemaPersistenceConfig schemaCfg = () -> true;
 
         // 1. Bootstrap DDL via SnapshotSchemaBootstrapper
         SnapshotSchemaBootstrapper bootstrapper = new SnapshotSchemaBootstrapper();
         bootstrapper.config = cfg;
+        bootstrapper.sqlConfig = sqlCfg;
+        bootstrapper.schemaConfig = schemaCfg;
         bootstrapper.adapterRegistry = registry;
         bootstrapper.dataSourceInstance = dsInstance;
         bootstrapper.bootstrapIfEnabled();
 
-        JdbcSqlPersistenceProvider provider = new JdbcSqlPersistenceProvider(dsInstance, registry, cfg);
+        JdbcSqlPersistenceProvider provider = new JdbcSqlPersistenceProvider(dsInstance, registry, sqlCfg);
         assertTrue(provider.supportsBatch());
 
         // 2. Batch INSERT 3 immutable records
@@ -149,7 +152,7 @@ class JdbcSqlPersistenceProviderH2Test {
         JdbcSqlPersistenceProvider provider = new JdbcSqlPersistenceProvider(
             dsInstance,
             new SnapshotSqlAdapterRegistry(List.of(ADAPTER)),
-            config("h2", false));
+            () -> "h2");
 
         InvoiceSnapshot i1 = new InvoiceSnapshot(UUID.randomUUID(), "Alice", BigDecimal.TEN);
         InvoiceSnapshot i2 = new InvoiceSnapshot(UUID.randomUUID(), "Bob", BigDecimal.ONE);
@@ -182,7 +185,7 @@ class JdbcSqlPersistenceProviderH2Test {
         }
     }
 
-    private static PersistenceConfig config(String dialect, boolean autoCreate) {
+    private static PersistenceConfig config() {
         return new PersistenceConfig() {
             @Override
             public String duplicateKey() {
@@ -191,7 +194,7 @@ class JdbcSqlPersistenceProviderH2Test {
 
             @Override
             public Optional<String> providerClass() {
-                return Optional.of(PersistenceConstants.JDBC_SQL_PROVIDER_CLASS);
+                return Optional.of(JdbcSqlPersistenceProvider.class.getName());
             }
 
             @Override
@@ -212,16 +215,6 @@ class JdbcSqlPersistenceProviderH2Test {
             @Override
             public Optional<String> ordering() {
                 return Optional.empty();
-            }
-
-            @Override
-            public String sqlDialect() {
-                return dialect;
-            }
-
-            @Override
-            public boolean schemaAutoCreate() {
-                return autoCreate;
             }
         };
     }

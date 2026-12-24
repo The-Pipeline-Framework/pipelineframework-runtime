@@ -38,7 +38,6 @@ import org.pipelineframework.persistence.sql.SqlColumnSpec;
 import org.pipelineframework.persistence.sql.SqlColumnType;
 import org.pipelineframework.persistence.sql.SqlParameterSink;
 import org.pipelineframework.persistence.sql.SqlTableSpec;
-import org.pipelineframework.plugin.persistence.PersistenceConfig;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
@@ -204,47 +203,7 @@ class ReactiveSqlPersistenceProviderTest {
         assertFalse(inactiveProvider.supports(new PaymentSnapshot(UUID.randomUUID(), "Alice", BigDecimal.ONE)));
     }
 
-    private static PersistenceConfig config(String dialect) {
-        return new PersistenceConfig() {
-            @Override
-            public String duplicateKey() {
-                return "ignore";
-            }
-
-            @Override
-            public Optional<String> providerClass() {
-                return Optional.empty();
-            }
-
-            @Override
-            public int vertxContextTimeoutSeconds() {
-                return 30;
-            }
-
-            @Override
-            public boolean batchEnabled() {
-                return true;
-            }
-
-            @Override
-            public int batchMaxSize() {
-                return 64;
-            }
-
-            @Override
-            public Optional<String> ordering() {
-                return Optional.empty();
-            }
-
-            @Override
-            public String sqlDialect() {
-                return dialect;
-            }
-
-            @Override
-            public boolean schemaAutoCreate() {
-                return false;
-            }
-        };
+    private static SqlPersistenceConfig config(String dialect) {
+        return () -> dialect;
     }
 }

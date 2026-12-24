@@ -40,7 +40,6 @@ import org.pipelineframework.config.StepConfig;
 import org.pipelineframework.parallelism.OrderingRequirement;
 import org.pipelineframework.parallelism.ThreadSafety;
 import org.pipelineframework.persistence.PersistenceProvider;
-import org.pipelineframework.plugin.persistence.provider.ReactiveSqlPersistenceProvider;
 import org.pipelineframework.step.Configurable;
 import org.pipelineframework.step.NonRetryableException;
 import org.pipelineframework.step.StreamStepConfigHolder;
@@ -494,7 +493,14 @@ class PersistenceServiceBatchTest {
 
     @Test
     void respectsBatchOptOutAndOrderingOverride() throws Exception {
-        ReactiveSqlPersistenceProvider provider = new ReactiveSqlPersistenceProvider();
+        StubBatchProvider provider = new StubBatchProvider(
+            true,
+            true,
+            batch -> Uni.createFrom().item(batch),
+            batch -> Uni.createFrom().item(batch),
+            batch -> Uni.createFrom().item(batch),
+            item -> Uni.createFrom().item(item),
+            item -> Uni.createFrom().item(item));
 
         PersistenceConfig disabled = config("ignore", Optional.empty(), false, 64, Optional.of("STRICT_REQUIRED"));
         PersistenceService<CanonicalPayment> disabledService = mappedService(List.of(provider), disabled, null);
@@ -734,16 +740,6 @@ class PersistenceServiceBatchTest {
             @Override
             public Optional<String> ordering() {
                 return ordering;
-            }
-
-            @Override
-            public String sqlDialect() {
-                return "postgresql";
-            }
-
-            @Override
-            public boolean schemaAutoCreate() {
-                return false;
             }
         };
     }

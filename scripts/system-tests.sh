@@ -51,7 +51,7 @@ for pom in [root_pom, *sorted(pathlib.Path(".").glob("*/pom.xml")), *sorted(path
         "pipelineframework-runtime-kafka",
         "pipelineframework-runtime-release-resolver", "pipelineframework-runtime-release-resolver-deployment",
         "pipelineframework-spring-host-starter", "pipelineframework-release-maven-plugin",
-        "cache-plugin", "persistence-plugin", "repository-plugin",
+        "cache-plugin", "persistence-plugin", "persistence-sql-plugin", "persistence-mongodb-plugin", "repository-plugin",
     }:
         version = root.findtext("m:version", namespaces=ns)
         if version is None:

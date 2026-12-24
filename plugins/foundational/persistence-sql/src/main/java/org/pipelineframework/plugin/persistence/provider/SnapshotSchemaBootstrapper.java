@@ -37,7 +37,6 @@ import org.pipelineframework.persistence.sql.SnapshotSqlAdapter;
 import org.pipelineframework.persistence.sql.SqlDialect;
 import org.pipelineframework.persistence.sql.SqlDialects;
 import org.pipelineframework.plugin.persistence.PersistenceConfig;
-import org.pipelineframework.plugin.persistence.PersistenceConstants;
 
 /**
  * Opt-in dev/test schema DDL bootstrapper (ADR-0100).
@@ -56,6 +55,12 @@ public class SnapshotSchemaBootstrapper {
     PersistenceConfig config;
 
     @Inject
+    SqlPersistenceConfig sqlConfig;
+
+    @Inject
+    SchemaPersistenceConfig schemaConfig;
+
+    @Inject
     SnapshotSqlAdapterRegistry adapterRegistry;
 
     @Inject
@@ -66,14 +71,16 @@ public class SnapshotSchemaBootstrapper {
     }
 
     public void bootstrapIfEnabled() {
-        if (config == null || !config.schemaAutoCreate() || adapterRegistry == null) {
+        if (schemaConfig == null || !schemaConfig.autoCreate() || adapterRegistry == null) {
             return;
         }
         List<SnapshotSqlAdapter<?>> adapters = adapterRegistry.adapters();
         if (adapters.isEmpty()) {
             return;
         }
-        SqlDialect dialect = SqlDialects.forName(config.sqlDialect());
+        String dialectName = sqlConfig != null ? sqlConfig.dialect() : "postgresql";
+        SqlDialect dialect = SqlDialects.forName(dialectName);
+        int timeoutSeconds = config != null ? config.vertxContextTimeoutSeconds() : 30;
         boolean preferJdbc = isJdbcProviderConfigured();
         if (preferJdbc) {
             DataSource ds = resolveActiveDataSource();
@@ -83,7 +90,7 @@ public class SnapshotSchemaBootstrapper {
             }
         }
         if (VertxSqlPoolSupport.applyDdlIfPoolActive(
-            null, adapters, dialect, config.vertxContextTimeoutSeconds())) {
+            null, adapters, dialect, timeoutSeconds)) {
             return;
         }
         DataSource ds = resolveActiveDataSource();
@@ -113,8 +120,8 @@ public class SnapshotSchemaBootstrapper {
             return false;
         }
         String configured = config.providerClass().get().trim();
-        return configured.equals(PersistenceConstants.JDBC_SQL_PROVIDER_CLASS)
-            || configured.equals(PersistenceConstants.JDBC_SQL_PROVIDER_SIMPLE);
+        return configured.equals(JdbcSqlPersistenceProvider.class.getName())
+            || configured.equals(JdbcSqlPersistenceProvider.class.getSimpleName());
     }
 
     private void applyWithJdbc(DataSource ds, List<SnapshotSqlAdapter<?>> adapters, SqlDialect dialect) {

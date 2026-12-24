@@ -29,12 +29,12 @@ import io.smallrye.mutiny.Uni;
 import org.pipelineframework.annotation.ParallelismHint;
 import org.pipelineframework.parallelism.OrderingRequirement;
 import org.pipelineframework.parallelism.ThreadSafety;
+import org.pipelineframework.persistence.PersistenceFailureKind;
 import org.pipelineframework.persistence.PersistenceProvider;
 import org.pipelineframework.persistence.sql.SnapshotSqlAdapter;
 import org.pipelineframework.persistence.sql.SqlDialect;
 import org.pipelineframework.persistence.sql.SqlDialects;
 import org.pipelineframework.persistence.sql.SqlTableSpec;
-import org.pipelineframework.plugin.persistence.PersistenceConfig;
 
 /**
  * Default zero-ORM reactive SQL {@link PersistenceProvider} backed by Vert.x Mutiny SQL Pool
@@ -58,7 +58,7 @@ public class ReactiveSqlPersistenceProvider implements PersistenceProvider<Objec
     SnapshotSqlAdapterRegistry adapterRegistry;
 
     @Inject
-    PersistenceConfig config;
+    SqlPersistenceConfig sqlConfig;
 
     private final ConcurrentMap<SqlTableSpec, CompiledStatements> statementCache = new ConcurrentHashMap<>();
 
@@ -68,11 +68,11 @@ public class ReactiveSqlPersistenceProvider implements PersistenceProvider<Objec
     ReactiveSqlPersistenceProvider(
         Instance<?> poolInstance,
         SnapshotSqlAdapterRegistry adapterRegistry,
-        PersistenceConfig config
+        SqlPersistenceConfig sqlConfig
     ) {
         this.poolInstanceOverride = poolInstance;
         this.adapterRegistry = adapterRegistry;
-        this.config = config;
+        this.sqlConfig = sqlConfig;
     }
 
     @Override
@@ -106,6 +106,16 @@ public class ReactiveSqlPersistenceProvider implements PersistenceProvider<Objec
     @Override
     public ThreadSafety threadSafety() {
         return ThreadSafety.SAFE;
+    }
+
+    @Override
+    public boolean isBlocking() {
+        return false;
+    }
+
+    @Override
+    public PersistenceFailureKind classifyFailure(Throwable failure) {
+        return SqlFailureClassifier.classify(failure);
     }
 
     @Override
@@ -210,8 +220,8 @@ public class ReactiveSqlPersistenceProvider implements PersistenceProvider<Objec
     }
 
     private SqlDialect resolveDialect() {
-        String name = config != null && config.sqlDialect() != null && !config.sqlDialect().isBlank()
-            ? config.sqlDialect()
+        String name = sqlConfig != null && sqlConfig.dialect() != null && !sqlConfig.dialect().isBlank()
+            ? sqlConfig.dialect()
             : "postgresql";
         return SqlDialects.forName(name);
     }

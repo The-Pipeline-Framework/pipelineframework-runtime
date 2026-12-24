@@ -47,6 +47,7 @@ import org.jboss.logging.Logger;
 import org.pipelineframework.annotation.ParallelismHint;
 import org.pipelineframework.parallelism.OrderingRequirement;
 import org.pipelineframework.parallelism.ThreadSafety;
+import org.pipelineframework.persistence.PersistenceFailureKind;
 import org.pipelineframework.persistence.PersistenceProvider;
 import org.pipelineframework.persistence.sql.SnapshotSqlAdapter;
 import org.pipelineframework.persistence.sql.SqlColumnType;
@@ -54,7 +55,6 @@ import org.pipelineframework.persistence.sql.SqlDialect;
 import org.pipelineframework.persistence.sql.SqlDialects;
 import org.pipelineframework.persistence.sql.SqlParameterSink;
 import org.pipelineframework.persistence.sql.SqlTableSpec;
-import org.pipelineframework.plugin.persistence.PersistenceConfig;
 
 /**
  * Portable zero-ORM JDBC SQL {@link PersistenceProvider} backed by {@link DataSource} and
@@ -84,7 +84,7 @@ public class JdbcSqlPersistenceProvider implements PersistenceProvider<Object> {
     SnapshotSqlAdapterRegistry adapterRegistry;
 
     @Inject
-    PersistenceConfig config;
+    SqlPersistenceConfig sqlConfig;
 
     private final ConcurrentMap<SqlTableSpec, CompiledStatements> statementCache = new ConcurrentHashMap<>();
 
@@ -94,11 +94,11 @@ public class JdbcSqlPersistenceProvider implements PersistenceProvider<Object> {
     public JdbcSqlPersistenceProvider(
         Instance<DataSource> dataSourceInstance,
         SnapshotSqlAdapterRegistry adapterRegistry,
-        PersistenceConfig config
+        SqlPersistenceConfig sqlConfig
     ) {
         this.dataSourceInstance = dataSourceInstance;
         this.adapterRegistry = adapterRegistry;
-        this.config = config;
+        this.sqlConfig = sqlConfig;
     }
 
     @Override
@@ -132,6 +132,16 @@ public class JdbcSqlPersistenceProvider implements PersistenceProvider<Object> {
     @Override
     public ThreadSafety threadSafety() {
         return ThreadSafety.SAFE;
+    }
+
+    @Override
+    public boolean isBlocking() {
+        return true;
+    }
+
+    @Override
+    public PersistenceFailureKind classifyFailure(Throwable failure) {
+        return SqlFailureClassifier.classify(failure);
     }
 
     @Override
@@ -291,8 +301,8 @@ public class JdbcSqlPersistenceProvider implements PersistenceProvider<Object> {
     }
 
     private SqlDialect resolveDialect() {
-        String name = config != null && config.sqlDialect() != null && !config.sqlDialect().isBlank()
-            ? config.sqlDialect()
+        String name = sqlConfig != null && sqlConfig.dialect() != null && !sqlConfig.dialect().isBlank()
+            ? sqlConfig.dialect()
             : "postgresql";
         return SqlDialects.forName(name);
     }

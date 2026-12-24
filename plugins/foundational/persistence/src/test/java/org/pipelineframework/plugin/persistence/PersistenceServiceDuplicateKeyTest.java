@@ -5,8 +5,8 @@ import java.util.Optional;
 
 import io.smallrye.mutiny.Uni;
 import io.smallrye.mutiny.helpers.test.UniAssertSubscriber;
-import io.vertx.pgclient.PgException;
 import org.junit.jupiter.api.Test;
+import org.pipelineframework.persistence.PersistenceFailureKind;
 import org.pipelineframework.step.NonRetryableException;
 
 import static org.junit.jupiter.api.Assertions.assertSame;
@@ -25,11 +25,9 @@ class PersistenceServiceDuplicateKeyTest {
 
         TestEntity entity = new TestEntity();
         IllegalStateException wrapper = new IllegalStateException("Failed to persist entity");
-        wrapper.addSuppressed(new PgException(
+        wrapper.addSuppressed(new SQLException(
             "duplicate key value violates unique constraint \"paymentrecord_pkey\"",
-            "ERROR",
-            "23505",
-            "paymentrecord_pkey"));
+            "23505"));
         when(manager.persist(entity)).thenReturn(Uni.createFrom().failure(wrapper));
 
         UniAssertSubscriber<TestEntity> subscriber = service.process(entity)
@@ -47,11 +45,9 @@ class PersistenceServiceDuplicateKeyTest {
 
         TestEntity entity = new TestEntity();
         IllegalStateException wrapper = new IllegalStateException("Failed to persist entity",
-            new PgException(
+            new SQLException(
                 "duplicate key value violates unique constraint \"paymentrecord_pkey\"",
-                "ERROR",
-                "23505",
-                "paymentrecord_pkey"));
+                "23505"));
         when(manager.persist(entity)).thenReturn(Uni.createFrom().failure(wrapper));
 
         UniAssertSubscriber<TestEntity> subscriber = service.process(entity)
@@ -207,11 +203,9 @@ class PersistenceServiceDuplicateKeyTest {
         PersistenceManager manager = mock(PersistenceManager.class);
         when(manager.supportsNativeIgnore()).thenReturn(true);
         TestEntity entity = new TestEntity();
-        PgException secondaryUnique = new PgException(
+        SQLException secondaryUnique = new SQLException(
             "duplicate key value violates unique constraint \"orders_email_key\"",
-            "ERROR",
-            "23505",
-            "orders_email_key");
+            "23505");
         when(manager.persistIgnore(entity)).thenReturn(Uni.createFrom().failure(secondaryUnique));
 
         PersistenceService<TestEntity> ignoreService = service(manager, ignorePolicyConfig());
@@ -222,6 +216,40 @@ class PersistenceServiceDuplicateKeyTest {
         assertTrue(sub.getFailure() instanceof NonRetryableException);
         assertSame(secondaryUnique, sub.getFailure().getCause());
         verify(manager).persistIgnore(entity);
+    }
+
+    @Test
+    void providerAuthoritativeFailureClassificationHandlesNonSqlProviders() {
+        PersistenceManager manager = mock(PersistenceManager.class);
+        TestEntity entity = new TestEntity();
+
+        RuntimeException mongoPrimaryDup = new RuntimeException("E11000 custom driver duplicate");
+        when(manager.persist(entity)).thenReturn(Uni.createFrom().failure(mongoPrimaryDup));
+        when(manager.classifyFailure(entity, mongoPrimaryDup)).thenReturn(PersistenceFailureKind.PRIMARY_KEY_DUPLICATE);
+
+        PersistenceService<TestEntity> ignoreService = service(manager, ignorePolicyConfig());
+        UniAssertSubscriber<TestEntity> pkSub = ignoreService.process(entity)
+            .subscribe().withSubscriber(UniAssertSubscriber.create());
+        pkSub.awaitItem();
+        assertSame(entity, pkSub.getItem());
+
+        RuntimeException mongoSecondaryDup = new RuntimeException("E11000 secondary index");
+        when(manager.persist(entity)).thenReturn(Uni.createFrom().failure(mongoSecondaryDup));
+        when(manager.classifyFailure(entity, mongoSecondaryDup)).thenReturn(PersistenceFailureKind.SECONDARY_UNIQUE_VIOLATION);
+
+        UniAssertSubscriber<TestEntity> secSub = ignoreService.process(entity)
+            .subscribe().withSubscriber(UniAssertSubscriber.create());
+        secSub.awaitFailure();
+        assertTrue(secSub.getFailure() instanceof NonRetryableException);
+
+        RuntimeException mongoTransient = new RuntimeException("node stepped down");
+        when(manager.persist(entity)).thenReturn(Uni.createFrom().failure(mongoTransient));
+        when(manager.classifyFailure(entity, mongoTransient)).thenReturn(PersistenceFailureKind.TRANSIENT);
+
+        UniAssertSubscriber<TestEntity> transSub = ignoreService.process(entity)
+            .subscribe().withSubscriber(UniAssertSubscriber.create());
+        transSub.awaitFailure();
+        assertSame(mongoTransient, transSub.getFailure());
     }
 
     @Test
