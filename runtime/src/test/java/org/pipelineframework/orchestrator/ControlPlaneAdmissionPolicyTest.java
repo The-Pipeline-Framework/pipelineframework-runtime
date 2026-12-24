@@ -7,6 +7,8 @@ import java.time.ZoneOffset;
 import java.util.List;
 import java.util.Optional;
 import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicReference;
 import java.util.stream.Stream;
 
@@ -27,6 +29,7 @@ import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.ArgumentMatchers.anyInt;
 import static org.mockito.ArgumentMatchers.anyLong;
 import static org.mockito.Mockito.mock;
+import static org.mockito.Mockito.times;
 import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.when;
 
@@ -222,6 +225,73 @@ class ControlPlaneAdmissionPolicyTest {
             System.currentTimeMillis() + 30_000L);
         delayedAcquire.complete(AwaitAdmissionAcquireResult.acquired(lateReservation));
         verify(slowStore).release(lateReservation);
+    }
+
+    @Test
+    void distributedPermitCloseAsyncAwaitsRemoteReleaseIsIdempotentAndRecoversFromTimeoutOrFailure() throws Exception {
+        PipelineOrchestratorConfig config = distributedConfig(1, Duration.ofSeconds(30));
+        AwaitAdmissionStore asyncStore = mock(AwaitAdmissionStore.class);
+        AwaitAdmissionReservation reservation = new AwaitAdmissionReservation(
+            new AwaitAdmissionScope(LocalControlPlaneAdmissionPolicy.TRANSITION_QUOTA_PIPELINE,
+                LocalControlPlaneAdmissionPolicy.TRANSITION_QUOTA_STEP, "tenant-a"),
+            new AwaitAdmissionOwner("owner-1"),
+            0,
+            System.currentTimeMillis() + 30_000L);
+        CompletableFuture<Boolean> releaseGate = new CompletableFuture<>();
+        when(asyncStore.acquire(any(), any(), anyInt(), anyLong(), anyLong()))
+            .thenReturn(CompletableFuture.completedFuture(AwaitAdmissionAcquireResult.acquired(reservation)));
+        when(asyncStore.release(reservation)).thenReturn(releaseGate);
+
+        LocalControlPlaneAdmissionPolicy policy =
+            new LocalControlPlaneAdmissionPolicy(config, asyncStore, Clock.systemUTC(), 200L);
+        ControlPlaneTransitionAdmission admitted = policy.admitTransitionAsync(transitionRequest("tenant-a", "exec-async"))
+            .await().indefinitely();
+        assertTrue(admitted.decision().allowed());
+
+        AtomicBoolean completed = new AtomicBoolean(false);
+        CompletableFuture<Void> closeDone = admitted.permit().closeAsync()
+            .invoke(() -> completed.set(true))
+            .subscribeAsCompletionStage();
+        // Close must remain pending until the underlying store.release future completes so Lambda cannot freeze mid-I/O.
+        Thread.sleep(25L);
+        assertFalse(completed.get());
+
+        // Second closeAsync / close must share the same in-flight release without double-releasing.
+        CompletableFuture<Void> secondClose = admitted.permit().closeAsync().subscribeAsCompletionStage();
+        admitted.permit().close();
+
+        releaseGate.complete(true);
+        closeDone.get(1, TimeUnit.SECONDS);
+        secondClose.get(1, TimeUnit.SECONDS);
+        assertTrue(completed.get());
+        verify(asyncStore, times(1)).release(reservation);
+
+        // Release timeout recovers cleanly without failing the caller.
+        AwaitAdmissionStore stuckStore = mock(AwaitAdmissionStore.class);
+        when(stuckStore.acquire(any(), any(), anyInt(), anyLong(), anyLong()))
+            .thenReturn(CompletableFuture.completedFuture(AwaitAdmissionAcquireResult.acquired(reservation)));
+        when(stuckStore.release(reservation)).thenReturn(new CompletableFuture<>());
+        LocalControlPlaneAdmissionPolicy timeoutPolicy =
+            new LocalControlPlaneAdmissionPolicy(config, stuckStore, Clock.systemUTC(), 40L);
+        ControlPlaneTransitionAdmission timedOutAdmitted =
+            timeoutPolicy.admitTransitionAsync(transitionRequest("tenant-a", "exec-timeout-release"))
+                .await().indefinitely();
+        timedOutAdmitted.permit().closeAsync().await().atMost(Duration.ofSeconds(1));
+        verify(stuckStore, times(1)).release(reservation);
+
+        // Release failure recovers cleanly without failing the caller.
+        AwaitAdmissionStore failingReleaseStore = mock(AwaitAdmissionStore.class);
+        when(failingReleaseStore.acquire(any(), any(), anyInt(), anyLong(), anyLong()))
+            .thenReturn(CompletableFuture.completedFuture(AwaitAdmissionAcquireResult.acquired(reservation)));
+        when(failingReleaseStore.release(reservation))
+            .thenReturn(CompletableFuture.failedFuture(new IllegalStateException("dynamo unavailable")));
+        LocalControlPlaneAdmissionPolicy failingPolicy =
+            new LocalControlPlaneAdmissionPolicy(config, failingReleaseStore, Clock.systemUTC(), 200L);
+        ControlPlaneTransitionAdmission failAdmitted =
+            failingPolicy.admitTransitionAsync(transitionRequest("tenant-a", "exec-fail-release"))
+                .await().indefinitely();
+        failAdmitted.permit().closeAsync().await().atMost(Duration.ofSeconds(1));
+        verify(failingReleaseStore, times(1)).release(reservation);
     }
 
     private static ControlPlaneAdmissionRequest request(String tenantId, boolean explicitTenant) {

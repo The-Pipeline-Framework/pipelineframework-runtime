@@ -7,9 +7,11 @@ import java.util.Locale;
 import java.util.Optional;
 import java.util.UUID;
 import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.CompletionStage;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.concurrent.atomic.AtomicReference;
 
 import jakarta.enterprise.context.ApplicationScoped;
 import jakarta.enterprise.inject.Instance;
@@ -338,21 +340,62 @@ public class LocalControlPlaneAdmissionPolicy implements ControlPlaneAdmissionPo
         }
         AwaitAdmissionReservation reservation = acquired.reservation().get();
         Duration maxActiveDuration = Duration.ofMillis(maxActiveDurationMs(leaseDurationMs));
-        AtomicBoolean released = new AtomicBoolean(false);
+        AtomicReference<CompletableFuture<Void>> releaseFuture = new AtomicReference<>();
         return ControlPlaneTransitionAdmission.admitted(new ControlPlaneTransitionPermit() {
+            private CompletableFuture<Void> triggerRelease() {
+                CompletableFuture<Void> existing = releaseFuture.get();
+                if (existing != null) {
+                    return existing;
+                }
+                CompletableFuture<Void> pending = new CompletableFuture<>();
+                if (!releaseFuture.compareAndSet(null, pending)) {
+                    return releaseFuture.get();
+                }
+                try {
+                    CompletionStage<Boolean> stage = store.release(reservation);
+                    if (stage == null) {
+                        pending.complete(null);
+                    } else {
+                        stage.whenComplete((ignored, failure) -> {
+                            if (failure != null) {
+                                LOG.warnf(
+                                    failure,
+                                    "Failed to release distributed transition quota slot=%d for tenant=%s; lease will expire",
+                                    reservation.slot(),
+                                    scopeTenant);
+                            }
+                            pending.complete(null);
+                        });
+                    }
+                } catch (RuntimeException failure) {
+                    LOG.warnf(
+                        failure,
+                        "Failed to release distributed transition quota slot=%d for tenant=%s; lease will expire",
+                        reservation.slot(),
+                        scopeTenant);
+                    pending.complete(null);
+                }
+                return pending;
+            }
+
             @Override
             public void close() {
-                if (released.compareAndSet(false, true)) {
-                    store.release(reservation).whenComplete((ignored, failure) -> {
-                        if (failure != null) {
-                            LOG.warnf(
-                                failure,
-                                "Failed to release distributed transition quota slot=%d for tenant=%s; lease will expire",
-                                reservation.slot(),
-                                scopeTenant);
-                        }
-                    });
-                }
+                triggerRelease();
+            }
+
+            @Override
+            public Uni<Void> closeAsync() {
+                CompletableFuture<Void> release = triggerRelease();
+                return Uni.createFrom().completionStage(() -> release)
+                    .ifNoItem().after(Duration.ofMillis(distributedIoTimeoutMs))
+                    .recoverWithUni(() -> {
+                        LOG.warnf(
+                            "Timed out releasing distributed transition quota slot=%d for tenant=%s; lease will expire",
+                            reservation.slot(),
+                            scopeTenant);
+                        return Uni.createFrom().voidItem();
+                    })
+                    .onFailure().recoverWithNull();
             }
 
             @Override

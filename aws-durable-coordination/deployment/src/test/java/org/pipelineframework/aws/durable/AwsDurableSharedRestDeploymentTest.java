@@ -124,6 +124,9 @@ class AwsDurableSharedRestDeploymentTest {
             assertIntrinsic(nodes, "!Ref", "DistributedTransitionAdmission",
                 "Resources", "WorkFunction", "Properties", "Environment", "Variables",
                 "PIPELINE_ORCHESTRATOR_QUOTAS_DISTRIBUTED_TRANSITION_ADMISSION");
+            assertEquals("PT15S", shared.required("Resources").required("WorkFunction").required("Properties")
+                .required("Environment").required("Variables")
+                .required("PIPELINE_ORCHESTRATOR_WORKER_SATURATED_DELAY").asText());
             assertIntrinsic(nodes, "!GetAtt", "WorkDlq.QueueName", "Outputs", "WorkDlqName", "Value");
             assertIntrinsic(nodes, "!GetAtt", "AwaitCompletionDlq.QueueName", "Outputs", "AwaitCompletionDlqName", "Value");
             assertIntrinsic(nodes, "!GetAtt", "DurableDlq.QueueName", "Outputs", "DurableDlqName", "Value");
