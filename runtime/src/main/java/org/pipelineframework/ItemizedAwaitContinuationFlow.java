@@ -575,12 +575,10 @@ class ItemizedAwaitContinuationFlow {
                       .replaceWith(AwaitItemContinuationResult.terminalFailure(command, failure)));
             });
       });
-    }).onTermination().invoke(() -> {
+    }).onTermination().call(() -> {
       permit.close();
-      org.pipelineframework.orchestrator.ControlPlaneTransitionPermit tp = tenantPermitRef.getAndSet(null);
-      if (tp != null) {
-        tp.close();
-      }
+      return org.pipelineframework.orchestrator.ControlPlaneTransitionPermit.closeAsyncOrFallback(
+          tenantPermitRef.getAndSet(null));
     });
   }
 

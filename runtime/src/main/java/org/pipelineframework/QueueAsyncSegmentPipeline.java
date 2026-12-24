@@ -18,6 +18,7 @@ import org.pipelineframework.orchestrator.ControlPlaneAdmissionPolicy;
 import org.pipelineframework.orchestrator.ControlPlaneAdmissionRequest;
 import org.pipelineframework.orchestrator.ControlPlaneRejectionCode;
 import org.pipelineframework.orchestrator.ControlPlaneTransitionAdmission;
+import org.pipelineframework.orchestrator.ControlPlaneTransitionPermit;
 import org.pipelineframework.orchestrator.CoordinatorStepUsageRecorder;
 import org.pipelineframework.orchestrator.ExecutionInputSnapshot;
 import org.pipelineframework.orchestrator.ExecutionRecord;
@@ -105,7 +106,7 @@ class QueueAsyncSegmentPipeline {
     return Uni.createFrom().deferred(() -> {
       Optional<TransitionWorkerExecutor.TransitionAdmission> admission = transitionWorkerExecutor.tryAdmit();
       if (admission.isEmpty()) {
-        return workDispatcher.enqueueDelayed(workItem, saturatedDelay.get());
+        return perimeterGuard.deferIfRunnable(workItem, workDispatcher, saturatedDelay.get(), "worker-saturated");
       }
       TransitionWorkerExecutor.TransitionAdmission transitionPermit = admission.get();
       return ControlPlaneAdmissionPolicy.admitTransitionOrFallback(admissionPolicy, admissionRequest(workItem))
@@ -121,9 +122,9 @@ class QueueAsyncSegmentPipeline {
                 .map(limit -> execution.ifNoItem().after(limit).failWith(() -> new IllegalStateException(
                     "Transition exceeded distributed admission lease limit " + limit + " for execution " + workItem.executionId())))
                 .orElse(execution);
-            return bounded.onTermination().invoke(() -> {
+            return bounded.onTermination().call(() -> {
               transitionPermit.close();
-              tenantAdmission.permit().close();
+              return ControlPlaneTransitionPermit.closeAsyncOrFallback(tenantAdmission.permit());
             });
           });
     });
@@ -134,7 +135,7 @@ class QueueAsyncSegmentPipeline {
       ControlPlaneTransitionAdmission tenantAdmission) {
     String code = tenantAdmission.decision().errorCode();
     if (ControlPlaneRejectionCode.isTransientDeferral(code)) {
-      return workDispatcher.enqueueDelayed(workItem, saturatedDelay.get());
+      return perimeterGuard.deferIfRunnable(workItem, workDispatcher, saturatedDelay.get(), code);
     }
     if (ControlPlaneRejectionCode.isNonRetryablePerimeterRejection(code)) {
       return perimeterGuard.terminateOnPerimeterDenial(workItem, tenantAdmission);

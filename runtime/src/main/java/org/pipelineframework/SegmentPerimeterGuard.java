@@ -1,6 +1,7 @@
 package org.pipelineframework;
 
 import java.nio.charset.StandardCharsets;
+import java.time.Duration;
 import java.util.List;
 import java.util.Optional;
 import java.util.OptionalInt;
@@ -30,6 +31,7 @@ import org.pipelineframework.orchestrator.TransitionCommandEnvelope;
 import org.pipelineframework.orchestrator.TransitionPayloadTooLargeException;
 import org.pipelineframework.orchestrator.TransitionResultEnvelope;
 import org.pipelineframework.orchestrator.TransitionWorkerOutcome;
+import org.pipelineframework.orchestrator.WorkDispatcher;
 import org.pipelineframework.orchestrator.controlplane.SegmentBoundaryLedger;
 
 /**
@@ -51,6 +53,54 @@ final class SegmentPerimeterGuard {
     this.executionStateStore = executionStateStore;
     this.stepUsageRecorder = stepUsageRecorder;
     this.segmentBoundaryLedger = segmentBoundaryLedger;
+  }
+
+  Uni<Void> deferIfRunnable(
+      ExecutionWorkItem workItem,
+      WorkDispatcher workDispatcher,
+      Duration delay,
+      String reason) {
+    Uni<Optional<ExecutionRecord<Object, Object>>> lookup =
+        executionStateStore.getExecution(workItem.tenantId(), workItem.executionId());
+    if (lookup == null) {
+      return workDispatcher.enqueueDelayed(workItem, delay);
+    }
+    return lookup
+        .onFailure().recoverWithUni(failure -> {
+          LOG.warnf(failure,
+              "Failed checking execution state before saturation deferral tenant=%s executionId=%s reason=%s; re-enqueueing",
+              workItem.tenantId(), workItem.executionId(), reason);
+          return Uni.createFrom().item(Optional.<ExecutionRecord<Object, Object>>empty())
+              .chain(() -> workDispatcher.enqueueDelayed(workItem, delay))
+              .replaceWith((Optional<ExecutionRecord<Object, Object>>) null);
+        })
+        .chain(found -> {
+          if (found == null) {
+            return Uni.createFrom().voidItem();
+          }
+          if (found.isEmpty()) {
+            LOG.infof("Dropping saturated work item for missing execution tenant=%s executionId=%s reason=%s",
+                workItem.tenantId(), workItem.executionId(), reason);
+            return Uni.createFrom().voidItem();
+          }
+          ExecutionRecord<Object, Object> current = found.get();
+          long now = System.currentTimeMillis();
+          if (current.status().terminal() || current.status() == ExecutionStatus.WAITING_EXTERNAL) {
+            LOG.infof("Dropping saturated work item for non-runnable execution tenant=%s executionId=%s status=%s reason=%s",
+                workItem.tenantId(), workItem.executionId(), current.status(), reason);
+            return Uni.createFrom().voidItem();
+          }
+          if (current.status() == ExecutionStatus.RUNNING
+              && current.leaseOwner() != null && !current.leaseOwner().isBlank()
+              && current.leaseExpiresEpochMs() > now) {
+            LOG.infof("Dropping duplicate saturated work item for actively leased execution tenant=%s executionId=%s leaseOwner=%s reason=%s",
+                workItem.tenantId(), workItem.executionId(), current.leaseOwner(), reason);
+            return Uni.createFrom().voidItem();
+          }
+          LOG.infof("Deferring runnable execution work item tenant=%s executionId=%s status=%s reason=%s delay=%s",
+              workItem.tenantId(), workItem.executionId(), current.status(), reason, delay);
+          return workDispatcher.enqueueDelayed(workItem, delay);
+        });
   }
 
   Uni<Void> terminateOnPerimeterDenial(

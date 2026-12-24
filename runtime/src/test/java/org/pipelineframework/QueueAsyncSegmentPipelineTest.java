@@ -845,6 +845,113 @@ class QueueAsyncSegmentPipelineTest {
     assertEquals(0, transitionWorkerExecutor.activePermits());
   }
 
+  @Test
+  void tenantAdmissionSaturationDropsAlreadyTerminalExecutionWithoutRequeueing() {
+    ExecutionRecord<Object, Object> succeeded = withStatus(
+        record("exec-terminal", ExecutionResultShape.SINGLE), ExecutionStatus.SUCCEEDED, 2L);
+    when(executionStateStore.getExecution("tenant-1", "exec-terminal"))
+        .thenReturn(Uni.createFrom().item(Optional.of(succeeded)));
+    when(admissionPolicy.admitTransition(any()))
+        .thenReturn(ControlPlaneTransitionAdmission.denied(ControlPlaneAdmissionDecision.deny(
+            ControlPlaneAdmissionDecision.TENANT_TRANSITION_QUOTA_SATURATED,
+            "tenant saturated")));
+
+    pipeline().process(
+            new ExecutionWorkItem("tenant-1", "exec-terminal"),
+            command -> Uni.createFrom().item(TransitionResultEnvelope.completedInProcess(List.of())),
+            AwaitContinuations.NOOP_ITEM_CONTINUATION_HANDLER)
+        .await().indefinitely();
+
+    verify(executionStateStore, never()).claimLease(any(), any(), any(), anyLong(), anyLong());
+    verify(workDispatcher, never()).enqueueDelayed(any(), any());
+    assertEquals(0, transitionWorkerExecutor.activePermits());
+  }
+
+  @Test
+  void tenantAdmissionSaturationDropsActivelyLeasedDuplicateNudgeWithoutRequeueing() {
+    ExecutionRecord<Object, Object> base = record("exec-leased", ExecutionResultShape.SINGLE);
+    ExecutionRecord<Object, Object> activelyLeased = new ExecutionRecord<>(
+        base.tenantId(), base.executionId(), base.executionKey(), base.pipelineId(),
+        base.contractVersion(), base.releaseVersion(), base.resultShape(),
+        ExecutionStatus.RUNNING, 1L, 0, 0,
+        "other-worker", System.currentTimeMillis() + 60_000L, 0L, null,
+        base.inputPayload(), null, null, null, null, 1L, 1L, 99999999L);
+    when(executionStateStore.getExecution("tenant-1", "exec-leased"))
+        .thenReturn(Uni.createFrom().item(Optional.of(activelyLeased)));
+    when(admissionPolicy.admitTransition(any()))
+        .thenReturn(ControlPlaneTransitionAdmission.denied(ControlPlaneAdmissionDecision.deny(
+            ControlPlaneAdmissionDecision.TENANT_TRANSITION_QUOTA_SATURATED,
+            "tenant saturated")));
+
+    pipeline().process(
+            new ExecutionWorkItem("tenant-1", "exec-leased"),
+            command -> Uni.createFrom().item(TransitionResultEnvelope.completedInProcess(List.of())),
+            AwaitContinuations.NOOP_ITEM_CONTINUATION_HANDLER)
+        .await().indefinitely();
+
+    verify(executionStateStore, never()).claimLease(any(), any(), any(), anyLong(), anyLong());
+    verify(workDispatcher, never()).enqueueDelayed(any(), any());
+  }
+
+  @Test
+  void tenantAdmissionSaturationRequeuesRunnableQueuedExecution() {
+    ExecutionRecord<Object, Object> queued = record("exec-queued", ExecutionResultShape.SINGLE);
+    when(executionStateStore.getExecution("tenant-1", "exec-queued"))
+        .thenReturn(Uni.createFrom().item(Optional.of(queued)));
+    when(workDispatcher.enqueueDelayed(any(), eq(Duration.ofMillis(25))))
+        .thenReturn(Uni.createFrom().voidItem());
+    when(admissionPolicy.admitTransition(any()))
+        .thenReturn(ControlPlaneTransitionAdmission.denied(ControlPlaneAdmissionDecision.deny(
+            ControlPlaneAdmissionDecision.TENANT_TRANSITION_QUOTA_SATURATED,
+            "tenant saturated")));
+
+    pipeline().process(
+            new ExecutionWorkItem("tenant-1", "exec-queued"),
+            command -> Uni.createFrom().item(TransitionResultEnvelope.completedInProcess(List.of())),
+            AwaitContinuations.NOOP_ITEM_CONTINUATION_HANDLER)
+        .await().indefinitely();
+
+    verify(workDispatcher).enqueueDelayed(
+        eq(new ExecutionWorkItem("tenant-1", "exec-queued")),
+        eq(Duration.ofMillis(25)));
+  }
+
+  @Test
+  void processAwaitsAsyncTenantPermitReleaseBeforeCompleting() throws Exception {
+    CompletableFuture<Void> permitReleaseGate = new CompletableFuture<>();
+    AtomicInteger closeAsyncCalls = new AtomicInteger();
+    ControlPlaneTransitionPermit asyncPermit = new ControlPlaneTransitionPermit() {
+      @Override
+      public void close() {
+        throw new AssertionError("Reactive pipeline must await closeAsync(), not fire-and-forget close()");
+      }
+
+      @Override
+      public Uni<Void> closeAsync() {
+        closeAsyncCalls.incrementAndGet();
+        return Uni.createFrom().completionStage(() -> permitReleaseGate);
+      }
+    };
+    when(admissionPolicy.admitTransition(any()))
+        .thenReturn(ControlPlaneTransitionAdmission.admitted(asyncPermit));
+    when(executionStateStore.claimLease(eq("tenant-1"), eq("exec-unclaimed"), any(), anyLong(), anyLong()))
+        .thenReturn(Uni.createFrom().item(Optional.empty()));
+
+    CompletableFuture<Void> processFuture = pipeline().process(
+            new ExecutionWorkItem("tenant-1", "exec-unclaimed"),
+            command -> Uni.createFrom().item(TransitionResultEnvelope.completedInProcess(List.of())),
+            AwaitContinuations.NOOP_ITEM_CONTINUATION_HANDLER)
+        .subscribeAsCompletionStage();
+
+    Thread.sleep(30L);
+    assertEquals(1, closeAsyncCalls.get());
+    assertFalse(processFuture.isDone(), "Segment pipeline must not complete until distributed permit release finishes");
+
+    permitReleaseGate.complete(null);
+    processFuture.get(1, java.util.concurrent.TimeUnit.SECONDS);
+    assertEquals(0, transitionWorkerExecutor.activePermits());
+  }
+
   private QueueAsyncSegmentPipeline pipeline() {
     return pipeline(transitionWorkerExecutor, objectPublishCompletionService);
   }
