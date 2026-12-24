@@ -87,7 +87,7 @@ final class SqlFailureClassifier {
         if (matchedTransient) {
             return PersistenceFailureKind.TRANSIENT;
         }
-        return PersistenceFailureKind.NON_RETRYABLE;
+        return PersistenceFailureKind.UNKNOWN;
     }
 
     private static boolean isMysqlDuplicateThrowable(Throwable throwable) {
@@ -168,6 +168,30 @@ final class SqlFailureClassifier {
             if (sqlState.startsWith("08")) {
                 return true;
             }
+            String pgMessage = throwable.getMessage();
+            if (pgMessage != null) {
+                String lowerPg = pgMessage.toLowerCase(Locale.ROOT);
+                if (lowerPg.contains("terminating connection") || lowerPg.contains("connection lost")) {
+                    return true;
+                }
+            }
+        }
+        if (className.equals("com.microsoft.sqlserver.jdbc.SQLServerException")) {
+            String sqlServerMsg = throwable.getMessage();
+            if (sqlServerMsg != null) {
+                String lowerSs = sqlServerMsg.toLowerCase(Locale.ROOT);
+                if (lowerSs.contains("the connection is closed")
+                    || lowerSs.contains("tcp provider")
+                    || lowerSs.contains("connection was terminated")) {
+                    return true;
+                }
+            }
+        }
+        if (className.startsWith("org.hibernate.")
+            && (className.contains("Transient")
+                || className.contains("JDBCConnectionException")
+                || className.contains("Timeout"))) {
+            return true;
         }
         if (className.startsWith("com.mysql.cj.exceptions.")
             && (className.contains("CommunicationsException")

@@ -46,7 +46,7 @@ import org.pipelineframework.persistence.PersistenceFailureKind;
 final class MongoFailureClassifier {
 
     private static final int DUPLICATE_KEY_CODE = 11000;
-    private static final Pattern PRIMARY_ID_INDEX_PATTERN = Pattern.compile("\\bindex:\\s+_id_(?:\\s|$)");
+    private static final Pattern INDEX_NAME_PATTERN = Pattern.compile("\\bindex:\\s+(\\S+)");
 
     private MongoFailureClassifier() {
     }
@@ -80,23 +80,21 @@ final class MongoFailureClassifier {
             } else if (current instanceof MongoBulkWriteException bulkEx) {
                 List<BulkWriteError> errors = bulkEx.getWriteErrors();
                 if (errors != null && !errors.isEmpty()) {
-                    boolean allDup = true;
-                    boolean allPrimary = true;
+                    boolean hasNonDup = false;
+                    boolean sawPrimaryDup = false;
                     for (BulkWriteError error : errors) {
                         if (error.getCategory() != ErrorCategory.DUPLICATE_KEY && error.getCode() != DUPLICATE_KEY_CODE) {
-                            allDup = false;
-                            break;
+                            hasNonDup = true;
+                            continue;
                         }
-                        if (!identifiesPrimaryIdIndex(error.getMessage())) {
-                            allPrimary = false;
-                        }
-                    }
-                    if (allDup) {
-                        if (allPrimary) {
-                            matchedPrimaryDuplicate = true;
+                        if (identifiesPrimaryIdIndex(error.getMessage())) {
+                            sawPrimaryDup = true;
                         } else {
                             matchedSecondaryDuplicate = true;
                         }
+                    }
+                    if (!hasNonDup && !matchedSecondaryDuplicate && sawPrimaryDup) {
+                        matchedPrimaryDuplicate = true;
                     }
                 }
             }
@@ -132,7 +130,14 @@ final class MongoFailureClassifier {
         if (errorMessage == null || errorMessage.isBlank()) {
             return false;
         }
-        return PRIMARY_ID_INDEX_PATTERN.matcher(errorMessage).find();
+        // Restrict scanning to the portion before "dup key:" so user payload text cannot spoof "_id_".
+        int dupKeyOffset = errorMessage.toLowerCase(java.util.Locale.ROOT).indexOf("dup key:");
+        String header = dupKeyOffset >= 0 ? errorMessage.substring(0, dupKeyOffset) : errorMessage;
+        var matcher = INDEX_NAME_PATTERN.matcher(header);
+        if (!matcher.find()) {
+            return false;
+        }
+        return "_id_".equals(matcher.group(1));
     }
 
     private static boolean isTransientMongoException(Throwable throwable) {

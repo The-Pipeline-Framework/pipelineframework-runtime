@@ -170,8 +170,9 @@ public class PersistenceManager {
      * @return {@code true} when the active provider declares {@link PersistenceProvider#isBlocking()}
      */
     boolean usesBlockingProvider(Object entity) {
-        PersistenceProvider<?> resolved = resolveProviderForMetadata(entity);
-        return resolved != null && resolved.isBlocking();
+        return resolveProviderForMetadata(entity, true)
+            .map(PersistenceProvider::isBlocking)
+            .orElse(false);
     }
 
     /**
@@ -185,29 +186,31 @@ public class PersistenceManager {
         if (failure == null) {
             return PersistenceFailureKind.UNKNOWN;
         }
-        PersistenceProvider<?> resolved = resolveProviderForMetadata(entity);
-        if (resolved == null) {
-            return PersistenceFailureKind.UNKNOWN;
-        }
-        PersistenceFailureKind kind = resolved.classifyFailure(failure);
-        return kind != null ? kind : PersistenceFailureKind.UNKNOWN;
+        return resolveProviderForMetadata(entity, false)
+            .map(resolved -> {
+                PersistenceFailureKind kind = resolved.classifyFailure(failure);
+                return kind != null ? kind : PersistenceFailureKind.UNKNOWN;
+            })
+            .orElse(PersistenceFailureKind.UNKNOWN);
     }
 
-    private PersistenceProvider<?> resolveProviderForMetadata(Object entity) {
+    private Optional<PersistenceProvider<?>> resolveProviderForMetadata(Object entity, boolean requireThreadContext) {
         if (providers == null || providers.isEmpty()) {
-            return null;
+            return Optional.empty();
         }
         if (hasConfiguredProvider()) {
-            return resolveConfiguredProvider(configuredProviderClass().get().trim());
+            return Optional.of(resolveConfiguredProvider(configuredProviderClass().get().trim()));
         }
         List<PersistenceProvider<?>> eligible = defaultEligibleProviders();
-        if (entity != null) {
-            Optional<PersistenceProvider<?>> supporting = firstSupportingProvider(eligible, entity);
-            if (supporting.isPresent()) {
-                return supporting.get();
-            }
+        if (requireThreadContext) {
+            eligible = eligible.stream()
+                .filter(PersistenceProvider::supportsThreadContext)
+                .toList();
         }
-        return eligible.stream().findFirst().orElse(null);
+        if (entity != null) {
+            return firstSupportingProvider(eligible, entity);
+        }
+        return eligible.stream().findFirst();
     }
 
     void validateConfiguredProvider() {

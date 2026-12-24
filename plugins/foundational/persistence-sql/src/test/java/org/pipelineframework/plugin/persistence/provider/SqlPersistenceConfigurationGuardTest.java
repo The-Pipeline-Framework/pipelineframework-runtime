@@ -55,7 +55,7 @@ class SqlPersistenceConfigurationGuardTest {
             PersistenceFailureKind.TRANSIENT,
             SqlFailureClassifier.classify(new SQLTransientException("connection refused")));
         assertEquals(
-            PersistenceFailureKind.NON_RETRYABLE,
+            PersistenceFailureKind.UNKNOWN,
             SqlFailureClassifier.classify(new SQLException("foreign key constraint violation", "23000")));
     }
 }

@@ -109,6 +109,25 @@ class MongoFailureClassifierAndSinkTest {
             addr);
         assertEquals(PersistenceFailureKind.SECONDARY_UNIQUE_VIOLATION, MongoFailureClassifier.classify(ambiguousDup));
 
+        // Payload text containing "index: _id_" after "dup key:" must never spoof a primary-key duplicate.
+        MongoWriteException spoofedDup = new MongoWriteException(
+            new WriteError(
+                11000,
+                "E11000 duplicate key error collection: app.orders index: uk_code_1 dup key: { code: \"index: _id_ foo\" }",
+                new BsonDocument()),
+            addr);
+        assertEquals(PersistenceFailureKind.SECONDARY_UNIQUE_VIOLATION, MongoFailureClassifier.classify(spoofedDup));
+
+        MongoBulkWriteException mixedBulk = new MongoBulkWriteException(
+            BulkWriteResult.unacknowledged(),
+            List.of(
+                new BulkWriteError(121, "Document failed validation", new BsonDocument(), 0),
+                new BulkWriteError(11000, "E11000 collection: app.orders index: uk_email_1 dup key: { email: \"x\" }", new BsonDocument(), 1)),
+            null,
+            addr,
+            java.util.Set.of());
+        assertEquals(PersistenceFailureKind.SECONDARY_UNIQUE_VIOLATION, MongoFailureClassifier.classify(mixedBulk));
+
         MongoBulkWriteException bulkSecondary = new MongoBulkWriteException(
             BulkWriteResult.unacknowledged(),
             List.of(

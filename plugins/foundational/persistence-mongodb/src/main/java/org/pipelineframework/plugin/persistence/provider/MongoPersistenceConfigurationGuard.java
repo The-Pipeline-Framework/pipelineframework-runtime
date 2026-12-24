@@ -52,7 +52,9 @@ public class MongoPersistenceConfigurationGuard {
             return;
         }
         boolean explicitlySelected = isMongoExplicitlySelected();
-        boolean activeWithAdapters = mongoProvider.isClientAvailable()
+        boolean otherExplicitlySelected = isOtherProviderExplicitlySelected();
+        boolean activeWithAdapters = !otherExplicitlySelected
+            && mongoProvider.isClientAvailable()
             && adapterRegistry != null
             && !adapterRegistry.adapters().isEmpty();
         if ((explicitlySelected || activeWithAdapters) && mongoProvider.resolveDatabaseName().isEmpty()) {
@@ -60,6 +62,15 @@ public class MongoPersistenceConfigurationGuard {
                 "MongoPersistenceProvider is active but no MongoDB database name is configured. "
                     + "Set persistence.mongodb.database or quarkus.mongodb.database.");
         }
+    }
+
+    private boolean isOtherProviderExplicitlySelected() {
+        if (persistenceConfig == null || persistenceConfig.providerClass() == null
+            || persistenceConfig.providerClass().isEmpty()) {
+            return false;
+        }
+        String configured = persistenceConfig.providerClass().get().trim();
+        return !configured.isBlank() && !isMongoExplicitlySelected();
     }
 
     private boolean isMongoExplicitlySelected() {
