@@ -266,17 +266,29 @@ class ControlPlaneAdmissionPolicyTest {
         assertTrue(completed.get());
         verify(asyncStore, times(1)).release(reservation);
 
-        // Release timeout recovers cleanly without failing the caller.
+        // Release timeout recovers cleanly without failing the caller or cancelling the shared release future.
         AwaitAdmissionStore stuckStore = mock(AwaitAdmissionStore.class);
+        CompletableFuture<Boolean> delayedRelease = new CompletableFuture<>();
         when(stuckStore.acquire(any(), any(), anyInt(), anyLong(), anyLong()))
             .thenReturn(CompletableFuture.completedFuture(AwaitAdmissionAcquireResult.acquired(reservation)));
-        when(stuckStore.release(reservation)).thenReturn(new CompletableFuture<>());
+        when(stuckStore.release(reservation)).thenReturn(delayedRelease);
         LocalControlPlaneAdmissionPolicy timeoutPolicy =
             new LocalControlPlaneAdmissionPolicy(config, stuckStore, Clock.systemUTC(), 40L);
         ControlPlaneTransitionAdmission timedOutAdmitted =
             timeoutPolicy.admitTransitionAsync(transitionRequest("tenant-a", "exec-timeout-release"))
                 .await().indefinitely();
         timedOutAdmitted.permit().closeAsync().await().atMost(Duration.ofSeconds(1));
+        assertFalse(delayedRelease.isCancelled());
+        // A second closeAsync() after the first timed out must still wait for the in-flight release (or its own timeout).
+        AtomicBoolean secondDone = new AtomicBoolean(false);
+        CompletableFuture<Void> secondWait = timedOutAdmitted.permit().closeAsync()
+            .invoke(() -> secondDone.set(true))
+            .subscribeAsCompletionStage();
+        Thread.sleep(15L);
+        assertFalse(secondDone.get());
+        delayedRelease.complete(true);
+        secondWait.get(1, TimeUnit.SECONDS);
+        assertTrue(secondDone.get());
         verify(stuckStore, times(1)).release(reservation);
 
         // Release failure recovers cleanly without failing the caller.

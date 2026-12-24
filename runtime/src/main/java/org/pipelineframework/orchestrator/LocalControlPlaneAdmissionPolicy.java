@@ -386,7 +386,7 @@ public class LocalControlPlaneAdmissionPolicy implements ControlPlaneAdmissionPo
             @Override
             public Uni<Void> closeAsync() {
                 CompletableFuture<Void> release = triggerRelease();
-                return Uni.createFrom().completionStage(() -> release)
+                return Uni.createFrom().completionStage(release::copy)
                     .ifNoItem().after(Duration.ofMillis(distributedIoTimeoutMs))
                     .recoverWithUni(() -> {
                         LOG.warnf(

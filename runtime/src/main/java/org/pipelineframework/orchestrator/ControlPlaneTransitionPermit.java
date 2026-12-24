@@ -21,12 +21,13 @@ public interface ControlPlaneTransitionPermit extends AutoCloseable {
     void close();
 
     /**
-     * Reactive counterpart of {@link #close()} that completes after any asynchronous or remote
-     * release I/O finishes. Reactive and serverless callers (such as AWS Lambda) should await
-     * this {@link Uni} before completing an invocation so remote slot releases cannot be frozen
-     * mid-flight.
+     * Reactive counterpart of {@link #close()} that awaits a bounded best-effort attempt to finish
+     * any asynchronous or remote release I/O before completing. Reactive and serverless callers
+     * (such as AWS Lambda) should await this {@link Uni} before completing an invocation so remote
+     * slot releases are not frozen mid-flight; on remote failure or timeout, lease expiry remains
+     * the fallback bound.
      *
-     * @return completion signal once the permit release has completed
+     * @return completion signal once the bounded permit release attempt has finished
      */
     default Uni<Void> closeAsync() {
         return Uni.createFrom().voidItem().invoke(this::close);
