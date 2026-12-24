@@ -41,22 +41,6 @@
             <artifactId>pipelineframework</artifactId>
             <version>${project.version}</version>
         </dependency>
-
-        <!-- Zero-ORM Reactive PostgreSQL & JDBC SQL Clients (ADR-0100) -->
-        <dependency>
-            <groupId>io.quarkus</groupId>
-            <artifactId>quarkus-reactive-pg-client</artifactId>
-        </dependency>
-
-        <dependency>
-            <groupId>io.quarkus</groupId>
-            <artifactId>quarkus-agroal</artifactId>
-        </dependency>
-        <dependency>
-            <groupId>com.h2database</groupId>
-            <artifactId>h2</artifactId>
-            <scope>test</scope>
-        </dependency>
         <dependency>
             <groupId>org.projectlombok</groupId>
             <artifactId>lombok</artifactId>

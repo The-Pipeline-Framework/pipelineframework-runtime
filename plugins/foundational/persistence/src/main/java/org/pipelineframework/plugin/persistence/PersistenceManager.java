@@ -33,6 +33,7 @@ import org.jboss.logging.Logger;
 import org.pipelineframework.annotation.ParallelismHint;
 import org.pipelineframework.parallelism.OrderingRequirement;
 import org.pipelineframework.parallelism.ThreadSafety;
+import org.pipelineframework.persistence.PersistenceFailureKind;
 import org.pipelineframework.persistence.PersistenceProvider;
 
 /**
@@ -162,28 +163,54 @@ public class PersistenceManager {
     }
 
     /**
-     * Reports whether the resolved provider for {@code entity} (or the configured provider) is the
-     * blocking JDBC provider, so callers can offload execution off the Vert.x event loop even when
-     * {@code persistence.provider.class} is not explicitly set.
+     * Reports whether the resolved provider for {@code entity} (or the configured provider) executes
+     * blocking I/O and should be offloaded off reactive event-loop threads.
      *
      * @param entity sample persistence representation (may be {@code null})
-     * @return {@code true} when the blocking JDBC SQL provider handles persistence
+     * @return {@code true} when the active provider declares {@link PersistenceProvider#isBlocking()}
      */
     boolean usesBlockingProvider(Object entity) {
+        return resolveProviderForMetadata(entity, true)
+            .map(PersistenceProvider::isBlocking)
+            .orElse(false);
+    }
+
+    /**
+     * Classifies a persistence failure using the active {@link PersistenceProvider} when available.
+     *
+     * @param entity sample persistence representation (may be {@code null})
+     * @param failure persistence failure to classify
+     * @return provider-native classification, or {@link PersistenceFailureKind#UNKNOWN}
+     */
+    PersistenceFailureKind classifyFailure(Object entity, Throwable failure) {
+        if (failure == null) {
+            return PersistenceFailureKind.UNKNOWN;
+        }
+        return resolveProviderForMetadata(entity, true)
+            .map(resolved -> {
+                PersistenceFailureKind kind = resolved.classifyFailure(failure);
+                return kind != null ? kind : PersistenceFailureKind.UNKNOWN;
+            })
+            .orElse(PersistenceFailureKind.UNKNOWN);
+    }
+
+    private Optional<PersistenceProvider<?>> resolveProviderForMetadata(Object entity, boolean requireThreadContext) {
         if (providers == null || providers.isEmpty()) {
-            return false;
+            return Optional.empty();
         }
-        PersistenceProvider<?> resolved = entity != null
-            ? resolveProvider(entity)
-            : (hasConfiguredProvider()
-                ? resolveConfiguredProvider(configuredProviderClass().get().trim())
-                : defaultEligibleProviders().stream().findFirst().orElse(null));
-        if (resolved == null) {
-            return false;
+        if (hasConfiguredProvider()) {
+            return Optional.of(resolveConfiguredProvider(configuredProviderClass().get().trim()));
         }
-        String className = providerClassName(resolved);
-        return className.equals(PersistenceConstants.JDBC_SQL_PROVIDER_CLASS)
-            || className.equals(PersistenceConstants.JDBC_SQL_PROVIDER_CLASS + "_Subclass");
+        List<PersistenceProvider<?>> eligible = defaultEligibleProviders();
+        if (requireThreadContext) {
+            eligible = eligible.stream()
+                .filter(PersistenceProvider::supportsThreadContext)
+                .toList();
+        }
+        if (entity != null) {
+            return firstSupportingProvider(eligible, entity);
+        }
+        return eligible.stream().findFirst();
     }
 
     void validateConfiguredProvider() {
@@ -550,23 +577,10 @@ public class PersistenceManager {
     }
 
     private List<PersistenceProvider<?>> defaultEligibleProviders() {
-        // Prefer ReactiveSqlPersistenceProvider over JdbcSqlPersistenceProvider when both are present.
+        // Prefer non-blocking reactive providers over blocking providers when both are present.
         return providers.stream()
-            .sorted((a, b) -> Integer.compare(providerPriority(a), providerPriority(b)))
+            .sorted((a, b) -> Boolean.compare(a.isBlocking(), b.isBlocking()))
             .toList();
-    }
-
-    private int providerPriority(PersistenceProvider<?> provider) {
-        String className = providerClassName(provider);
-        if (className.equals(PersistenceConstants.REACTIVE_SQL_PROVIDER_CLASS)
-            || className.equals(PersistenceConstants.REACTIVE_SQL_PROVIDER_CLASS + "_Subclass")) {
-            return 0;
-        }
-        if (className.equals(PersistenceConstants.JDBC_SQL_PROVIDER_CLASS)
-            || className.equals(PersistenceConstants.JDBC_SQL_PROVIDER_CLASS + "_Subclass")) {
-            return 2;
-        }
-        return 1;
     }
 
     /**

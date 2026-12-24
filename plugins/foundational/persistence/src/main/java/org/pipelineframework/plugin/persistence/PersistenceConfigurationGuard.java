@@ -31,7 +31,6 @@ import org.jboss.logging.Logger;
 import org.pipelineframework.config.ParallelismPolicy;
 import org.pipelineframework.config.PipelineConfig;
 import org.pipelineframework.parallelism.OrderingRequirement;
-import org.pipelineframework.persistence.sql.SqlDialects;
 
 /**
  * Startup guardrail validating {@link PersistenceConfig} eagerly at application boot and logging
@@ -82,14 +81,6 @@ public class PersistenceConfigurationGuard {
             throw new IllegalStateException(
                 "Invalid persistence.vertx-context-timeout-seconds=" + config.vertxContextTimeoutSeconds()
                     + ". Value must be >= 1.");
-        }
-        String configuredDialect = config.sqlDialect();
-        if (configuredDialect != null && !configuredDialect.isBlank()) {
-            try {
-                SqlDialects.forName(configuredDialect);
-            } catch (IllegalArgumentException failure) {
-                throw new IllegalStateException(failure.getMessage(), failure);
-            }
         }
         if (persistenceManager == null) {
             return List.of();

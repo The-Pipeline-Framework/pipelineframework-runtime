@@ -202,13 +202,14 @@ class PersistenceServiceTest {
     }
 
     @Test
-    void process_WithVThreadProvider_ShouldLeaveCallingEventLoopBeforeProviderResolution() throws Exception {
+    void process_WithBlockingProvider_ShouldLeaveCallingEventLoopBeforeProviderResolution() throws Exception {
         PersistenceManager manager = mock(PersistenceManager.class);
         PersistenceService<TestEntity> service = new PersistenceService<>();
         service.persistenceManager = manager;
-        service.config = config("ignore", Optional.of(PersistenceConstants.JDBC_SQL_PROVIDER_CLASS));
+        service.config = config("ignore", Optional.of("com.example.BlockingProvider"));
 
         TestEntity entity = new TestEntity();
+        when(manager.usesBlockingProvider(entity)).thenReturn(true);
         AtomicBoolean calledOnEventLoop = new AtomicBoolean(true);
         when(manager.persist(entity)).thenAnswer(ignored -> {
             calledOnEventLoop.set(Context.isOnEventLoopThread());
@@ -263,16 +264,6 @@ class PersistenceServiceTest {
             @Override
             public Optional<String> ordering() {
                 return Optional.empty();
-            }
-
-            @Override
-            public String sqlDialect() {
-                return "postgresql";
-            }
-
-            @Override
-            public boolean schemaAutoCreate() {
-                return false;
             }
         };
     }
