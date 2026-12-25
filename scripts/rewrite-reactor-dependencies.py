@@ -42,7 +42,7 @@ for pom in poms:
             "pipelineframework-runtime-kafka",
             "pipelineframework-runtime-release-resolver", "pipelineframework-runtime-release-resolver-deployment",
             "pipelineframework-spring-host-starter",
-            "cache-plugin", "persistence-plugin", "persistence-sql-plugin", "persistence-mongodb-plugin", "repository-plugin",
+            "cache-plugin", "persistence-plugin", "persistence-sql-plugin", "persistence-mongodb-plugin", "persistence-dynamodb-plugin", "repository-plugin",
         }:
             return block
         return re.sub(r"(<version>\s*)[^<]+(\s*</version>)", rf"\g<1>{candidate_version}\2", block, count=1)
