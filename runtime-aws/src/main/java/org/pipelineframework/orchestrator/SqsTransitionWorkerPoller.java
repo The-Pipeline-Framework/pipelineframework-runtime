@@ -13,6 +13,7 @@ import jakarta.enterprise.event.Observes;
 import jakarta.inject.Inject;
 
 import io.quarkus.runtime.StartupEvent;
+import org.eclipse.microprofile.config.inject.ConfigProperty;
 import org.jboss.logging.Logger;
 import org.pipelineframework.runtime.PipelineShutdownCoordinator;
 import software.amazon.awssdk.http.urlconnection.UrlConnectionHttpClient;
@@ -34,6 +35,10 @@ public class SqsTransitionWorkerPoller {
     private static final Duration ERROR_POLL_DELAY = Duration.ofMillis(500);
 
     @Inject
+    @ConfigProperty(name = "pipeline.host.read-only", defaultValue = "false")
+    boolean readOnlyHost;
+
+    @Inject
     PipelineOrchestratorConfig orchestratorConfig;
 
     @Inject
@@ -50,7 +55,8 @@ public class SqsTransitionWorkerPoller {
 
     @PostConstruct
     void validateServerConfig() {
-        if (orchestratorConfig.processLoopsDisabled()
+        if (readOnlyHost
+            || orchestratorConfig.processLoopsDisabled()
             || !orchestratorConfig.workerSqs().serverEnabled()) {
             return;
         }
@@ -93,7 +99,7 @@ public class SqsTransitionWorkerPoller {
     }
 
     synchronized void onStartup(@Observes StartupEvent event) {
-        if (orchestratorConfig.processLoopsDisabled() || !enabled() || running) {
+        if (readOnlyHost || orchestratorConfig.processLoopsDisabled() || !enabled() || running) {
             return;
         }
         if (shutdownCoordinator != null && shutdownCoordinator.isDraining()) {
@@ -175,7 +181,8 @@ public class SqsTransitionWorkerPoller {
     }
 
     private boolean enabled() {
-        return orchestratorConfig != null
+        return !readOnlyHost
+            && orchestratorConfig != null
             && orchestratorConfig.workerSqs().serverEnabled()
             && orchestratorConfig.workerSqs().requestQueueUrl().filter(url -> !url.isBlank()).isPresent()
             && orchestratorConfig.workerSqs().responseQueueUrl().filter(url -> !url.isBlank()).isPresent()

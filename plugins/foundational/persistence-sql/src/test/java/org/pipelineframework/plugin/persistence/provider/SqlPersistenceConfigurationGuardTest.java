@@ -41,6 +41,15 @@ class SqlPersistenceConfigurationGuardTest {
     }
 
     @Test
+    void readOnlyHostSkipsSqlDialectValidationAtStartup() {
+        SqlPersistenceConfigurationGuard guard = new SqlPersistenceConfigurationGuard();
+        guard.readOnlyHost = true;
+        guard.sqlConfig = () -> "oracle-unknown";
+
+        guard.validate();
+    }
+
+    @Test
     void classifiesSqlDuplicateKeyAndTransientFailuresAccurately() {
         assertEquals(
             PersistenceFailureKind.PRIMARY_KEY_DUPLICATE,

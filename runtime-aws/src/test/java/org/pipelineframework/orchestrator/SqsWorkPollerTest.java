@@ -111,6 +111,20 @@ class SqsWorkPollerTest {
     }
 
     @Test
+    void readOnlyHostSkipsStartupAndPollWithoutTouchingSqs() {
+        SqsClient client = mock(SqsClient.class);
+        SqsWorkItemAction workItemAction = mock(SqsWorkItemAction.class);
+        SqsWorkPoller poller = new SqsWorkPoller(mockConfig(true), workItemAction, client);
+        poller.readOnlyHost = true;
+
+        assertDoesNotThrow(() -> poller.onStartup(null));
+        assertDoesNotThrow(poller::pollOnce);
+
+        verifyNoInteractions(client);
+        verifyNoInteractions(workItemAction);
+    }
+
+    @Test
     void pollOnceDoesNothingWhenReceiveReturnsNoMessages() {
         SqsClient client = mock(SqsClient.class);
         SqsWorkItemAction workItemAction = mock(SqsWorkItemAction.class);

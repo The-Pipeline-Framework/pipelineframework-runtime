@@ -103,6 +103,26 @@ class QueueAsyncSweepLoopHostTest {
   }
 
   @Test
+  void readOnlyHostDoesNotStartSweepSchedulerEvenInQueueAsyncMode() {
+    ScheduledExecutorService executor = mock(ScheduledExecutorService.class);
+    PipelineControlPlane controlPlane = mock(PipelineControlPlane.class);
+    PipelineOrchestratorConfig config = mock(PipelineOrchestratorConfig.class);
+    when(config.mode()).thenReturn(OrchestratorMode.QUEUE_ASYNC);
+    when(config.coordinationHost()).thenReturn(CoordinationHost.NATIVE);
+    when(config.processLoopsDisabled()).thenReturn(false);
+    QueueAsyncSweepLoopHost host = new QueueAsyncSweepLoopHost(executor, () -> 123L);
+    host.readOnlyHost = true;
+    host.orchestratorConfig = config;
+    host.controlPlane = controlPlane;
+
+    host.start();
+
+    assertFalse(host.started());
+    verify(controlPlane, never()).initializeQueueMode();
+    verify(executor, never()).scheduleAtFixedRate(any(), anyLong(), anyLong(), any());
+  }
+
+  @Test
   void oneTickUsesCurrentTimeAndFailureDoesNotPreventLaterTick() {
     ScheduledExecutorService executor = mock(ScheduledExecutorService.class);
     PipelineControlPlane controlPlane = mock(PipelineControlPlane.class);

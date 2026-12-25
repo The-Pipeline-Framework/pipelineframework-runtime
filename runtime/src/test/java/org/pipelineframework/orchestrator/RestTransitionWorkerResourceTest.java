@@ -63,6 +63,33 @@ class RestTransitionWorkerResourceTest {
     }
 
     @Test
+    void readOnlyHostRejectsServerEnabledAtStartupAndSkipsSecretValidationWhenDisabled() {
+        resource.readOnlyHost = true;
+        when(restConfig.serverEnabled()).thenReturn(true);
+
+        IllegalStateException error = assertThrows(IllegalStateException.class, resource::validateServerConfig);
+        assertEquals(
+            "pipeline.host.read-only=true cannot be combined with "
+                + "pipeline.orchestrator.worker.rest.server-enabled=true",
+            error.getMessage());
+
+        when(restConfig.serverEnabled()).thenReturn(false);
+        when(restConfig.sharedSecret()).thenReturn(java.util.Optional.empty());
+        when(restConfig.sharedSecretRef()).thenReturn(java.util.Optional.empty());
+        resource.validateServerConfig();
+    }
+
+    @Test
+    void readOnlyHostReturnsNotFoundForAllWorkerEndpoints() {
+        resource.readOnlyHost = true;
+        when(restConfig.serverEnabled()).thenReturn(true);
+
+        assertEquals(404, resource.execute(null, null, null, new byte[0]).await().indefinitely().getStatus());
+        assertEquals(404, resource.executeAwaitValueOperation(null, null, null, new byte[0]).await().indefinitely().getStatus());
+        assertEquals(404, resource.capabilities(null, null, null).await().indefinitely().getStatus());
+    }
+
+    @Test
     void delegatesToLocalExecutionServiceWhenEnabled() throws Exception {
         TransitionCommandEnvelope envelope = envelope();
         TransitionResultEnvelope result = TransitionResultEnvelope.completed(payloadCodec, List.of("ok"));

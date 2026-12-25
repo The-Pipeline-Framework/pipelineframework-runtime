@@ -32,6 +32,7 @@ import io.quarkus.arc.ClientProxy;
 import io.quarkus.arc.InactiveBeanException;
 import io.quarkus.arc.Unremovable;
 import io.quarkus.runtime.StartupEvent;
+import org.eclipse.microprofile.config.inject.ConfigProperty;
 import org.jboss.logging.Logger;
 import org.pipelineframework.persistence.sql.SnapshotSqlAdapter;
 import org.pipelineframework.persistence.sql.SqlDialect;
@@ -50,6 +51,10 @@ import org.pipelineframework.plugin.persistence.PersistenceConfig;
 public class SnapshotSchemaBootstrapper {
 
     private static final Logger LOG = Logger.getLogger(SnapshotSchemaBootstrapper.class);
+
+    @Inject
+    @ConfigProperty(name = "pipeline.host.read-only", defaultValue = "false")
+    boolean readOnlyHost;
 
     @Inject
     PersistenceConfig config;
@@ -71,6 +76,10 @@ public class SnapshotSchemaBootstrapper {
     }
 
     public void bootstrapIfEnabled() {
+        if (readOnlyHost) {
+            LOG.debug("Skipping snapshot schema auto-create DDL because pipeline.host.read-only=true");
+            return;
+        }
         if (schemaConfig == null || !schemaConfig.autoCreate() || adapterRegistry == null) {
             return;
         }

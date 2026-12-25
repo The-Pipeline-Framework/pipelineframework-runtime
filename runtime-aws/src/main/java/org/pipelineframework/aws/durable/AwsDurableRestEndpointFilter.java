@@ -4,6 +4,7 @@ import java.util.HashSet;
 import java.util.Optional;
 import java.util.Set;
 
+import jakarta.annotation.PostConstruct;
 import jakarta.enterprise.context.ApplicationScoped;
 import jakarta.inject.Inject;
 import jakarta.ws.rs.container.ContainerRequestContext;
@@ -36,6 +37,10 @@ public class AwsDurableRestEndpointFilter implements ContainerRequestFilter {
     }
 
     @Inject
+    @ConfigProperty(name = "pipeline.host.read-only", defaultValue = "false")
+    boolean readOnlyHost;
+
+    @Inject
     @ConfigProperty(name = "tpf.aws.durable.pinned-rest-worker", defaultValue = "false")
     boolean worker;
 
@@ -43,8 +48,23 @@ public class AwsDurableRestEndpointFilter implements ContainerRequestFilter {
     @ConfigProperty(name = "tpf.aws.durable.rest-lifecycle-only", defaultValue = "false")
     boolean lifecycle;
 
+    @PostConstruct
+    void validateMode() {
+        if (readOnlyHost && (worker || lifecycle)) {
+            throw new IllegalStateException(
+                "pipeline.host.read-only=true cannot be combined with "
+                    + "tpf.aws.durable.pinned-rest-worker=true or tpf.aws.durable.rest-lifecycle-only=true");
+        }
+    }
+
     @Override
     public void filter(ContainerRequestContext request) {
+        if (readOnlyHost) {
+            if (worker || lifecycle) {
+                request.abortWith(Response.status(Response.Status.NOT_FOUND).build());
+            }
+            return;
+        }
         if (!worker && !lifecycle) {
             return;
         }

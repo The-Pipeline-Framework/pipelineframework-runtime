@@ -23,7 +23,9 @@ import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
 
+import io.smallrye.mutiny.Multi;
 import io.smallrye.mutiny.Uni;
+import io.smallrye.mutiny.helpers.test.AssertSubscriber;
 import io.smallrye.mutiny.helpers.test.UniAssertSubscriber;
 import io.vertx.core.Context;
 import io.vertx.core.Vertx;
@@ -73,6 +75,36 @@ class PersistenceServiceTest {
         Uni<PaymentEntity> persistPaymentEntity(PaymentEntity entity) {
             return persistRepresentation(entity);
         }
+    }
+
+    @Test
+    void readOnlyHostRejectsSingleAndStreamWritesWithIllegalStateException() {
+        PersistenceManager manager = mock(PersistenceManager.class);
+        RepresentationAwarePersistenceService service = new RepresentationAwarePersistenceService();
+        service.persistenceManager = manager;
+        service.readOnlyHost = true;
+
+        CanonicalPayment item = new CanonicalPayment("payment-ro-1");
+        UniAssertSubscriber<CanonicalPayment> singleSub = service.process(item)
+            .subscribe().withSubscriber(UniAssertSubscriber.create());
+        singleSub.awaitFailure();
+        Throwable singleFailure = singleSub.getFailure();
+        assertTrue(singleFailure instanceof IllegalStateException);
+        assertTrue(singleFailure.getMessage().contains("pipeline.host.read-only=true"));
+
+        AssertSubscriber<CanonicalPayment> multiSub = service.process(Multi.createFrom().item(item))
+            .subscribe().withSubscriber(AssertSubscriber.create(1));
+        multiSub.awaitFailure();
+        Throwable multiFailure = multiSub.getFailure();
+        assertTrue(multiFailure instanceof IllegalStateException);
+        assertTrue(multiFailure.getMessage().contains("pipeline.host.read-only=true"));
+
+        UniAssertSubscriber<PaymentEntity> repSub = service.persistPaymentEntity(new PaymentEntity("payment-ro-1"))
+            .subscribe().withSubscriber(UniAssertSubscriber.create());
+        repSub.awaitFailure();
+        assertTrue(repSub.getFailure() instanceof IllegalStateException);
+
+        verifyNoInteractions(manager);
     }
 
     @Test

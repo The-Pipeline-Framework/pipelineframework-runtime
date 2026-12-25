@@ -235,6 +235,18 @@ class PersistenceConfigurationGuardTest {
     }
 
     @Test
+    void readOnlyHostSkipsStartupValidationEvenWhenWritePersistenceConfigIsInvalid() throws Exception {
+        PersistenceConfig invalidConfig = config("invalid-policy", Optional.of("com.example.MissingProvider"), true, 0, 0, Optional.of("INVALID"));
+        PersistenceConfigurationGuard guard = guardWith(
+            invalidConfig,
+            List.of(),
+            ParallelismPolicy.AUTO);
+        guard.readOnlyHost = true;
+
+        assertTrue(guard.validateAndAdvise().isEmpty());
+    }
+
+    @Test
     void serviceSupportsStreamExecutionFailsFastOnNonPositiveBatchMaxSize() throws Exception {
         PersistenceConfig zeroBatch = config("ignore", Optional.empty(), true, 0, 30, Optional.empty());
         PersistenceService<Object> service = new PersistenceService<>();

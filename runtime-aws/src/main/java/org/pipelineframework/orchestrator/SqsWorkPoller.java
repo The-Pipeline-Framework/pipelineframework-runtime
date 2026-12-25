@@ -16,6 +16,7 @@ import jakarta.enterprise.event.Observes;
 import jakarta.inject.Inject;
 
 import io.quarkus.runtime.StartupEvent;
+import org.eclipse.microprofile.config.inject.ConfigProperty;
 import org.jboss.logging.Logger;
 import org.pipelineframework.runtime.PipelineShutdownCoordinator;
 import software.amazon.awssdk.http.urlconnection.UrlConnectionHttpClient;
@@ -45,6 +46,10 @@ public class SqsWorkPoller {
     private static final int DELETE_MAX_ATTEMPTS = 3;
     private static final int VISIBILITY_EXTENSION_SECONDS = 30;
     private static final long VISIBILITY_EXTENSION_PERIOD_SECONDS = 20L;
+
+    @Inject
+    @ConfigProperty(name = "pipeline.host.read-only", defaultValue = "false")
+    boolean readOnlyHost;
 
     @Inject
     PipelineOrchestratorConfig orchestratorConfig;
@@ -247,7 +252,8 @@ public class SqsWorkPoller {
     }
 
     private boolean enabled() {
-        return orchestratorConfig != null
+        return !readOnlyHost
+            && orchestratorConfig != null
             && !orchestratorConfig.processLoopsDisabled()
             && orchestratorConfig.mode() == OrchestratorMode.QUEUE_ASYNC
             && "sqs".equalsIgnoreCase(orchestratorConfig.dispatcherProvider())

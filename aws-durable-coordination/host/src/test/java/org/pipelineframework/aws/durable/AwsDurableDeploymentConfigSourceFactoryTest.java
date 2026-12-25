@@ -2087,6 +2087,269 @@ class AwsDurableDeploymentConfigSourceFactoryTest {
         return json.toString();
     }
 
+    @Test
+    void readOnlyHostBootsWithZeroAwsCallsWhenNoBindingsOrAppParametersAreConfigured() {
+        var values = new HashMap<String, String>();
+        values.put("pipeline.host.read-only", "true");
+        values.put("tpf.aws.durable.pinned-rest-worker", "false");
+        values.put("pipeline.orchestrator.worker.rest.server-enabled", "false");
+        values.put("pipeline.orchestrator.mode", "QUEUE_ASYNC");
+
+        var secrets = new ArrayList<GetSecretValueRequest>();
+        var parameters = new ArrayList<GetParameterRequest>();
+        var config = buildSsm(values, secrets, parameters, this::validParameterResponse);
+
+        assertThat(secrets).isEmpty();
+        assertThat(parameters).isEmpty();
+        var runtime = config.getConfigMapping(PipelineOrchestratorConfig.class);
+        assertThat(runtime.processLoopsDisabled()).isTrue();
+        assertThat(runtime.workerRest().serverEnabled()).isFalse();
+        assertThat(config.getValue("quarkus.http.host", String.class)).isEqualTo("0.0.0.0");
+        assertThat(config.getOptionalValue("tpf.aws.durable.worker-signing-key", String.class)).isEmpty();
+    }
+
+    @Test
+    void readOnlyHostResolvesReadOnlyPostgresBindingAndAppParametersWithoutWorkerSigningKey() {
+        String roDbArn = "arn:aws:ssm:us-east-2:123456789012:parameter/tpf/deps/stack-a/env-a/query-db/app_query_ro/v1";
+        String appConfigArn = "arn:aws:ssm:us-east-2:123456789012:parameter/tpf/app-config/example/env-a/v1";
+        String appSecretsArn = "arn:aws:ssm:us-east-2:123456789012:parameter/tpf/app-secrets/example/env-a/v1";
+
+        String bindingsJson = "[{\"bindingId\":\"read.model\",\"category\":\"postgres\",\"credentialVersion\":1,"
+            + "\"endpointMode\":\"POOLED\",\"maxPoolSizePerWorker\":4,\"principalRole\":\"app_query_ro\","
+            + "\"slotName\":\"query-db\",\"ssmParameterArn\":\"" + roDbArn + "\","
+            + "\"ssmParameterVersion\":\"1\",\"tier\":\"MANAGED\"}]";
+        String digest = AwsDurableDeploymentConfigSourceFactory.sha256Digest(
+            bindingsJson.getBytes(StandardCharsets.UTF_8));
+
+        var values = new HashMap<String, String>();
+        values.put("pipeline.host.read-only", "true");
+        values.put("tpf.aws.durable.pinned-rest-worker", "false");
+        values.put("pipeline.orchestrator.worker.rest.server-enabled", "false");
+        values.put("tpf.dependency.bindings.json", bindingsJson);
+        values.put("tpf.dependency.bindings.digest", digest);
+        values.put("tpf.aws.durable.app-config-parameter-arn", appConfigArn);
+        values.put("tpf.aws.durable.app-config-parameter-version", "1");
+        values.put("tpf.aws.durable.app-secrets-parameter-arn", appSecretsArn);
+        values.put("tpf.aws.durable.app-secrets-parameter-version", "1");
+
+        var secrets = new ArrayList<GetSecretValueRequest>();
+        var parameters = new ArrayList<GetParameterRequest>();
+        var config = buildSsm(values, secrets, parameters, req -> {
+            if (req.name().equals(roDbArn + ":1")) {
+                return parameterResponse(roDbArn, 1L, ParameterType.SECURE_STRING,
+                    "{\"connectionUri\":\"postgresql://ro_user:ro_secret_pw@db.example.internal:5432/appdb?sslmode=require\","
+                        + "\"endpointMode\":\"POOLED\",\"maxPoolSize\":4}");
+            }
+            if (req.name().equals(appConfigArn + ":1")) {
+                return parameterResponse(appConfigArn, 1L, ParameterType.STRING,
+                    "{\"app.query.page-size\":\"50\"}");
+            }
+            if (req.name().equals(appSecretsArn + ":1")) {
+                return parameterResponse(appSecretsArn, 1L, ParameterType.SECURE_STRING,
+                    "{\"APP_READ_KEY\":\"ro-key-123\"}");
+            }
+            throw new AssertionError("Unexpected parameter read: " + req.name());
+        });
+
+        assertThat(secrets).isEmpty();
+        assertThat(parameters).containsExactly(
+            GetParameterRequest.builder().name(roDbArn + ":1").withDecryption(true).build(),
+            GetParameterRequest.builder().name(appConfigArn + ":1").withDecryption(false).build(),
+            GetParameterRequest.builder().name(appSecretsArn + ":1").withDecryption(true).build());
+        assertThat(config.getOptionalValue("tpf.aws.durable.worker-signing-key", String.class)).isEmpty();
+        assertThat(config.getValue("quarkus.datasource.db-kind", String.class)).isEqualTo("postgresql");
+        assertThat(config.getValue("quarkus.datasource.reactive.url", String.class))
+            .isEqualTo("postgresql://db.example.internal:5432/appdb?sslmode=require");
+        assertThat(config.getValue("quarkus.datasource.jdbc.url", String.class))
+            .isEqualTo("jdbc:postgresql://db.example.internal:5432/appdb?sslmode=require");
+        assertThat(config.getValue("quarkus.datasource.username", String.class)).isEqualTo("ro_user");
+        assertThat(config.getValue("quarkus.datasource.password", String.class)).isEqualTo("ro_secret_pw");
+        assertThat(config.getValue("quarkus.datasource.reactive.max-size", Integer.class)).isEqualTo(4);
+        assertThat(config.getValue("app.query.page-size", String.class)).isEqualTo("50");
+        assertThat(config.getValue("APP_READ_KEY", String.class)).isEqualTo("ro-key-123");
+        assertThat(config.getValue("quarkus.http.host", String.class)).isEqualTo("0.0.0.0");
+
+        // Enforce digest mismatch fail-closed before any AWS call.
+        var badDigest = new HashMap<>(values);
+        badDigest.put("tpf.dependency.bindings.digest", "sha256:" + "0".repeat(64));
+        assertNoProviderRead(badDigest);
+
+        // Enforce ARN collision between app-config and app-secrets before any AWS call.
+        var collidingArns = new HashMap<>(values);
+        collidingArns.put("tpf.aws.durable.app-secrets-parameter-arn", appConfigArn);
+        assertNoProviderRead(collidingArns);
+
+        // Enforce ARN collision between dependency binding and app-secrets before any AWS call.
+        var depCollision = new HashMap<>(values);
+        depCollision.put("tpf.aws.durable.app-secrets-parameter-arn", roDbArn);
+        assertNoProviderRead(depCollision);
+    }
+
+    @Test
+    void readOnlyHostPrefersQueryDefaultWhenMultiplePostgresBindingsExistAndSkipsAmbiguousDefault() {
+        String primaryArn = "arn:aws:ssm:us-east-2:123456789012:parameter/tpf/deps/stack-a/env-a/query-db/app_query_ro/v1";
+        String secondaryArn = "arn:aws:ssm:us-east-2:123456789012:parameter/tpf/deps/stack-a/env-a/analytics-db/app_query_ro/v1";
+
+        String withQueryDefault = "["
+            + "{\"bindingId\":\"query.default\",\"category\":\"postgres\",\"credentialVersion\":1,\"endpointMode\":\"POOLED\","
+            + "\"maxPoolSizePerWorker\":3,\"principalRole\":\"app_query_ro\",\"slotName\":\"query-db\","
+            + "\"ssmParameterArn\":\"" + primaryArn + "\",\"ssmParameterVersion\":\"1\",\"tier\":\"MANAGED\"},"
+            + "{\"bindingId\":\"analytics.ro\",\"category\":\"postgres\",\"credentialVersion\":1,\"endpointMode\":\"POOLED\","
+            + "\"maxPoolSizePerWorker\":2,\"principalRole\":\"app_query_ro\",\"slotName\":\"analytics-db\","
+            + "\"ssmParameterArn\":\"" + secondaryArn + "\",\"ssmParameterVersion\":\"1\",\"tier\":\"MANAGED\"}"
+            + "]";
+        var values = new HashMap<String, String>();
+        values.put("pipeline.host.read-only", "true");
+        values.put("tpf.dependency.bindings.json", withQueryDefault);
+        values.put("tpf.dependency.bindings.digest",
+            AwsDurableDeploymentConfigSourceFactory.sha256Digest(withQueryDefault.getBytes(StandardCharsets.UTF_8)));
+
+        var config = buildSsm(values, new ArrayList<>(), new ArrayList<>(), req -> {
+            if (req.name().equals(primaryArn + ":1")) {
+                return parameterResponse(primaryArn, 1L, ParameterType.SECURE_STRING,
+                    "{\"connectionUri\":\"postgresql://q_user:q_pass@query.example.internal:5432/querydb\"}");
+            }
+            if (req.name().equals(secondaryArn + ":1")) {
+                return parameterResponse(secondaryArn, 1L, ParameterType.SECURE_STRING,
+                    "{\"connectionUri\":\"postgresql://a_user:a_pass@analytics.example.internal:5432/analyticsdb\"}");
+            }
+            throw new AssertionError("Unexpected parameter read: " + req.name());
+        });
+        assertThat(config.getValue("quarkus.datasource.reactive.url", String.class))
+            .isEqualTo("postgresql://query.example.internal:5432/querydb");
+
+        String ambiguousBindings = "["
+            + "{\"bindingId\":\"first.ro\",\"category\":\"postgres\",\"credentialVersion\":1,\"endpointMode\":\"POOLED\","
+            + "\"maxPoolSizePerWorker\":3,\"principalRole\":\"app_query_ro\",\"slotName\":\"query-db\","
+            + "\"ssmParameterArn\":\"" + primaryArn + "\",\"ssmParameterVersion\":\"1\",\"tier\":\"MANAGED\"},"
+            + "{\"bindingId\":\"second.ro\",\"category\":\"postgres\",\"credentialVersion\":1,\"endpointMode\":\"POOLED\","
+            + "\"maxPoolSizePerWorker\":2,\"principalRole\":\"app_query_ro\",\"slotName\":\"analytics-db\","
+            + "\"ssmParameterArn\":\"" + secondaryArn + "\",\"ssmParameterVersion\":\"1\",\"tier\":\"MANAGED\"}"
+            + "]";
+        values.put("tpf.dependency.bindings.json", ambiguousBindings);
+        values.put("tpf.dependency.bindings.digest",
+            AwsDurableDeploymentConfigSourceFactory.sha256Digest(ambiguousBindings.getBytes(StandardCharsets.UTF_8)));
+        var ambiguousConfig = buildSsm(values, new ArrayList<>(), new ArrayList<>(), req -> {
+            if (req.name().equals(primaryArn + ":1")) {
+                return parameterResponse(primaryArn, 1L, ParameterType.SECURE_STRING,
+                    "{\"connectionUri\":\"postgresql://q_user:q_pass@query.example.internal:5432/querydb\"}");
+            }
+            if (req.name().equals(secondaryArn + ":1")) {
+                return parameterResponse(secondaryArn, 1L, ParameterType.SECURE_STRING,
+                    "{\"connectionUri\":\"postgresql://a_user:a_pass@analytics.example.internal:5432/analyticsdb\"}");
+            }
+            throw new AssertionError("Unexpected parameter read: " + req.name());
+        });
+        assertThat(ambiguousConfig.getOptionalValue("quarkus.datasource.reactive.url", String.class)).isEmpty();
+        assertThat(ambiguousConfig.getValue("tpf.dependency.bindings.first.ro.reactive-url", String.class))
+            .isEqualTo("postgresql://query.example.internal:5432/querydb");
+        assertThat(ambiguousConfig.getValue("tpf.dependency.bindings.second.ro.reactive-url", String.class))
+            .isEqualTo("postgresql://analytics.example.internal:5432/analyticsdb");
+    }
+
+    @org.junit.jupiter.params.ParameterizedTest
+    @org.junit.jupiter.params.provider.CsvSource({
+        "tpf.aws.durable.pinned-rest-worker, true",
+        "tpf.aws.durable.pinned-rest-worker, invalid",
+        "tpf.aws.durable.rest-lifecycle-only, true",
+        "tpf.aws.durable.transition-worker-only, true",
+        "tpf.aws.durable.http.enabled, true",
+        "pipeline.orchestrator.worker.rest.server-enabled, true",
+        "tpf.aws.durable.deployment-validation, validated",
+        "tpf.aws.durable.configuration, {}",
+        "tpf.aws.durable.shared-rest-coordination, true",
+        "tpf.aws.durable.transition-worker-placement, FUNCTION",
+        "tpf.aws.durable.http.coordinator-function-family, arn:aws:lambda:us-east-1:123456789012:function:coord",
+        "tpf.aws.durable.command-effect-table, effects_tbl",
+        "tpf.aws.durable.query-capture-table, captures_tbl",
+        "tpf.aws.durable.signing-source, SSM_STANDARD",
+        "tpf.aws.durable.resume-token-secret-arn, arn:aws:secretsmanager:us-east-1:123456789012:secret:r-123456",
+        "tpf.aws.durable.resume-token-secret-version, 01234567890123456789012345678901",
+        "tpf.aws.durable.resume-token-parameter-arn, arn:aws:ssm:us-east-1:123456789012:parameter/tpf/r",
+        "tpf.aws.durable.resume-token-parameter-version, 1",
+        "tpf.aws.durable.worker-secret-arn, arn:aws:secretsmanager:us-east-1:123456789012:secret:w-123456",
+        "tpf.aws.durable.worker-secret-version, 01234567890123456789012345678901",
+        "tpf.aws.durable.worker-parameter-arn, arn:aws:ssm:us-east-1:123456789012:parameter/tpf/w",
+        "tpf.aws.durable.worker-parameter-version, 7",
+        "pipeline.orchestrator.resume-token-secret, inline-secret",
+        "pipeline.orchestrator.worker.sqs.shared-secret, inline-secret",
+        "pipeline.orchestrator.worker.sqs.shared-secret-ref, env:SQS_SECRET",
+        "pipeline.orchestrator.worker.rest.shared-secret, inline-secret",
+        "pipeline.orchestrator.worker.rest.shared-secret-ref, env:REST_SECRET"
+    })
+    void readOnlyHostFailsClosedBeforeAnyAwsCallWhenCombinedWithDurableOrWorkerSettings(String key, String value) {
+        var values = new HashMap<String, String>();
+        values.put("pipeline.host.read-only", "true");
+        values.put(key, value);
+        assertNoProviderRead(values);
+    }
+
+    @Test
+    void readOnlyHostFalsePreservesExistingPinnedWorkerBehavior() {
+        var values = pinnedParameterWorkerValues();
+        values.put("pipeline.host.read-only", "false");
+        var parameters = new ArrayList<GetParameterRequest>();
+        var config = buildSsm(values, new ArrayList<>(), parameters, this::validParameterResponse);
+        assertThat(parameters).hasSize(1);
+        assertThat(config.getValue("tpf.aws.durable.worker-signing-key", String.class)).isEqualTo(SECRET);
+        assertThat(config.getValue("pipeline.host.read-only", String.class)).isEqualTo("false");
+    }
+
+    @Test
+    void readOnlyHostCaseInsensitiveAndInvalidBooleansFailClosedBeforeAwsCalls() {
+        var uppercaseConflict = pinnedParameterWorkerValues();
+        uppercaseConflict.put("pipeline.host.read-only", "TRUE");
+        assertNoProviderRead(uppercaseConflict);
+
+        var uppercaseFlagConflict = new HashMap<String, String>();
+        uppercaseFlagConflict.put("pipeline.host.read-only", "true");
+        uppercaseFlagConflict.put("tpf.aws.durable.pinned-rest-worker", "TRUE");
+        assertNoProviderRead(uppercaseFlagConflict);
+
+        for (String badBoolean : List.of("invalid", "1", "yes")) {
+            var badReadOnly = pinnedParameterWorkerValues();
+            badReadOnly.put("pipeline.host.read-only", badBoolean);
+            assertNoProviderRead(badReadOnly);
+
+            var badWorkerFlag = new HashMap<String, String>();
+            badWorkerFlag.put("pipeline.host.read-only", "true");
+            badWorkerFlag.put("tpf.aws.durable.pinned-rest-worker", badBoolean);
+            assertNoProviderRead(badWorkerFlag);
+        }
+
+        var uppercaseReadOnly = new HashMap<String, String>();
+        uppercaseReadOnly.put("pipeline.host.read-only", "TRUE");
+        uppercaseReadOnly.put("tpf.aws.durable.pinned-rest-worker", "FALSE");
+        var parameters = new ArrayList<GetParameterRequest>();
+        var config = buildSsm(uppercaseReadOnly, new ArrayList<>(), parameters, this::validParameterResponse);
+        assertThat(parameters).isEmpty();
+        assertThat(config.getValue("pipeline.host.read-only", String.class)).isEqualTo("true");
+        assertThat(config.getValue("pipeline.orchestrator.process-loops-disabled", String.class)).isEqualTo("true");
+    }
+
+    @Test
+    void appParameterBundlesRejectPipelineHostKeysAndPinnedWorkerPinsReadOnlyFalse() {
+        for (String reserved : List.of("pipeline.host.read-only", "PIPELINE_HOST_READ_ONLY", "pipeline.host.custom")) {
+            assertThat(AwsDurableDeploymentConfigSourceFactory.isReservedAppKey(reserved)).isTrue();
+            assertThatThrownBy(() -> AwsDurableDeploymentConfigSourceFactory.parseAppParameterBundle(
+                "{\"" + reserved + "\":\"true\"}", "app-config"))
+                .isInstanceOf(IllegalStateException.class)
+                .hasMessageContaining("invalid or reserved key");
+            assertThatThrownBy(() -> AwsDurableDeploymentConfigSourceFactory.parseAppParameterBundle(
+                "{\"" + reserved + "\":\"true\"}", "app-secrets"))
+                .isInstanceOf(IllegalStateException.class)
+                .hasMessageContaining("invalid or reserved key");
+        }
+
+        // Pinned worker explicitly pins pipeline.host.read-only=false at ordinal 500.
+        var values = pinnedParameterWorkerValues();
+        var parameters = new ArrayList<GetParameterRequest>();
+        var config = buildSsm(values, new ArrayList<>(), parameters, this::validParameterResponse);
+        assertThat(parameters).hasSize(1);
+        assertThat(config.getValue("pipeline.host.read-only", String.class)).isEqualTo("false");
+        assertThat(config.getConfigValue("pipeline.host.read-only").getConfigSourceOrdinal()).isEqualTo(500);
+    }
+
     private static String singleBindingEntry(String bindingId, String arn, int credVersion, int maxPool) {
         return "{\"bindingId\":\"" + bindingId + "\",\"category\":\"postgres\",\"credentialVersion\":" + credVersion
             + ",\"endpointMode\":\"POOLED\",\"maxPoolSizePerWorker\":" + maxPool

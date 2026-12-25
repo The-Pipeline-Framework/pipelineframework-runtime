@@ -83,6 +83,15 @@ public final class AwsDurableDeploymentConfigSourceFactory implements ConfigSour
 
     @Override
     public Iterable<ConfigSource> getConfigSources(ConfigSourceContext originalContext) {
+        if (AwsDurablePinnedWorkerConfigSourceFactory.isReadOnlyHost(originalContext)) {
+            if (spiManaged) {
+                // Handled once by AwsDurablePinnedWorkerConfigSourceFactory via runtime-aws SPI
+                // to avoid duplicate SSM reads when both artifacts are on the classpath.
+                return List.of();
+            }
+            return new AwsDurablePinnedWorkerConfigSourceFactory(secrets, parameters)
+                .readOnlyHostSettings(originalContext);
+        }
         if (value(originalContext, PREFIX + "transition-worker-only").filter("true"::equals).isPresent()) {
             validateTransitionWorkerOnly(originalContext);
             return List.of();
@@ -266,6 +275,12 @@ public final class AwsDurableDeploymentConfigSourceFactory implements ConfigSour
         }
         rejectTransitionWorkerSetting(context, DEPENDENCY_BINDINGS_JSON_PROPERTY);
         rejectTransitionWorkerSetting(context, DEPENDENCY_BINDINGS_DIGEST_PROPERTY);
+        if (value(context, AwsDurablePinnedWorkerConfigSourceFactory.READ_ONLY_HOST_PROPERTY)
+            .filter(v -> !v.isBlank() && !"false".equalsIgnoreCase(v.trim())).isPresent()) {
+            throw new IllegalArgumentException(
+                "Transition-only worker configuration forbids "
+                    + AwsDurablePinnedWorkerConfigSourceFactory.READ_ONLY_HOST_PROPERTY);
+        }
     }
 
     private void rejectTransitionWorkerSetting(ConfigSourceContext context, String name) {

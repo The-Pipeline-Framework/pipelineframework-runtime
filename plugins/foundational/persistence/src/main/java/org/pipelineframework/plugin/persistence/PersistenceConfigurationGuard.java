@@ -27,6 +27,7 @@ import jakarta.interceptor.Interceptor;
 
 import io.quarkus.arc.Unremovable;
 import io.quarkus.runtime.StartupEvent;
+import org.eclipse.microprofile.config.inject.ConfigProperty;
 import org.jboss.logging.Logger;
 import org.pipelineframework.config.ParallelismPolicy;
 import org.pipelineframework.config.PipelineConfig;
@@ -49,6 +50,10 @@ public class PersistenceConfigurationGuard {
     private static final Logger LOG = Logger.getLogger(PersistenceConfigurationGuard.class);
 
     @Inject
+    @ConfigProperty(name = "pipeline.host.read-only", defaultValue = "false")
+    boolean readOnlyHost;
+
+    @Inject
     PersistenceConfig config;
 
     @Inject
@@ -67,6 +72,9 @@ public class PersistenceConfigurationGuard {
      * @return immutable list of emitted advisory messages
      */
     List<String> validateAndAdvise() {
+        if (readOnlyHost) {
+            return List.of();
+        }
         if (config == null) {
             return List.of();
         }
