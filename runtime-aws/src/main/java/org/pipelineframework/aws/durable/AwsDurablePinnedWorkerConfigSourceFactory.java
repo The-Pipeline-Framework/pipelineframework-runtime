@@ -53,16 +53,37 @@ public final class AwsDurablePinnedWorkerConfigSourceFactory implements ConfigSo
     private static final int APP_CONFIG_SOURCE_ORDINAL = 270;
     private static final int MAX_APP_BUNDLE_ENTRIES = 64;
     private static final int MAX_DEPENDENCY_BINDINGS = 12;
+    private static final int MAX_IAM_MANAGED_POLICIES_PER_ROLE = 10;
+    private static final int MAX_RESOURCE_ARNS_PER_BINDING = 8;
     private static final int MAX_POOL_SIZE_PER_WORKER = 32;
     private static final int MAX_SSM_STANDARD_BYTES = 4096;
+    private static final String BINDING_MODE_SSM_SECRET_REF = "SSM_SECRET_REF";
+    private static final String BINDING_MODE_IAM_GRANT = "IAM_GRANT";
     private static final String APP_KEY_PATTERN = "^[A-Za-z][A-Za-z0-9._-]{0,127}$";
     private static final String DEPENDENCY_BINDING_ID_PATTERN = "^[A-Za-z0-9._-]{1,128}$";
     private static final String DEPENDENCY_SLOT_PATTERN = "^[a-z][a-z0-9-]{1,63}$";
     private static final String DEPENDENCY_CATEGORY_PATTERN = "^[A-Za-z0-9._-]{1,64}$";
     private static final String DEPENDENCY_ROLE_PATTERN = "^[a-z][a-z0-9_]{1,63}$";
+    private static final String AWS_REGION_PATTERN = "^[a-z]{2}-[a-z-]+-[0-9]+$";
+    private static final String IAM_POLICY_ARN_PATTERN =
+        "^arn:(aws|aws-us-gov|aws-cn):iam::[0-9]{12}:policy/tpf/deps/[A-Za-z0-9_-]+/[A-Za-z0-9._-]+/[a-z][a-z0-9-]+/[a-z][a-z0-9_]+(?:-[0-9a-f]{12})?$";
+    private static final String RESOURCE_ARN_PATTERN =
+        "^arn:(aws|aws-us-gov|aws-cn):[a-z0-9-]+:[a-z0-9-]*:[0-9]{12}:.+$";
+    private static final String DYNAMODB_TABLE_NAME_PATTERN = "^[A-Za-z0-9_.-]{3,255}$";
+    private static final String DYNAMODB_TABLE_PREFIX_PATTERN = "^[A-Za-z0-9._-]{1,64}$";
     private static final String SHA256_DIGEST_PATTERN = "^sha256:[0-9a-f]{64}$";
     private static final String HTTP_HEADER_NAME_PATTERN = "^[A-Za-z0-9-]{1,64}$";
     private static final String HTTP_AUTH_SCHEME_PATTERN = "^[A-Za-z0-9._-]{1,32}$";
+    private static final Set<String> FORBIDDEN_IAM_GRANT_FIELDS = Set.of(
+        "connectionuri", "password", "passwd", "apikey", "secretaccesskey",
+        "accesskeyid", "resttoken", "token", "secret", "privatekey", "credentials");
+    private static final List<java.util.regex.Pattern> IAM_GRANT_SECRET_PATTERNS = List.of(
+        java.util.regex.Pattern.compile("(?i)[a-z][a-z0-9+.-]*://[^/?#\\s\"'<>]*@"),
+        java.util.regex.Pattern.compile("(AKIA|ASIA|AGPA|AIDA|AROA|AIPA|ANPA|ANVA)[0-9A-Z]{8,}"),
+        java.util.regex.Pattern.compile("(?i)BEGIN\\s+[A-Z0-9 ]*PRIVATE\\s+KEY"),
+        java.util.regex.Pattern.compile("(?i)\\b(password|passwd|secret|client_secret|access_key|secret_access_key|api_key|apikey)\\s*[=:]"),
+        java.util.regex.Pattern.compile("(?i)\\b(Bearer|Basic)\\s+[A-Za-z0-9._~+/=-]{4,}"),
+        java.util.regex.Pattern.compile("\\b(napi_|tpf_tok_|sk_live_|sk_test_|whsec_|ghp_|github_pat_|xox[baprs]-|AIza)"));
     private static final Set<String> RESERVED_APP_PREFIXES = Set.of(
         "pipeline.orchestrator.", "tpf.aws.durable.", "tpf.dependency.",
         "quarkus.lambda.", "quarkus.http.", "aws.", "lambda.", "java.", "jdk.");
@@ -346,10 +367,14 @@ public final class AwsDurablePinnedWorkerConfigSourceFactory implements ConfigSo
         }
         var bindings = new java.util.ArrayList<ParsedDependencyBinding>(root.size());
         var seenBindingIds = new java.util.HashSet<String>(root.size() * 2);
+        var distinctIamPolicyArns = new java.util.HashSet<String>();
         for (JsonNode entry : root) {
             if (entry == null || !entry.isObject()) {
                 throw new IllegalArgumentException("Each dependency binding entry must be a JSON object");
             }
+            String bindingMode = entry.has("bindingMode")
+                ? requiredJsonText(entry, "bindingMode", "^(SSM_SECRET_REF|IAM_GRANT)$")
+                : BINDING_MODE_SSM_SECRET_REF;
             String bindingId = requiredJsonText(entry, "bindingId", DEPENDENCY_BINDING_ID_PATTERN);
             if (!seenBindingIds.add(bindingId)) {
                 throw new IllegalArgumentException("Duplicate dependency bindingId: " + bindingId);
@@ -358,9 +383,41 @@ public final class AwsDurablePinnedWorkerConfigSourceFactory implements ConfigSo
             String category = requiredJsonText(entry, "category", DEPENDENCY_CATEGORY_PATTERN);
             String tier = requiredJsonText(entry, "tier", "^(MANAGED|BYOD)$");
             String principalRole = requiredJsonText(entry, "principalRole", DEPENDENCY_ROLE_PATTERN);
+            int credentialVersion = requiredJsonInt(entry, "credentialVersion", 1, Integer.MAX_VALUE);
+
+            if (BINDING_MODE_IAM_GRANT.equals(bindingMode)) {
+                if (entry.has("ssmParameterArn") || entry.has("ssmParameterVersion")) {
+                    throw new IllegalArgumentException(
+                        "IAM_GRANT dependency binding must not specify ssmParameterArn or ssmParameterVersion");
+                }
+                assertNoCredentialsInIamGrantEntry(entry);
+                String iamPolicyArn = requiredJsonText(entry, "iamPolicyArn", IAM_POLICY_ARN_PATTERN);
+                validateIamPolicyArnScope(iamPolicyArn, slotName, principalRole);
+                distinctIamPolicyArns.add(iamPolicyArn);
+                if (distinctIamPolicyArns.size() > MAX_IAM_MANAGED_POLICIES_PER_ROLE) {
+                    throw new IllegalArgumentException(
+                        "Pinned dependency bindings exceed maximum of "
+                            + MAX_IAM_MANAGED_POLICIES_PER_ROLE + " distinct IAM managed policies");
+                }
+                String region = requiredJsonText(entry, "region", AWS_REGION_PATTERN);
+                List<String> resourceArns = requiredResourceArns(entry);
+                String tableName = "dynamodb".equals(category)
+                    ? requiredJsonText(entry, "tableName", DYNAMODB_TABLE_NAME_PATTERN)
+                    : optionalJsonMatchingText(entry, "tableName", DYNAMODB_TABLE_NAME_PATTERN);
+                String tablePrefix = optionalJsonMatchingText(entry, "tablePrefix", DYNAMODB_TABLE_PREFIX_PATTERN);
+                bindings.add(new ParsedDependencyBinding(
+                    bindingId, BINDING_MODE_IAM_GRANT, slotName, category, tier, principalRole,
+                    null, credentialVersion, null, 0,
+                    iamPolicyArn, region, resourceArns, tableName, tablePrefix));
+                continue;
+            }
+
+            if (entry.has("iamPolicyArn")) {
+                throw new IllegalArgumentException(
+                    "SSM_SECRET_REF dependency binding must not specify iamPolicyArn");
+            }
             String ssmArn = requiredJsonText(entry, "ssmParameterArn", "^arn:.+$");
             String ssmVersion = requiredJsonText(entry, "ssmParameterVersion", "^[1-9][0-9]*$");
-            int credentialVersion = requiredJsonInt(entry, "credentialVersion", 1, Integer.MAX_VALUE);
             String endpointMode = requiredJsonText(entry, "endpointMode", "^(POOLED|DIRECT)$");
             int maxPoolSizePerWorker = requiredJsonInt(entry, "maxPoolSizePerWorker", 1, MAX_POOL_SIZE_PER_WORKER);
 
@@ -377,8 +434,9 @@ public final class AwsDurablePinnedWorkerConfigSourceFactory implements ConfigSo
                 throw new IllegalArgumentException("Dependency binding parameter must be distinct from worker and app parameters");
             }
             bindings.add(new ParsedDependencyBinding(
-                bindingId, slotName, category, tier, principalRole, param,
-                credentialVersion, endpointMode, maxPoolSizePerWorker));
+                bindingId, BINDING_MODE_SSM_SECRET_REF, slotName, category, tier, principalRole, param,
+                credentialVersion, endpointMode, maxPoolSizePerWorker,
+                null, null, List.of(), null, null));
         }
         return List.copyOf(bindings);
     }
@@ -403,6 +461,9 @@ public final class AwsDurablePinnedWorkerConfigSourceFactory implements ConfigSo
     private Map<String, String> resolveDependencyBindings(List<ParsedDependencyBinding> bindings) {
         var resolvedPayloadsByParamKey = new java.util.LinkedHashMap<String, DependencyCredentialPayload>();
         for (ParsedDependencyBinding binding : bindings) {
+            if (!BINDING_MODE_SSM_SECRET_REF.equals(binding.bindingMode())) {
+                continue;
+            }
             String key = binding.parameter().arn() + ":" + binding.parameter().version();
             if (!resolvedPayloadsByParamKey.containsKey(key)) {
                 String rawSecret = resolveDependencyParameter(binding.parameter());
@@ -414,7 +475,21 @@ public final class AwsDurablePinnedWorkerConfigSourceFactory implements ConfigSo
             slotRoleCounts.merge(binding.slotName() + "." + binding.principalRole(), 1, Integer::sum);
         }
         var properties = new java.util.LinkedHashMap<String, String>();
+        var dynamoIamBindings = new java.util.ArrayList<ParsedDependencyBinding>();
         for (ParsedDependencyBinding binding : bindings) {
+            String bindingPrefix = DEPENDENCY_PREFIX + "bindings." + binding.bindingId() + ".";
+            String slotRoleKey = binding.slotName() + "." + binding.principalRole();
+            if (BINDING_MODE_IAM_GRANT.equals(binding.bindingMode())) {
+                putIamGrantProperties(properties, bindingPrefix, binding);
+                if (slotRoleCounts.getOrDefault(slotRoleKey, 0) == 1) {
+                    String slotPrefix = DEPENDENCY_PREFIX + "slots." + slotRoleKey + ".";
+                    putIamGrantProperties(properties, slotPrefix, binding);
+                }
+                if ("dynamodb".equals(binding.category())) {
+                    dynamoIamBindings.add(binding);
+                }
+                continue;
+            }
             String key = binding.parameter().arn() + ":" + binding.parameter().version();
             DependencyCredentialPayload payload = resolvedPayloadsByParamKey.get(key);
             if (payload.endpointMode() != null && !payload.endpointMode().equals(binding.endpointMode())) {
@@ -445,12 +520,10 @@ public final class AwsDurablePinnedWorkerConfigSourceFactory implements ConfigSo
                     "Pinned dependency credential payload requires connectionUri or both baseUrl and apiKey");
             }
 
-            String bindingPrefix = DEPENDENCY_PREFIX + "bindings." + binding.bindingId() + ".";
             putDependencyProperties(
                 properties, bindingPrefix, binding, payload, effectiveMaxPool,
                 pgParts, redisParts, objectParts, httpApiKeyParts);
 
-            String slotRoleKey = binding.slotName() + "." + binding.principalRole();
             if (slotRoleCounts.getOrDefault(slotRoleKey, 0) == 1) {
                 String slotPrefix = DEPENDENCY_PREFIX + "slots." + slotRoleKey + ".";
                 putDependencyProperties(
@@ -477,7 +550,70 @@ public final class AwsDurablePinnedWorkerConfigSourceFactory implements ConfigSo
                 properties.put("quarkus.redis.max-pool-size", Integer.toString(effectiveMaxPool));
             }
         }
+        hydrateDynamoDbIamGrantProperties(properties, dynamoIamBindings);
         return Map.copyOf(properties);
+    }
+
+    private static void putIamGrantProperties(
+        Map<String, String> target,
+        String prefix,
+        ParsedDependencyBinding binding) {
+        target.put(prefix + "binding-mode", BINDING_MODE_IAM_GRANT);
+        target.put(prefix + "slot", binding.slotName());
+        target.put(prefix + "category", binding.category());
+        target.put(prefix + "tier", binding.tier());
+        target.put(prefix + "role", binding.principalRole());
+        target.put(prefix + "credential-version", Integer.toString(binding.credentialVersion()));
+        target.put(prefix + "region", binding.region());
+        target.put(prefix + "iam-policy-arn", binding.iamPolicyArn());
+        target.put(prefix + "resource-arns", String.join(",", binding.resourceArns()));
+        if (binding.tableName() != null) {
+            target.put(prefix + "table", binding.tableName());
+        }
+        if (binding.tablePrefix() != null) {
+            target.put(prefix + "table-prefix", binding.tablePrefix());
+        }
+    }
+
+    private static void hydrateDynamoDbIamGrantProperties(
+        Map<String, String> properties,
+        List<ParsedDependencyBinding> dynamoIamBindings) {
+        if (dynamoIamBindings.isEmpty()) {
+            return;
+        }
+        ParsedDependencyBinding defaultBinding = null;
+        for (ParsedDependencyBinding binding : dynamoIamBindings) {
+            if ("persistence.default".equals(binding.bindingId())) {
+                defaultBinding = binding;
+                break;
+            }
+        }
+        if (defaultBinding != null) {
+            properties.put("persistence.dynamodb.table", defaultBinding.tableName());
+            if (defaultBinding.tablePrefix() != null) {
+                properties.put("persistence.dynamodb.table-prefix", defaultBinding.tablePrefix());
+            }
+            properties.put("quarkus.dynamodb.aws.region", defaultBinding.region());
+            return;
+        }
+        var distinctTables = new java.util.HashSet<String>();
+        var distinctPrefixes = new java.util.HashSet<Optional<String>>();
+        var distinctRegions = new java.util.HashSet<String>();
+        for (ParsedDependencyBinding binding : dynamoIamBindings) {
+            distinctTables.add(binding.tableName());
+            distinctPrefixes.add(Optional.ofNullable(binding.tablePrefix()));
+            distinctRegions.add(binding.region());
+        }
+        if (distinctTables.size() == 1) {
+            properties.put("persistence.dynamodb.table", dynamoIamBindings.getFirst().tableName());
+            if (distinctPrefixes.size() == 1) {
+                distinctPrefixes.iterator().next().ifPresent(prefix ->
+                    properties.put("persistence.dynamodb.table-prefix", prefix));
+            }
+        }
+        if (distinctRegions.size() == 1) {
+            properties.put("quarkus.dynamodb.aws.region", dynamoIamBindings.getFirst().region());
+        }
     }
 
     private static void putDependencyProperties(
@@ -958,10 +1094,119 @@ public final class AwsDurablePinnedWorkerConfigSourceFactory implements ConfigSo
         return encoded.toString();
     }
 
+    private static void validateIamPolicyArnScope(String iamPolicyArn, String slotName, String principalRole) {
+        if (iamPolicyArn.contains("..")) {
+            throw new IllegalArgumentException("IAM_GRANT iamPolicyArn must not contain path traversal");
+        }
+        String[] segments = iamPolicyArn.split("/");
+        if (segments.length != 7 || !slotName.equals(segments[5])) {
+            throw new IllegalArgumentException(
+                "IAM_GRANT iamPolicyArn must match /tpf/deps/<stack>/<env>/<slotName>/<principalRole>[-<12hex>]");
+        }
+        String roleSegment = segments[6];
+        boolean exactRole = principalRole.equals(roleSegment);
+        boolean hashedRole = roleSegment.startsWith(principalRole + "-")
+            && roleSegment.substring(principalRole.length() + 1).matches("^[0-9a-f]{12}$");
+        if (!exactRole && !hashedRole) {
+            throw new IllegalArgumentException(
+                "IAM_GRANT iamPolicyArn must match /tpf/deps/<stack>/<env>/<slotName>/<principalRole>[-<12hex>]");
+        }
+    }
+
+    private static List<String> requiredResourceArns(JsonNode entry) {
+        JsonNode array = entry.get("resourceArns");
+        if (array == null || !array.isArray() || array.isEmpty() || array.size() > MAX_RESOURCE_ARNS_PER_BINDING) {
+            throw new IllegalArgumentException(
+                "IAM_GRANT resourceArns must be a JSON array of 1 to " + MAX_RESOURCE_ARNS_PER_BINDING + " ARNs");
+        }
+        var arns = new java.util.ArrayList<String>(array.size());
+        for (JsonNode item : array) {
+            if (item == null || !item.isString()) {
+                throw new IllegalArgumentException("IAM_GRANT resourceArns entries must be strings");
+            }
+            String arn = item.stringValue();
+            if (containsControlChars(arn) || arn.contains("..") || !arn.matches(RESOURCE_ARN_PATTERN)) {
+                throw new IllegalArgumentException("IAM_GRANT resourceArns entry is not a valid AWS resource ARN");
+            }
+            int resourceStart = nthColon(arn, 5);
+            String resource = resourceStart >= 0 ? arn.substring(resourceStart + 1) : "";
+            if (resource.isBlank() || resource.matches("^[*:/\\s]+$")) {
+                throw new IllegalArgumentException("IAM_GRANT resourceArns entry must not be wildcard-only");
+            }
+            arns.add(arn);
+        }
+        return List.copyOf(arns);
+    }
+
+    private static int nthColon(String value, int n) {
+        int seen = 0;
+        for (int i = 0; i < value.length(); i++) {
+            if (value.charAt(i) == ':' && ++seen == n) {
+                return i;
+            }
+        }
+        return -1;
+    }
+
+    private static boolean containsControlChars(String value) {
+        for (int i = 0; i < value.length(); i++) {
+            char ch = value.charAt(i);
+            if (ch < 0x20 || ch == 0x7F) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    private static void assertNoCredentialsInIamGrantEntry(JsonNode node) {
+        if (node == null) {
+            return;
+        }
+        if (node.isObject()) {
+            for (var prop : node.properties()) {
+                String key = prop.getKey();
+                if (key != null) {
+                    if (FORBIDDEN_IAM_GRANT_FIELDS.contains(key.toLowerCase(java.util.Locale.ROOT))) {
+                        throw new IllegalArgumentException(
+                            "IAM_GRANT dependency binding must not contain credential field");
+                    }
+                    assertNoCredentialPattern(key);
+                }
+                assertNoCredentialsInIamGrantEntry(prop.getValue());
+            }
+        } else if (node.isArray()) {
+            for (JsonNode child : node) {
+                assertNoCredentialsInIamGrantEntry(child);
+            }
+        } else if (node.isString()) {
+            assertNoCredentialPattern(node.stringValue());
+        }
+    }
+
+    private static void assertNoCredentialPattern(String value) {
+        for (var pattern : IAM_GRANT_SECRET_PATTERNS) {
+            if (pattern.matcher(value).find()) {
+                throw new IllegalArgumentException(
+                    "IAM_GRANT dependency binding must not contain credentials or secret tokens");
+            }
+        }
+    }
+
     private static String requiredJsonText(JsonNode node, String field, String regex) {
         JsonNode child = node.get(field);
         if (child == null || !child.isString() || !child.stringValue().matches(regex)) {
             throw new IllegalArgumentException("Invalid or missing dependency binding field: " + field);
+        }
+        return child.stringValue();
+    }
+
+    private static String optionalJsonMatchingText(JsonNode node, String field, String regex) {
+        JsonNode child = node.get(field);
+        if (child == null || child.isNull()) {
+            return null;
+        }
+        if (!child.isString() || !child.stringValue().matches(regex)) {
+            throw new IllegalArgumentException("Invalid dependency binding field: " + field);
         }
         return child.stringValue();
     }
@@ -1016,6 +1261,7 @@ public final class AwsDurablePinnedWorkerConfigSourceFactory implements ConfigSo
 
     public record ParsedDependencyBinding(
         String bindingId,
+        String bindingMode,
         String slotName,
         String category,
         String tier,
@@ -1023,7 +1269,16 @@ public final class AwsDurablePinnedWorkerConfigSourceFactory implements ConfigSo
         PinnedParameter parameter,
         int credentialVersion,
         String endpointMode,
-        int maxPoolSizePerWorker) {}
+        int maxPoolSizePerWorker,
+        String iamPolicyArn,
+        String region,
+        List<String> resourceArns,
+        String tableName,
+        String tablePrefix) {
+        public ParsedDependencyBinding {
+            resourceArns = resourceArns == null ? List.of() : List.copyOf(resourceArns);
+        }
+    }
 
     public record DependencyCredentialPayload(
         String connectionUri,

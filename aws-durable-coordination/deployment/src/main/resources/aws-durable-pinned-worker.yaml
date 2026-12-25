@@ -26,6 +26,7 @@ Parameters:
   DependencyBindingsJson: {Type: String, Default: ''}
   DependencyBindingsDigest: {Type: String, Default: ''}
   DependencyParameterArnsCsv: {Type: String, Default: ''}
+  DependencyManagedPolicyArnsCsv: {Type: String, Default: ''}
   WorkerRuntime: {Type: String, Default: java21, AllowedValues: [java21, java25]}
   WorkerArchitecture: {Type: String, Default: arm64, AllowedValues: [arm64, x86_64]}
   WorkerMemorySize: {Type: Number, Default: 1024, MinValue: 128, MaxValue: 10240}
@@ -64,21 +65,29 @@ Rules:
   CompleteDependencyBindingsSource:
     Assertions:
       - Assert: !Or
-          - !And [!Equals [!Ref DependencyBindingsJson, ''], !Equals [!Ref DependencyBindingsDigest, ''], !Equals [!Ref DependencyParameterArnsCsv, '']]
+          - !And
+              - !Equals [!Ref DependencyBindingsJson, '']
+              - !Equals [!Ref DependencyBindingsDigest, '']
+              - !Equals [!Ref DependencyParameterArnsCsv, '']
+              - !Equals [!Ref DependencyManagedPolicyArnsCsv, '']
           - !And
               - !Not [!Equals [!Ref DependencyBindingsJson, '']]
               - !Not [!Equals [!Ref DependencyBindingsDigest, '']]
-              - !Not [!Equals [!Ref DependencyParameterArnsCsv, '']]
-        AssertDescription: Supply DependencyBindingsJson, DependencyBindingsDigest, and DependencyParameterArnsCsv together, or omit all three
+              - !Or
+                  - !Not [!Equals [!Ref DependencyParameterArnsCsv, '']]
+                  - !Not [!Equals [!Ref DependencyManagedPolicyArnsCsv, '']]
+        AssertDescription: Supply DependencyBindingsJson, DependencyBindingsDigest, and at least one of DependencyParameterArnsCsv or DependencyManagedPolicyArnsCsv together, or omit all four
 Conditions:
   WorkerUsesParameter: !Not [!Equals [!Ref WorkerParameterArn, '']]
   HasAppConfigParameter: !Not [!Equals [!Ref AppConfigParameterArn, '']]
   HasAppSecretsParameter: !Not [!Equals [!Ref AppSecretsParameterArn, '']]
-  HasDependencyBindings: !Not [!Equals [!Ref DependencyParameterArnsCsv, '']]
+  HasDependencyBindings: !Not [!Equals [!Ref DependencyBindingsJson, '']]
+  HasDependencyParameters: !Not [!Equals [!Ref DependencyParameterArnsCsv, '']]
+  HasDependencyManagedPolicies: !Not [!Equals [!Ref DependencyManagedPolicyArnsCsv, '']]
   HasAppRuntimeParameters: !Or
     - !Condition HasAppConfigParameter
     - !Condition HasAppSecretsParameter
-    - !Condition HasDependencyBindings
+    - !Condition HasDependencyParameters
 Resources:
   WorkerLogs:
     Type: AWS::Logs::LogGroup
@@ -94,6 +103,10 @@ Resources:
           - Effect: Allow
             Principal: {Service: lambda.amazonaws.com}
             Action: sts:AssumeRole
+      ManagedPolicyArns: !If
+        - HasDependencyManagedPolicies
+        - !Split [',', !Ref DependencyManagedPolicyArnsCsv]
+        - !Ref 'AWS::NoValue'
       Policies:
         - PolicyName: worker-attachment
           PolicyDocument:
@@ -134,7 +147,7 @@ Resources:
                   - {Effect: Allow, Action: 'ssm:GetParameter', Resource: !Ref AppSecretsParameterArn}
                   - !Ref 'AWS::NoValue'
                 - !If
-                  - HasDependencyBindings
+                  - HasDependencyParameters
                   - {Effect: Allow, Action: 'ssm:GetParameter', Resource: !Split [',', !Ref DependencyParameterArnsCsv]}
                   - !Ref 'AWS::NoValue'
           - !Ref 'AWS::NoValue'

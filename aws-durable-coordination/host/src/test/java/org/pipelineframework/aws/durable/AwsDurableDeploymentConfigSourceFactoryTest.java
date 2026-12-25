@@ -1714,6 +1714,379 @@ class AwsDurableDeploymentConfigSourceFactoryTest {
         }
     }
 
+    @Test
+    void pinnedWorkerHydratesIamGrantDynamoDbWithoutReadingDependencySsmAndBeatsAppConfig() {
+        String policyArn = "arn:aws:iam::123456789012:policy/tpf/deps/stack-a/env_prod/orders-db/persistence_runtime-0123456789ab";
+        String tableArn = "arn:aws:dynamodb:us-east-2:123456789012:table/tpf-dep-stack-a-env_prod-orders-db";
+        String indexArn = tableArn + "/index/*";
+        String appConfigArn = "arn:aws:ssm:us-east-2:123456789012:parameter/tpf/app-config/stack-a/env_prod/v1";
+
+        String bindingsJson = "["
+            + "{\"bindingId\":\"persistence.default\",\"bindingMode\":\"IAM_GRANT\",\"category\":\"dynamodb\","
+            + "\"credentialVersion\":1,\"iamPolicyArn\":\"" + policyArn + "\","
+            + "\"principalRole\":\"persistence_runtime\",\"region\":\"us-east-2\","
+            + "\"resourceArns\":[\"" + tableArn + "\",\"" + indexArn + "\"],"
+            + "\"slotName\":\"orders-db\",\"tableName\":\"tpf-dep-stack-a-env_prod-orders-db\","
+            + "\"tablePrefix\":\"prod-\",\"tier\":\"MANAGED\"}"
+            + "]";
+        String digest = AwsDurableDeploymentConfigSourceFactory.sha256Digest(bindingsJson.getBytes(StandardCharsets.UTF_8));
+
+        var values = pinnedParameterWorkerValues();
+        values.put("tpf.aws.durable.app-config-parameter-arn", appConfigArn);
+        values.put("tpf.aws.durable.app-config-parameter-version", "1");
+        values.put("tpf.dependency.bindings.json", bindingsJson);
+        values.put("tpf.dependency.bindings.digest", digest);
+
+        var requests = new ArrayList<GetParameterRequest>();
+        var config = buildSsm(values, new ArrayList<>(), requests, req -> {
+            if (req.name().equals(appConfigArn + ":1")) {
+                return parameterResponse(appConfigArn, 1L, ParameterType.STRING,
+                    "{\"persistence.dynamodb.table\":\"spoofed-table\",\"quarkus.dynamodb.aws.region\":\"eu-west-1\"}");
+            }
+            return validParameterResponse(req);
+        });
+
+        // Strictly 2 SSM calls: worker signing key + app config. ZERO dependency SSM reads!
+        assertThat(requests).containsExactly(
+            GetParameterRequest.builder().name(values.get("tpf.aws.durable.worker-parameter-arn") + ":7").withDecryption(true).build(),
+            GetParameterRequest.builder().name(appConfigArn + ":1").withDecryption(false).build());
+
+        assertThat(config.getValue("persistence.dynamodb.table", String.class))
+            .isEqualTo("tpf-dep-stack-a-env_prod-orders-db");
+        assertThat(config.getValue("persistence.dynamodb.table-prefix", String.class))
+            .isEqualTo("prod-");
+        assertThat(config.getValue("quarkus.dynamodb.aws.region", String.class))
+            .isEqualTo("us-east-2");
+        assertThat(config.getValue("tpf.dependency.bindings.persistence.default.binding-mode", String.class))
+            .isEqualTo("IAM_GRANT");
+        assertThat(config.getValue("tpf.dependency.bindings.persistence.default.slot", String.class))
+            .isEqualTo("orders-db");
+        assertThat(config.getValue("tpf.dependency.bindings.persistence.default.category", String.class))
+            .isEqualTo("dynamodb");
+        assertThat(config.getValue("tpf.dependency.bindings.persistence.default.tier", String.class))
+            .isEqualTo("MANAGED");
+        assertThat(config.getValue("tpf.dependency.bindings.persistence.default.role", String.class))
+            .isEqualTo("persistence_runtime");
+        assertThat(config.getValue("tpf.dependency.bindings.persistence.default.credential-version", String.class))
+            .isEqualTo("1");
+        assertThat(config.getValue("tpf.dependency.bindings.persistence.default.region", String.class))
+            .isEqualTo("us-east-2");
+        assertThat(config.getValue("tpf.dependency.bindings.persistence.default.iam-policy-arn", String.class))
+            .isEqualTo(policyArn);
+        assertThat(config.getValue("tpf.dependency.bindings.persistence.default.resource-arns", String.class))
+            .isEqualTo(tableArn + "," + indexArn);
+        assertThat(config.getValue("tpf.dependency.bindings.persistence.default.table", String.class))
+            .isEqualTo("tpf-dep-stack-a-env_prod-orders-db");
+        assertThat(config.getValue("tpf.dependency.bindings.persistence.default.table-prefix", String.class))
+            .isEqualTo("prod-");
+        assertThat(config.getValue("tpf.dependency.slots.orders-db.persistence_runtime.table", String.class))
+            .isEqualTo("tpf-dep-stack-a-env_prod-orders-db");
+        assertThat(config.getValue("tpf.dependency.slots.orders-db.persistence_runtime.binding-mode", String.class))
+            .isEqualTo("IAM_GRANT");
+    }
+
+    @Test
+    void pinnedWorkerHandlesSharedAndDistinctDynamoDbTablesAndMixedSsmWithIamGrant() {
+        String rwPolicy = "arn:aws:iam::123456789012:policy/tpf/deps/stack-a/env_prod/orders-db/persistence_runtime";
+        String roPolicy = "arn:aws:iam::123456789012:policy/tpf/deps/stack-a/env_prod/orders-db/app_query_ro-abcdef012345";
+        String tableA = "arn:aws:dynamodb:us-east-2:123456789012:table/orders-shared";
+        String tableB = "arn:aws:dynamodb:us-east-2:123456789012:table/audit-separate";
+        String roPolicyB = "arn:aws:iam::123456789012:policy/tpf/deps/stack-a/env_prod/audit-db/app_query_ro";
+
+        // 1. Two roles sharing one table without persistence.default -> hydrates table, prefix, and region
+        String sharedTableJson = "["
+            + iamGrantEntry("orders.writer", "orders-db", "dynamodb", "persistence_runtime", rwPolicy, "us-east-2",
+                List.of(tableA), "orders-shared", "p-")
+            + ","
+            + iamGrantEntry("orders.reader", "orders-db", "dynamodb", "app_query_ro", roPolicy, "us-east-2",
+                List.of(tableA, tableA + "/index/*"), "orders-shared", "p-")
+            + "]";
+        var sharedValues = pinnedParameterWorkerValues();
+        sharedValues.put("tpf.dependency.bindings.json", sharedTableJson);
+        sharedValues.put("tpf.dependency.bindings.digest",
+            AwsDurableDeploymentConfigSourceFactory.sha256Digest(sharedTableJson.getBytes(StandardCharsets.UTF_8)));
+        var sharedRequests = new ArrayList<GetParameterRequest>();
+        var sharedCfg = buildSsm(sharedValues, new ArrayList<>(), sharedRequests, this::validParameterResponse);
+        assertThat(sharedRequests).hasSize(1);
+        assertThat(sharedCfg.getValue("persistence.dynamodb.table", String.class)).isEqualTo("orders-shared");
+        assertThat(sharedCfg.getValue("persistence.dynamodb.table-prefix", String.class)).isEqualTo("p-");
+        assertThat(sharedCfg.getValue("quarkus.dynamodb.aws.region", String.class)).isEqualTo("us-east-2");
+        assertThat(sharedCfg.getValue("tpf.dependency.slots.orders-db.persistence_runtime.table", String.class))
+            .isEqualTo("orders-shared");
+        assertThat(sharedCfg.getValue("tpf.dependency.slots.orders-db.app_query_ro.table", String.class))
+            .isEqualTo("orders-shared");
+
+        // 2. Two roles sharing one table with inconsistent prefixes -> hydrates table & region, omits table-prefix
+        String inconsistentPrefixJson = "["
+            + iamGrantEntry("orders.writer", "orders-db", "dynamodb", "persistence_runtime", rwPolicy, "us-east-2",
+                List.of(tableA), "orders-shared", "p-")
+            + ","
+            + iamGrantEntry("orders.reader", "orders-db", "dynamodb", "app_query_ro", roPolicy, "us-east-2",
+                List.of(tableA), "orders-shared", null)
+            + "]";
+        var inconsistentValues = pinnedParameterWorkerValues();
+        inconsistentValues.put("tpf.dependency.bindings.json", inconsistentPrefixJson);
+        inconsistentValues.put("tpf.dependency.bindings.digest",
+            AwsDurableDeploymentConfigSourceFactory.sha256Digest(inconsistentPrefixJson.getBytes(StandardCharsets.UTF_8)));
+        var inconsistentCfg = buildSsm(inconsistentValues, new ArrayList<>(), new ArrayList<>(), this::validParameterResponse);
+        assertThat(inconsistentCfg.getValue("persistence.dynamodb.table", String.class)).isEqualTo("orders-shared");
+        assertThat(inconsistentCfg.getOptionalValue("persistence.dynamodb.table-prefix", String.class)).isEmpty();
+        assertThat(inconsistentCfg.getValue("quarkus.dynamodb.aws.region", String.class)).isEqualTo("us-east-2");
+
+        // 3. Multiple different tables without persistence.default -> leaves persistence.dynamodb.table unset, keeps region when shared
+        String distinctTablesJson = "["
+            + iamGrantEntry("orders.writer", "orders-db", "dynamodb", "persistence_runtime", rwPolicy, "us-east-2",
+                List.of(tableA), "orders-shared", null)
+            + ","
+            + iamGrantEntry("audit.reader", "audit-db", "dynamodb", "app_query_ro", roPolicyB, "us-east-2",
+                List.of(tableB), "audit-separate", null)
+            + "]";
+        var distinctValues = pinnedParameterWorkerValues();
+        distinctValues.put("tpf.dependency.bindings.json", distinctTablesJson);
+        distinctValues.put("tpf.dependency.bindings.digest",
+            AwsDurableDeploymentConfigSourceFactory.sha256Digest(distinctTablesJson.getBytes(StandardCharsets.UTF_8)));
+        var distinctCfg = buildSsm(distinctValues, new ArrayList<>(), new ArrayList<>(), this::validParameterResponse);
+        assertThat(distinctCfg.getOptionalValue("persistence.dynamodb.table", String.class)).isEmpty();
+        assertThat(distinctCfg.getValue("quarkus.dynamodb.aws.region", String.class)).isEqualTo("us-east-2");
+        assertThat(distinctCfg.getValue("tpf.dependency.bindings.orders.writer.table", String.class)).isEqualTo("orders-shared");
+        assertThat(distinctCfg.getValue("tpf.dependency.bindings.audit.reader.table", String.class)).isEqualTo("audit-separate");
+
+        // 4. Different regions without persistence.default -> omits quarkus.dynamodb.aws.region
+        String westTable = "arn:aws:dynamodb:us-west-2:123456789012:table/audit-separate";
+        String distinctRegionJson = "["
+            + iamGrantEntry("orders.writer", "orders-db", "dynamodb", "persistence_runtime", rwPolicy, "us-east-2",
+                List.of(tableA), "orders-shared", null)
+            + ","
+            + iamGrantEntry("audit.reader", "audit-db", "dynamodb", "app_query_ro", roPolicyB, "us-west-2",
+                List.of(westTable), "audit-separate", null)
+            + "]";
+        var distinctRegionValues = pinnedParameterWorkerValues();
+        distinctRegionValues.put("tpf.dependency.bindings.json", distinctRegionJson);
+        distinctRegionValues.put("tpf.dependency.bindings.digest",
+            AwsDurableDeploymentConfigSourceFactory.sha256Digest(distinctRegionJson.getBytes(StandardCharsets.UTF_8)));
+        var distinctRegionCfg = buildSsm(distinctRegionValues, new ArrayList<>(), new ArrayList<>(), this::validParameterResponse);
+        assertThat(distinctRegionCfg.getOptionalValue("persistence.dynamodb.table", String.class)).isEmpty();
+        assertThat(distinctRegionCfg.getOptionalValue("quarkus.dynamodb.aws.region", String.class)).isEmpty();
+
+        // 5. Mixed SSM_SECRET_REF (explicit bindingMode) + IAM_GRANT: only SSM binding hits ssm:GetParameter!
+        String cacheArn = "arn:aws:ssm:us-east-2:123456789012:parameter/tpf/deps/stack-a/env_prod/app-cache/app_cache_rw/v1";
+        String mixedJson = "["
+            + "{\"bindingId\":\"cache.default\",\"bindingMode\":\"SSM_SECRET_REF\",\"category\":\"cache.redis\","
+            + "\"credentialVersion\":1,\"endpointMode\":\"POOLED\",\"maxPoolSizePerWorker\":2,"
+            + "\"principalRole\":\"app_cache_rw\",\"slotName\":\"app-cache\","
+            + "\"ssmParameterArn\":\"" + cacheArn + "\",\"ssmParameterVersion\":\"1\",\"tier\":\"MANAGED\"},"
+            + iamGrantEntry("persistence.default", "orders-db", "dynamodb", "persistence_runtime", rwPolicy, "us-east-2",
+                List.of(tableA), "orders-shared", null)
+            + "]";
+        var mixedValues = pinnedParameterWorkerValues();
+        mixedValues.put("tpf.dependency.bindings.json", mixedJson);
+        mixedValues.put("tpf.dependency.bindings.digest",
+            AwsDurableDeploymentConfigSourceFactory.sha256Digest(mixedJson.getBytes(StandardCharsets.UTF_8)));
+        var mixedRequests = new ArrayList<GetParameterRequest>();
+        var mixedCfg = buildSsm(mixedValues, new ArrayList<>(), mixedRequests, req -> {
+            if (req.name().equals(cacheArn + ":1")) {
+                return parameterResponse(cacheArn, 1L, ParameterType.SECURE_STRING,
+                    "{\"connectionUri\":\"rediss://u:secret-cache-tok@cache.example.com:6379/0\"}");
+            }
+            return validParameterResponse(req);
+        });
+        assertThat(mixedRequests).containsExactly(
+            GetParameterRequest.builder().name(mixedValues.get("tpf.aws.durable.worker-parameter-arn") + ":7").withDecryption(true).build(),
+            GetParameterRequest.builder().name(cacheArn + ":1").withDecryption(true).build());
+        assertThat(mixedCfg.getValue("quarkus.redis.hosts", String.class))
+            .isEqualTo("rediss://u:secret-cache-tok@cache.example.com:6379/0");
+        assertThat(mixedCfg.getValue("persistence.dynamodb.table", String.class)).isEqualTo("orders-shared");
+        assertThat(mixedCfg.getValue("quarkus.dynamodb.aws.region", String.class)).isEqualTo("us-east-2");
+    }
+
+    @Test
+    void iamGrantDependencyBindingsFailClosedOnSecurityAndValidationViolations() {
+        String validPolicy = "arn:aws:iam::123456789012:policy/tpf/deps/stack-a/env_prod/orders-db/persistence_runtime";
+        String validTableArn = "arn:aws:dynamodb:us-east-2:123456789012:table/orders-table";
+        String validSsmArn = "arn:aws:ssm:us-east-2:123456789012:parameter/tpf/deps/stack-a/env_prod/orders-db/persistence_runtime/v1";
+
+        // 11 distinct IAM managed policies (> AWS quota guard of 10), kept under 4096-byte JSON limit
+        var eleven = new StringBuilder("[");
+        for (int i = 0; i < 11; i++) {
+            if (i > 0) eleven.append(',');
+            String s = "s" + i;
+            eleven.append(iamGrantEntry(
+                "b" + i, s, "dynamodb", "rw",
+                "arn:aws:iam::123456789012:policy/tpf/deps/a/e/" + s + "/rw",
+                "us-east-2",
+                List.of("arn:aws:dynamodb:us-east-2:123456789012:table/tb" + i),
+                "tb" + i, null));
+        }
+        eleven.append(']');
+        assertThat(eleven.toString().getBytes(StandardCharsets.UTF_8).length).isLessThanOrEqualTo(4096);
+
+        // 9 resource ARNs (> max 8)
+        var nineArns = List.of(
+            validTableArn + "/index/i1", validTableArn + "/index/i2", validTableArn + "/index/i3",
+            validTableArn + "/index/i4", validTableArn + "/index/i5", validTableArn + "/index/i6",
+            validTableArn + "/index/i7", validTableArn + "/index/i8", validTableArn + "/index/i9");
+
+        List<String> invalidPayloads = List.of(
+            // Unknown bindingMode
+            "[" + singleBindingEntry("bad.mode", validSsmArn, 1, 2).replace("\"bindingId\"", "\"bindingMode\":\"UNKNOWN\",\"bindingId\"") + "]",
+            // SSM_SECRET_REF smuggling iamPolicyArn
+            "[" + singleBindingEntry("ssm.iam", validSsmArn, 1, 2).replace("}", ",\"iamPolicyArn\":\"" + validPolicy + "\"}") + "]",
+            // IAM_GRANT smuggling ssmParameterArn / ssmParameterVersion
+            "[" + iamGrantEntry("iam.ssm", "orders-db", "dynamodb", "persistence_runtime", validPolicy, "us-east-2",
+                List.of(validTableArn), "orders-table", null)
+                .replace("}", ",\"ssmParameterArn\":\"" + validSsmArn + "\"}") + "]",
+            "[" + iamGrantEntry("iam.ssmver", "orders-db", "dynamodb", "persistence_runtime", validPolicy, "us-east-2",
+                List.of(validTableArn), "orders-table", null)
+                .replace("}", ",\"ssmParameterVersion\":\"1\"}") + "]",
+            // Cross-slot policy ARN
+            "[" + iamGrantEntry("cross.slot", "orders-db", "dynamodb", "persistence_runtime",
+                "arn:aws:iam::123456789012:policy/tpf/deps/stack-a/env_prod/other-db/persistence_runtime",
+                "us-east-2", List.of(validTableArn), "orders-table", null) + "]",
+            // Cross-role policy ARN
+            "[" + iamGrantEntry("cross.role", "orders-db", "dynamodb", "persistence_runtime",
+                "arn:aws:iam::123456789012:policy/tpf/deps/stack-a/env_prod/orders-db/app_query_ro",
+                "us-east-2", List.of(validTableArn), "orders-table", null) + "]",
+            // Invalid policy ARN prefix / path traversal / bad hash suffix
+            "[" + iamGrantEntry("bad.prefix", "orders-db", "dynamodb", "persistence_runtime",
+                "arn:aws:iam::123456789012:policy/tpf/other/stack-a/env_prod/orders-db/persistence_runtime",
+                "us-east-2", List.of(validTableArn), "orders-table", null) + "]",
+            "[" + iamGrantEntry("bad.trav", "orders-db", "dynamodb", "persistence_runtime",
+                "arn:aws:iam::123456789012:policy/tpf/deps/stack-a/env..prod/orders-db/persistence_runtime",
+                "us-east-2", List.of(validTableArn), "orders-table", null) + "]",
+            "[" + iamGrantEntry("bad.hash", "orders-db", "dynamodb", "persistence_runtime",
+                validPolicy + "-ABCDEF012345",
+                "us-east-2", List.of(validTableArn), "orders-table", null) + "]",
+            // Missing tableName for dynamodb
+            "[" + iamGrantEntry("no.table", "orders-db", "dynamodb", "persistence_runtime", validPolicy, "us-east-2",
+                List.of(validTableArn), null, null) + "]",
+            // Invalid region
+            "[" + iamGrantEntry("bad.region", "orders-db", "dynamodb", "persistence_runtime", validPolicy, "us_east_2",
+                List.of(validTableArn), "orders-table", null) + "]",
+            // Empty, >8, wildcard-only, traversal, and control-char resourceArns
+            "[" + iamGrantEntry("empty.arns", "orders-db", "dynamodb", "persistence_runtime", validPolicy, "us-east-2",
+                List.of(), "orders-table", null) + "]",
+            "[" + iamGrantEntry("nine.arns", "orders-db", "dynamodb", "persistence_runtime", validPolicy, "us-east-2",
+                nineArns, "orders-table", null) + "]",
+            "[" + iamGrantEntry("wild.arn", "orders-db", "dynamodb", "persistence_runtime", validPolicy, "us-east-2",
+                List.of("arn:aws:dynamodb:us-east-2:123456789012:*"), "orders-table", null) + "]",
+            "[" + iamGrantEntry("trav.arn", "orders-db", "dynamodb", "persistence_runtime", validPolicy, "us-east-2",
+                List.of("arn:aws:dynamodb:us-east-2:123456789012:table/foo/../bar"), "orders-table", null) + "]",
+            "[" + iamGrantEntry("ctrl.arn", "orders-db", "dynamodb", "persistence_runtime", validPolicy, "us-east-2",
+                List.of(validTableArn + "\\n"), "orders-table", null) + "]",
+            // Credential/secret patterns inside IAM_GRANT JSON
+            "[" + iamGrantEntry("leak.uri", "orders-db", "dynamodb", "persistence_runtime", validPolicy, "us-east-2",
+                List.of(validTableArn), "orders-table", null)
+                .replace("}", ",\"note\":\"postgresql://u:secret123@db.example/app\"}") + "]",
+            "[" + iamGrantEntry("leak.akia", "orders-db", "dynamodb", "persistence_runtime", validPolicy, "us-east-2",
+                List.of(validTableArn), "orders-table", null)
+                .replace("}", ",\"note\":\"AKIAIOSFODNN7EXAMPLE\"}") + "]",
+            "[" + iamGrantEntry("leak.pem", "orders-db", "dynamodb", "persistence_runtime", validPolicy, "us-east-2",
+                List.of(validTableArn), "orders-table", null)
+                .replace("}", ",\"note\":\"-----BEGIN PRIVATE KEY-----\"}") + "]",
+            "[" + iamGrantEntry("leak.pw", "orders-db", "dynamodb", "persistence_runtime", validPolicy, "us-east-2",
+                List.of(validTableArn), "orders-table", null)
+                .replace("}", ",\"note\":\"password=supersecret\"}") + "]",
+            "[" + iamGrantEntry("leak.bearer", "orders-db", "dynamodb", "persistence_runtime", validPolicy, "us-east-2",
+                List.of(validTableArn), "orders-table", null)
+                .replace("}", ",\"note\":\"Bearer eyJhbGciOiJIUzI1NiJ9\"}") + "]",
+            "[" + iamGrantEntry("leak.napi", "orders-db", "dynamodb", "persistence_runtime", validPolicy, "us-east-2",
+                List.of(validTableArn), "orders-table", null)
+                .replace("}", ",\"note\":\"napi_secret_value\"}") + "]",
+            "[" + iamGrantEntry("leak.tpf", "orders-db", "dynamodb", "persistence_runtime", validPolicy, "us-east-2",
+                List.of(validTableArn), "orders-table", null)
+                .replace("}", ",\"note\":\"tpf_tok_secret_value\"}") + "]",
+            "[" + iamGrantEntry("leak.stripe", "orders-db", "dynamodb", "persistence_runtime", validPolicy, "us-east-2",
+                List.of(validTableArn), "orders-table", null)
+                .replace("}", ",\"note\":\"sk_live_secret_value\"}") + "]",
+            "[" + iamGrantEntry("leak.field", "orders-db", "dynamodb", "persistence_runtime", validPolicy, "us-east-2",
+                List.of(validTableArn), "orders-table", null)
+                .replace("}", ",\"password\":\"plain\"}") + "]",
+            // >10 distinct managed policies (verified explicitly below)
+            "[" + iamGrantEntry("bad.table", "orders-db", "dynamodb", "persistence_runtime", validPolicy, "us-east-2",
+                List.of(validTableArn), "ab", null) + "]"
+        );
+
+        for (String badJson : invalidPayloads) {
+            var values = pinnedParameterWorkerValues();
+            values.put("tpf.dependency.bindings.json", badJson);
+            values.put("tpf.dependency.bindings.digest",
+                AwsDurableDeploymentConfigSourceFactory.sha256Digest(badJson.getBytes(StandardCharsets.UTF_8)));
+            assertNoProviderRead(values);
+        }
+
+        // Verify the exact 10-policy quota guard message (not the 4096-byte cap)
+        var elevenValues = pinnedParameterWorkerValues();
+        elevenValues.put("tpf.dependency.bindings.json", eleven.toString());
+        elevenValues.put("tpf.dependency.bindings.digest",
+            AwsDurableDeploymentConfigSourceFactory.sha256Digest(eleven.toString().getBytes(StandardCharsets.UTF_8)));
+        var elevenSecrets = new ArrayList<GetSecretValueRequest>();
+        var elevenParams = new ArrayList<GetParameterRequest>();
+        assertThatThrownBy(() -> buildSsm(elevenValues, elevenSecrets, elevenParams, this::validParameterResponse))
+            .isInstanceOf(IllegalArgumentException.class)
+            .hasMessageContaining("10 distinct IAM managed policies");
+        assertThat(elevenSecrets).isEmpty();
+        assertThat(elevenParams).isEmpty();
+
+        // Also assert credential leak errors never echo the offending secret value
+        String secretLeakJson = "[" + iamGrantEntry("leak.echo", "orders-db", "dynamodb", "persistence_runtime", validPolicy, "us-east-2",
+            List.of(validTableArn), "orders-table", null)
+            .replace("}", ",\"note\":\"sk_live_never_echo_999\"}") + "]";
+        var leakValues = pinnedParameterWorkerValues();
+        leakValues.put("tpf.dependency.bindings.json", secretLeakJson);
+        leakValues.put("tpf.dependency.bindings.digest",
+            AwsDurableDeploymentConfigSourceFactory.sha256Digest(secretLeakJson.getBytes(StandardCharsets.UTF_8)));
+        assertThatThrownBy(() -> buildSsm(leakValues, new ArrayList<>(), new ArrayList<>(), this::validParameterResponse))
+            .isInstanceOf(IllegalArgumentException.class)
+            .hasMessageNotContaining("sk_live_never_echo_999");
+
+        // Tampered digest on IAM_GRANT fails before any SSM call
+        String goodJson = "[" + iamGrantEntry("persistence.default", "orders-db", "dynamodb", "persistence_runtime",
+            validPolicy, "us-east-2", List.of(validTableArn), "orders-table", null) + "]";
+        var tampered = pinnedParameterWorkerValues();
+        tampered.put("tpf.dependency.bindings.json", goodJson);
+        tampered.put("tpf.dependency.bindings.digest", "sha256:" + "f".repeat(64));
+        assertNoProviderRead(tampered);
+
+        // Non-secret tableName containing word "secret" without '=' or ':' must still succeed
+        String harmlessJson = "[" + iamGrantEntry("persistence.default", "orders-db", "dynamodb", "persistence_runtime",
+            validPolicy, "us-east-2", List.of(validTableArn), "my-secret-notes", null) + "]";
+        var harmless = pinnedParameterWorkerValues();
+        harmless.put("tpf.dependency.bindings.json", harmlessJson);
+        harmless.put("tpf.dependency.bindings.digest",
+            AwsDurableDeploymentConfigSourceFactory.sha256Digest(harmlessJson.getBytes(StandardCharsets.UTF_8)));
+        assertThat(buildSsm(harmless, new ArrayList<>(), new ArrayList<>(), this::validParameterResponse)
+            .getValue("persistence.dynamodb.table", String.class)).isEqualTo("my-secret-notes");
+    }
+
+    private static String iamGrantEntry(
+        String bindingId, String slotName, String category, String principalRole, String iamPolicyArn,
+        String region, List<String> resourceArns, String tableName, String tablePrefix) {
+        var arnsJson = new StringBuilder("[");
+        for (int i = 0; i < resourceArns.size(); i++) {
+            if (i > 0) arnsJson.append(',');
+            arnsJson.append('"').append(resourceArns.get(i)).append('"');
+        }
+        arnsJson.append(']');
+        var json = new StringBuilder("{")
+            .append("\"bindingId\":\"").append(bindingId).append('"')
+            .append(",\"bindingMode\":\"IAM_GRANT\"")
+            .append(",\"category\":\"").append(category).append('"')
+            .append(",\"credentialVersion\":1")
+            .append(",\"iamPolicyArn\":\"").append(iamPolicyArn).append('"')
+            .append(",\"principalRole\":\"").append(principalRole).append('"')
+            .append(",\"region\":\"").append(region).append('"')
+            .append(",\"resourceArns\":").append(arnsJson)
+            .append(",\"slotName\":\"").append(slotName).append('"');
+        if (tableName != null) {
+            json.append(",\"tableName\":\"").append(tableName).append('"');
+        }
+        if (tablePrefix != null) {
+            json.append(",\"tablePrefix\":\"").append(tablePrefix).append('"');
+        }
+        json.append(",\"tier\":\"MANAGED\"}");
+        return json.toString();
+    }
+
     private static String singleBindingEntry(String bindingId, String arn, int credVersion, int maxPool) {
         return "{\"bindingId\":\"" + bindingId + "\",\"category\":\"postgres\",\"credentialVersion\":" + credVersion
             + ",\"endpointMode\":\"POOLED\",\"maxPoolSizePerWorker\":" + maxPool
