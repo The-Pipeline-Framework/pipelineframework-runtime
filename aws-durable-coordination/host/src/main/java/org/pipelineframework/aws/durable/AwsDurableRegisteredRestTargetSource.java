@@ -20,7 +20,7 @@ import io.smallrye.mutiny.infrastructure.Infrastructure;
 import jakarta.annotation.PreDestroy;
 import jakarta.enterprise.context.ApplicationScoped;
 import org.eclipse.microprofile.config.inject.ConfigProperty;
-import org.pipelineframework.aws.durable.AwsDurableDeploymentConfigSourceFactory.PinnedParameter;
+import org.pipelineframework.aws.durable.AwsDurablePinnedWorkerConfigSourceFactory.PinnedParameter;
 import org.pipelineframework.orchestrator.PipelineOrchestratorConfig.RegisteredRestTargetConfig;
 import org.pipelineframework.orchestrator.RegisteredRestWorkerTargetSource;
 import software.amazon.awssdk.services.s3.S3Client;
@@ -33,8 +33,9 @@ public class AwsDurableRegisteredRestTargetSource implements RegisteredRestWorke
     private static final String TARGET_PREFIX = "pipeline.orchestrator.worker.targets.";
     static final String CREDENTIAL_PREFIX = "config:tpf.aws.durable.rest-parameter.";
     private static final int MAX_BYTES = 256 * 1024;
-    private static final long REFRESH_NANOS = Duration.ofSeconds(5).toNanos();
+    static final Duration DEFAULT_REFRESH_INTERVAL = Duration.ofSeconds(60);
     private static final long RETRY_NANOS = Duration.ofSeconds(1).toNanos();
+    static final long MIN_MISS_REFRESH_NANOS = Duration.ofSeconds(2).toNanos();
     private static final Set<String> FIELDS = Set.of("entry-id", "tenant-id", "pipeline-id", "contract-version",
         "release-version", "worker-id", "endpoint", "shared-secret-ref", "artifact-id", "artifact-digest");
 
@@ -46,8 +47,10 @@ public class AwsDurableRegisteredRestTargetSource implements RegisteredRestWorke
     Optional<String> bucket;
     @ConfigProperty(name = "tpf.aws.durable.rest-worker-parameter-arn-prefix")
     Optional<String> parameterArnPrefix;
+    @ConfigProperty(name = "tpf.aws.durable.rest-target-refresh-interval", defaultValue = "PT60S")
+    Duration refreshInterval = DEFAULT_REFRESH_INTERVAL;
 
-    private record Cached(Map<String, RegisteredRestTargetConfig> targets, long expiresAt) {}
+    private record Cached(Map<String, RegisteredRestTargetConfig> targets, long expiresAt, long fetchedAt) {}
     private volatile Cached cached;
     private final Map<String, String> credentials = new ConcurrentHashMap<>();
     private final LongSupplier clock;
@@ -74,12 +77,31 @@ public class AwsDurableRegisteredRestTargetSource implements RegisteredRestWorke
     public Uni<Map<String, RegisteredRestTargetConfig>> snapshot() {
         return Uni.createFrom().deferred(() -> {
             Cached observed = cached;
-            return fresh(observed) ? cachedResult(observed) : refresh();
+            return fresh(observed) ? cachedResult(observed) : refresh(false);
+        });
+    }
+
+    @Override
+    public Uni<Map<String, RegisteredRestTargetConfig>> refreshSnapshot() {
+        return Uni.createFrom().deferred(() -> {
+            Cached observed = cached;
+            if (observed != null && clock.getAsLong() - observed.fetchedAt() < MIN_MISS_REFRESH_NANOS) {
+                return cachedResult(observed);
+            }
+            return refresh(true);
         });
     }
 
     private boolean fresh(Cached observed) {
         return observed != null && clock.getAsLong() - observed.expiresAt() < 0;
+    }
+
+    private long refreshNanos() {
+        Duration interval = refreshInterval;
+        if (interval == null || interval.isZero() || interval.isNegative()) {
+            return DEFAULT_REFRESH_INTERVAL.toNanos();
+        }
+        return interval.toNanos();
     }
 
     private static Uni<Map<String, RegisteredRestTargetConfig>> cachedResult(Cached observed) {
@@ -89,9 +111,12 @@ public class AwsDurableRegisteredRestTargetSource implements RegisteredRestWorke
         return Uni.createFrom().item(observed.targets());
     }
 
-    private synchronized Uni<Map<String, RegisteredRestTargetConfig>> refresh() {
+    private synchronized Uni<Map<String, RegisteredRestTargetConfig>> refresh(boolean forceOnMiss) {
         Cached observed = cached;
-        if (fresh(observed)) return cachedResult(observed);
+        if (!forceOnMiss && fresh(observed)) return cachedResult(observed);
+        if (forceOnMiss && observed != null && clock.getAsLong() - observed.fetchedAt() < MIN_MISS_REFRESH_NANOS) {
+            return cachedResult(observed);
+        }
         if (inFlight == null) {
             inFlight = Uni.createFrom().item(this::readTrusted)
                 .runSubscriptionOn(Infrastructure.getDefaultWorkerPool())
@@ -110,7 +135,8 @@ public class AwsDurableRegisteredRestTargetSource implements RegisteredRestWorke
     }
 
     private synchronized void finishRefresh(Map<String, RegisteredRestTargetConfig> targets, Throwable failure) {
-        cached = new Cached(targets, clock.getAsLong() + (failure == null ? REFRESH_NANOS : RETRY_NANOS));
+        long now = clock.getAsLong();
+        cached = new Cached(targets, now + (failure == null ? refreshNanos() : RETRY_NANOS), now);
         inFlight = null;
     }
 

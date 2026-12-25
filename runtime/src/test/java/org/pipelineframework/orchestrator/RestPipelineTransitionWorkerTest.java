@@ -9,9 +9,13 @@ import java.nio.charset.StandardCharsets;
 import java.time.Duration;
 import java.util.List;
 import java.util.Optional;
+import java.util.concurrent.CopyOnWriteArrayList;
+import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicReference;
 
 import com.sun.net.httpserver.HttpServer;
+import io.smallrye.mutiny.Uni;
+import jakarta.enterprise.inject.Instance;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
@@ -267,6 +271,74 @@ class RestPipelineTransitionWorkerTest {
             () -> worker.executeTransition(envelope()).await().indefinitely());
 
         assertTrue(error.getMessage().contains("shared-secret"));
+    }
+
+    @Test
+    @SuppressWarnings("unchecked")
+    void invokesOnWorkerDispatchStartAfterPolicyLookupAndSigningRightBeforeHttpSend() {
+        List<String> events = new CopyOnWriteArrayList<>();
+        CoordinatorStepUsageRecorder recorder = mock(CoordinatorStepUsageRecorder.class);
+        when(recorder.effectiveMaxStepTimeoutAsync(org.mockito.ArgumentMatchers.any(), org.mockito.ArgumentMatchers.any()))
+            .thenAnswer(inv -> {
+                events.add("policy-timeout");
+                return Uni.createFrom().item(Duration.ofSeconds(5));
+            });
+        when(recorder.effectiveMaxTransitionPayloadBytesAsync(org.mockito.ArgumentMatchers.any()))
+            .thenAnswer(inv -> {
+                events.add("policy-payload-cap");
+                return Uni.createFrom().item(65_536);
+            });
+        worker.stepUsageRecorder = recorder;
+
+        Instance<WorkerRestRequestSigner> signerInstance = mock(Instance.class);
+        when(signerInstance.isUnsatisfied()).thenReturn(false);
+        when(signerInstance.get()).thenReturn((req, body) -> events.add("sign-request"));
+        worker.requestSigner = signerInstance;
+
+        server.createContext("/pipeline/worker/transitions/execute", exchange -> {
+            events.add("http-server-received");
+            exchange.getRequestBody().readAllBytes();
+            byte[] response = PipelineJson.mapper()
+                .writeValueAsBytes(TransitionResultEnvelope.completed(payloadCodec, List.of("ok")).toWireResult());
+            exchange.sendResponseHeaders(200, response.length);
+            try (OutputStream output = exchange.getResponseBody()) {
+                output.write(response);
+            }
+        });
+
+        TransitionResultEnvelope result = worker.executeTransition(
+            envelope(), () -> events.add("dispatch-start")).await().indefinitely();
+
+        assertEquals(TransitionWorkerOutcome.COMPLETED, result.outcome());
+        int signIdx = events.indexOf("sign-request");
+        int dispatchIdx = events.indexOf("dispatch-start");
+        int serverIdx = events.indexOf("http-server-received");
+        assertTrue(events.indexOf("policy-timeout") >= 0 && events.indexOf("policy-timeout") < signIdx);
+        assertTrue(events.indexOf("policy-payload-cap") >= 0 && events.indexOf("policy-payload-cap") < signIdx);
+        assertTrue(signIdx >= 0 && signIdx < dispatchIdx,
+            "onWorkerDispatchStart must run after request signing, events=" + events);
+        assertTrue(dispatchIdx < serverIdx,
+            "onWorkerDispatchStart must run immediately before sendAsync, events=" + events);
+    }
+
+    @Test
+    @SuppressWarnings("unchecked")
+    void doesNotInvokeOnWorkerDispatchStartWhenPreSendSigningFails() {
+        AtomicBoolean dispatchStarted = new AtomicBoolean(false);
+        Instance<WorkerRestRequestSigner> signerInstance = mock(Instance.class);
+        when(signerInstance.isUnsatisfied()).thenReturn(false);
+        when(signerInstance.get()).thenReturn((req, body) -> {
+            throw new IllegalStateException("SigV4 credentials unavailable");
+        });
+        worker.requestSigner = signerInstance;
+
+        IllegalStateException error = assertThrows(
+            IllegalStateException.class,
+            () -> worker.executeTransition(envelope(), () -> dispatchStarted.set(true)).await().indefinitely());
+
+        assertTrue(error.getMessage().contains("SigV4 credentials unavailable"));
+        assertEquals(false, dispatchStarted.get(),
+            "Pre-send signing failure must never invoke onWorkerDispatchStart");
     }
 
     private TransitionCommandEnvelope envelope() {

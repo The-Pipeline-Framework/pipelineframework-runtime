@@ -59,6 +59,54 @@ new ZipFile(zipFile).withCloseable { zip ->
     }
     assert foundHandler : 'Missing LambdaHttpHandler.class inside declared entry package'
     assert zip.getEntry('org/pipelineframework/aws/durable/AwsDurableCoordinatorHandler.class') == null
+
+    // Verify PAC-W1C.1 zero-boilerplate worker packaging closure inside standard worker function.zip:
+    // ConfigSourceFactory SPI, bounded worker stream handler, endpoint filter, and request signer
+    // are included via pipelineframework-runtime-aws with zero coordinator bloat or JDBC drivers.
+    def foundConfigFactoryClass = false
+    def foundConfigFactorySpi = false
+    def foundBoundedStreamHandler = false
+    def foundEndpointFilter = false
+    def foundRequestSigner = false
+    def foundCoordinatorClass = false
+    def foundJdbcDriverSpi = false
+    def inspectMember = { String name, InputStream stream ->
+        if (name == 'org/pipelineframework/aws/durable/AwsDurablePinnedWorkerConfigSourceFactory.class') foundConfigFactoryClass = true
+        if (name == 'org/pipelineframework/aws/durable/AwsDurableBoundedWorkerStreamHandler.class') foundBoundedStreamHandler = true
+        if (name == 'org/pipelineframework/aws/durable/AwsDurableRestEndpointFilter.class') foundEndpointFilter = true
+        if (name == 'org/pipelineframework/aws/durable/AwsDurableRestRequestSigner.class') foundRequestSigner = true
+        if (name == 'org/pipelineframework/aws/durable/AwsDurableCoordinatorHandler.class') foundCoordinatorClass = true
+        if (name == 'META-INF/services/java.sql.Driver') foundJdbcDriverSpi = true
+        if (name == 'META-INF/services/io.smallrye.config.ConfigSourceFactory') {
+            def spiText = new String(stream.readAllBytes(), 'UTF-8')
+            if (spiText.contains('org.pipelineframework.aws.durable.AwsDurablePinnedWorkerConfigSourceFactory')) {
+                foundConfigFactorySpi = true
+            }
+        }
+    }
+    zip.entries().each { ze ->
+        if (ze.isDirectory()) return
+        assert !ze.name.contains('aws-durable-execution-sdk') : "Worker ZIP must not bundle coordinator durable SDK: ${ze.name}"
+        if (ze.name.endsWith('.jar')) {
+            new java.util.zip.ZipInputStream(zip.getInputStream(ze)).withCloseable { nested ->
+                java.util.zip.ZipEntry member
+                while ((member = nested.nextEntry) != null) {
+                    if (!member.isDirectory()) {
+                        inspectMember(member.name, nested)
+                    }
+                }
+            }
+        } else {
+            inspectMember(ze.name, zip.getInputStream(ze))
+        }
+    }
+    assert foundConfigFactoryClass : 'Missing AwsDurablePinnedWorkerConfigSourceFactory.class in standard worker function.zip'
+    assert foundConfigFactorySpi : 'Missing META-INF/services/io.smallrye.config.ConfigSourceFactory for AwsDurablePinnedWorkerConfigSourceFactory'
+    assert foundBoundedStreamHandler : 'Missing AwsDurableBoundedWorkerStreamHandler.class in standard worker function.zip'
+    assert foundEndpointFilter : 'Missing AwsDurableRestEndpointFilter.class in standard worker function.zip'
+    assert foundRequestSigner : 'Missing AwsDurableRestRequestSigner.class in standard worker function.zip'
+    assert !foundCoordinatorClass : 'Worker function.zip must not contain coordinator AwsDurableCoordinatorHandler'
+    assert !foundJdbcDriverSpi : 'Worker function.zip must contain zero JDBC driver SPIs'
 }
 
 // Execute the real packaged worker classes from function.zip through an app-free shared Coordinator.

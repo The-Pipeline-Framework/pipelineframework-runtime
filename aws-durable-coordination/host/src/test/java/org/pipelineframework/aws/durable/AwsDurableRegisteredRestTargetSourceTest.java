@@ -89,12 +89,49 @@ class AwsDurableRegisteredRestTargetSourceTest {
             source.snapshot().await().atMost(Duration.ofSeconds(5));
             verify(s3).getObject(request);
 
+            // Within the 60s steady-state TTL, snapshot() must not re-read S3.
             clock.addAndGet(Duration.ofSeconds(6).toNanos());
+            source.snapshot().await().atMost(Duration.ofSeconds(5));
+            verify(s3, times(1)).getObject(request);
+
+            // After the 60s TTL elapses, refresh runs and fails closed on an invalid digest.
+            clock.addAndGet(Duration.ofSeconds(55).toNanos());
             assertThrows(IllegalStateException.class, () -> source.snapshot().await().atMost(Duration.ofSeconds(5)));
             assertThrows(IllegalStateException.class, () -> source.snapshot().await().atMost(Duration.ofSeconds(5)));
             verify(s3, times(2)).getObject(request);
         } finally {
             release.countDown();
+            source.close();
+        }
+    }
+
+    @Test
+    void refreshSnapshotBypassesSteadyStateTtlAfterCooldown() throws Exception {
+        var clock = new AtomicLong(10_000_000_000L);
+        var s3 = mock(S3Client.class);
+        var source = new AwsDurableRegisteredRestTargetSource(s3, null, clock::get);
+        source.bucket = Optional.of("routing-bucket");
+        source.key = Optional.of("tpf/rest-targets/regional.properties");
+        source.parameterArnPrefix = Optional.of(PREFIX);
+        var request = GetObjectRequest.builder().bucket("routing-bucket").key("tpf/rest-targets/regional.properties").build();
+        byte[] data = data();
+        when(s3.getObject(request))
+            .thenAnswer(ignored -> object(data, digest(data)))
+            .thenAnswer(ignored -> object(data, digest(data)));
+        try {
+            source.snapshot().await().atMost(Duration.ofSeconds(5));
+            verify(s3, times(1)).getObject(request);
+
+            // Immediate miss within 2s cooldown returns cached snapshot without hitting S3.
+            clock.addAndGet(Duration.ofMillis(500).toNanos());
+            source.refreshSnapshot().await().atMost(Duration.ofSeconds(5));
+            verify(s3, times(1)).getObject(request);
+
+            // After 2s cooldown, miss triggers immediate S3 refresh well before 60s TTL.
+            clock.addAndGet(Duration.ofSeconds(2).toNanos());
+            source.refreshSnapshot().await().atMost(Duration.ofSeconds(5));
+            verify(s3, times(2)).getObject(request);
+        } finally {
             source.close();
         }
     }

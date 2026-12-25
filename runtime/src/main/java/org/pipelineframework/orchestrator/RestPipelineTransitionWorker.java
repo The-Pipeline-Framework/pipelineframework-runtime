@@ -107,30 +107,60 @@ public class RestPipelineTransitionWorker implements PipelineTransitionWorker, T
 
     @Override
     public Uni<TransitionResultEnvelope> executeTransition(TransitionCommandEnvelope command) {
+        return executeTransition(command, null);
+    }
+
+    /**
+     * Executes against the configured legacy endpoint, invoking {@code onWorkerDispatchStart}
+     * immediately before {@link HttpClient#sendAsync} so policy resolution, encoding, and request
+     * signing are excluded from worker wall-time measurement.
+     */
+    public Uni<TransitionResultEnvelope> executeTransition(
+        TransitionCommandEnvelope command,
+        Runnable onWorkerDispatchStart) {
         var runtime = invocationRuntime();
         return Uni.createFrom().deferred(() -> {
             Executor signalContext = subscriberSignalContext();
             return runtime.invokeTransportUni(this, () ->
-                Uni.createFrom().deferred(() -> executeRequest(command, signalContext)));
+                Uni.createFrom().deferred(() -> executeRequest(command, signalContext, onWorkerDispatchStart)));
         });
     }
 
     /** Execute against an environment-owned target without changing the legacy global endpoint. */
     public Uni<TransitionResultEnvelope> executeTransition(TransitionCommandEnvelope command, URI endpoint, String secretRef) {
+        return executeTransition(command, endpoint, secretRef, null);
+    }
+
+    /**
+     * Execute against an environment-owned target without changing the legacy global endpoint,
+     * invoking {@code onWorkerDispatchStart} immediately before {@link HttpClient#sendAsync}.
+     */
+    public Uni<TransitionResultEnvelope> executeTransition(
+        TransitionCommandEnvelope command,
+        URI endpoint,
+        String secretRef,
+        Runnable onWorkerDispatchStart) {
         var runtime = invocationRuntime();
         return Uni.createFrom().deferred(() -> {
             Executor signalContext = subscriberSignalContext();
             return runtime.invokeTransportUni(this, () -> Uni.createFrom().deferred(() ->
-                executeRequest(command, endpoint, targetSecret(secretRef), signalContext)));
+                executeRequest(command, endpoint, targetSecret(secretRef), signalContext, onWorkerDispatchStart)));
         });
     }
 
-    private Uni<TransitionResultEnvelope> executeRequest(TransitionCommandEnvelope command, Executor signalContext) {
-        return executeRequest(command, configuredEndpoint(), sharedSecret(), signalContext);
+    private Uni<TransitionResultEnvelope> executeRequest(
+        TransitionCommandEnvelope command,
+        Executor signalContext,
+        Runnable onWorkerDispatchStart) {
+        return executeRequest(command, configuredEndpoint(), sharedSecret(), signalContext, onWorkerDispatchStart);
     }
 
-    private Uni<TransitionResultEnvelope> executeRequest(TransitionCommandEnvelope command, URI endpoint, String secret,
-                                                       Executor signalContext) {
+    private Uni<TransitionResultEnvelope> executeRequest(
+        TransitionCommandEnvelope command,
+        URI endpoint,
+        String secret,
+        Executor signalContext,
+        Runnable onWorkerDispatchStart) {
         java.time.Duration regionalTimeout = orchestratorConfig.workerRest().requestTimeout();
         String tenantId = command == null ? null : command.tenantId();
         Uni<java.time.Duration> timeoutUni = stepUsageRecorder != null
@@ -146,8 +176,13 @@ public class RestPipelineTransitionWorker implements PipelineTransitionWorker, T
             ScheduledFuture<?> warning = scheduleDeadlineWarning(command, target, deadlineMillis);
             return Uni.createFrom().completionStage(() -> CompletableFuture
                     .supplyAsync(() -> request(command, endpoint, secret, payloadCapBytes, effectiveTimeout), blockingExecutor)
-                    .thenCompose(request -> httpClient().sendAsync(request, boundedUtf8BodyHandler(payloadCapBytes))
-                        .thenApplyAsync(response -> decodeResponse(response, command, payloadCapBytes), blockingExecutor)))
+                    .thenCompose(request -> {
+                        if (onWorkerDispatchStart != null) {
+                            onWorkerDispatchStart.run();
+                        }
+                        return httpClient().sendAsync(request, boundedUtf8BodyHandler(payloadCapBytes))
+                            .thenApplyAsync(response -> decodeResponse(response, command, payloadCapBytes), blockingExecutor);
+                    }))
                 .emitOn(signalContext)
                 .onItemOrFailure().invoke((ignored, failure) -> warning.cancel(false))
                 .onFailure().transform(failure -> classifyFailure(failure, target, startedAtNanos, deadlineMillis));

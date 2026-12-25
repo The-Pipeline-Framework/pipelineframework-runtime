@@ -12,6 +12,14 @@ public interface RegisteredRestWorkerTargetSource {
 
     Uni<Map<String, RegisteredRestTargetConfig>> snapshot();
 
+    /**
+     * Requests a miss-triggered snapshot refresh when a pinned target is absent from the cached
+     * routing snapshot. Implementations should bound refresh frequency to prevent S3 storms.
+     */
+    default Uni<Map<String, RegisteredRestTargetConfig>> refreshSnapshot() {
+        return snapshot();
+    }
+
     /** Prepare the pinned credential before handing off to the existing synchronous secret resolver. */
     Uni<Void> prepareCredential(String reference);
 
