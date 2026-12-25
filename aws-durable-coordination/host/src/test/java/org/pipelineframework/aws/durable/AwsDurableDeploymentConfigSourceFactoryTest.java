@@ -726,6 +726,96 @@ class AwsDurableDeploymentConfigSourceFactoryTest {
     }
 
     @Test
+    void pinnedWorkerAppConfigAndSecretsResolveEnvVarsAndPreserveExpressionsWithDefaultInterceptors() {
+        String workerArn = "arn:aws:ssm:us-east-2:224955724730:parameter/tpf/pilot/worker-key";
+        String configArn = "arn:aws:ssm:us-east-2:224955724730:parameter/tpf/app-config/tpf-r4-ohio/env_abc/v2";
+        String secretsArn = "arn:aws:ssm:us-east-2:224955724730:parameter/tpf/app-secrets/tpf-r4-ohio/env_abc/v1";
+
+        var env = new java.util.LinkedHashMap<String, String>();
+        env.put("PIPELINE_ORCHESTRATOR_MODE", "SYNC");
+        env.put("PIPELINE_ORCHESTRATOR_PROCESS_LOOPS_DISABLED", "true");
+        env.put("PIPELINE_ORCHESTRATOR_STATE_PROVIDER", "memory");
+        env.put("PIPELINE_ORCHESTRATOR_RELEASES_REGISTRY_PROVIDER", "memory");
+        env.put("PIPELINE_ORCHESTRATOR_RELEASES_STORAGE_PROVIDER", "local");
+        env.put("PIPELINE_ORCHESTRATOR_WORKER_REST_SERVER_ENABLED", "true");
+        env.put("PIPELINE_ORCHESTRATOR_WORKER_ARTIFACT_ID", "worker-app");
+        env.put("PIPELINE_ORCHESTRATOR_WORKER_ARTIFACT_DIGEST", "sha256:0123456789abcdef");
+        env.put("TPF_AWS_DURABLE_REST_SIGNING_REGION", "us-east-2");
+        env.put("TPF_AWS_DURABLE_PINNED_REST_WORKER", "true");
+        env.put("TPF_AWS_DURABLE_WORKER_PARAMETER_ARN", workerArn);
+        env.put("TPF_AWS_DURABLE_WORKER_PARAMETER_VERSION", "7");
+        env.put("TPF_AWS_DURABLE_APP_CONFIG_PARAMETER_ARN", configArn);
+        env.put("TPF_AWS_DURABLE_APP_CONFIG_PARAMETER_VERSION", "1");
+        env.put("TPF_AWS_DURABLE_APP_SECRETS_PARAMETER_ARN", secretsArn);
+        env.put("TPF_AWS_DURABLE_APP_SECRETS_PARAMETER_VERSION", "1");
+        env.put("SENTINEL_EXPANDED", "MUST_NOT_EXPAND");
+
+        for (String literalSecret : List.of(
+            "base64-pem-body==",
+            "literal-${SENTINEL_EXPANDED}-token",
+            "literal-${missing.unreferenced.prop}-token",
+            "prefix\\slash-${SENTINEL_EXPANDED}-\\tail",
+            "escaped\\${SENTINEL_EXPANDED}-end",
+            "plain\\backslash\\no-expr",
+            "double$$dollar-no-expr"
+        )) {
+            String escapedJsonSecret = literalSecret.replace("\\", "\\\\").replace("\"", "\\\"");
+            String configJson = "{\"APP_SERVICE_ID\":\"6386037\",\"app.template.expr\":\"val-${SENTINEL_EXPANDED}\"}";
+            String secretsJson = "{\"APP_PRIVATE_KEY_BASE64\":\"" + escapedJsonSecret + "\"}";
+
+            var requests = new ArrayList<GetParameterRequest>();
+            var config = new SmallRyeConfigBuilder()
+                .addDefaultInterceptors()
+                .withSources(new io.smallrye.config.EnvConfigSource(env, 300))
+                .withSources(new AwsDurableDeploymentConfigSourceFactory(
+                    req -> { throw new AssertionError("Secrets Manager must not be read"); },
+                    req -> {
+                        requests.add(req);
+                        if (req.name().equals(configArn + ":1")) {
+                            return parameterResponse(configArn, 1L, ParameterType.STRING, configJson);
+                        }
+                        if (req.name().equals(secretsArn + ":1")) {
+                            return parameterResponse(secretsArn, 1L, ParameterType.SECURE_STRING, secretsJson);
+                        }
+                        return parameterResponse(workerArn, 7L, ParameterType.SECURE_STRING, SECRET);
+                    }))
+                .build();
+
+            assertThat(requests).containsExactly(
+                GetParameterRequest.builder().name(workerArn + ":7").withDecryption(true).build(),
+                GetParameterRequest.builder().name(configArn + ":1").withDecryption(false).build(),
+                GetParameterRequest.builder().name(secretsArn + ":1").withDecryption(true).build());
+            assertThat(config.getValue("app.service-id", String.class)).isEqualTo("6386037");
+            assertThat(config.getValue("APP_SERVICE_ID", String.class)).isEqualTo("6386037");
+            assertThat(config.getValue("app.template.expr", String.class)).isEqualTo("val-${SENTINEL_EXPANDED}");
+            assertThat(config.getValue("app.private-key-base64", String.class))
+                .as("secret should round-trip verbatim for %s", literalSecret)
+                .isEqualTo(literalSecret);
+            assertThat(config.getValue("APP_PRIVATE_KEY_BASE64", String.class)).isEqualTo(literalSecret);
+        }
+
+        // Unreadable bound ARN fails closed without attaching AWS exception text or secret context
+        assertThatThrownBy(() -> new SmallRyeConfigBuilder()
+            .addDefaultInterceptors()
+            .withSources(new io.smallrye.config.EnvConfigSource(env, 300))
+            .withSources(new AwsDurableDeploymentConfigSourceFactory(
+                req -> { throw new AssertionError("Secrets Manager must not be read"); },
+                req -> {
+                    if (req.name().equals(secretsArn + ":1")) {
+                        throw new RuntimeException("AccessDeniedException for secret-context-leak");
+                    }
+                    if (req.name().equals(configArn + ":1")) {
+                        return parameterResponse(configArn, 1L, ParameterType.STRING, "{\"APP_SERVICE_ID\":\"6386037\"}");
+                    }
+                    return parameterResponse(workerArn, 7L, ParameterType.SECURE_STRING, SECRET);
+                }))
+            .build())
+            .isInstanceOf(IllegalStateException.class)
+            .hasMessage("Pinned application parameter could not be loaded")
+            .hasMessageNotContaining("secret-context-leak");
+    }
+
+    @Test
     void pinnedWorkerHydratesDependencyBindingsViaEnvVarsDeduplicatesSsmAndFailsClosed() {
         String runtimeArn = "arn:aws:ssm:us-east-2:224955724730:parameter/tpf/deps/tpf-r4-ohio/env_prod/application-db/persistence_runtime/v2";
         String roArn = "arn:aws:ssm:us-east-2:224955724730:parameter/tpf/deps/tpf-r4-ohio/env_prod/application-db/app_query_ro/v1";

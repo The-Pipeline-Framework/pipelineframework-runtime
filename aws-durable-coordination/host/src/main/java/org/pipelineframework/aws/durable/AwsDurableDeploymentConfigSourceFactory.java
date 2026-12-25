@@ -1587,11 +1587,14 @@ public final class AwsDurableDeploymentConfigSourceFactory implements ConfigSour
 
         private AppParameterConfigSource(String name, Map<String, String> values, int ordinal) {
             this.name = Objects.requireNonNull(name);
-            this.values = Map.copyOf(values);
+            var escapedValues = new java.util.LinkedHashMap<String, String>(values.size() * 2);
             var byNormalized = new java.util.HashMap<String, String>(values.size() * 2);
-            for (var entry : this.values.entrySet()) {
-                byNormalized.put(normalizeAppKey(entry.getKey()), entry.getValue());
+            for (var entry : values.entrySet()) {
+                String escaped = escapeConfigExpression(entry.getValue());
+                escapedValues.put(entry.getKey(), escaped);
+                byNormalized.put(normalizeAppKey(entry.getKey()), escaped);
             }
+            this.values = Map.copyOf(escapedValues);
             this.normalized = Map.copyOf(byNormalized);
             this.ordinal = ordinal;
         }
