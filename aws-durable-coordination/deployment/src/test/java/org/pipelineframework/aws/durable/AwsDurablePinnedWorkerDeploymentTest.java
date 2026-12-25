@@ -74,10 +74,14 @@ class AwsDurablePinnedWorkerDeploymentTest {
             assertCredential(appStatements.get(0).required(1), "ssm:GetParameter", "AppConfigParameterArn");
             assertEquals("HasAppSecretsParameter", appStatements.get(1).required(0).asText());
             assertCredential(appStatements.get(1).required(1), "ssm:GetParameter", "AppSecretsParameterArn");
-            assertEquals("HasDependencyBindings", appStatements.get(2).required(0).asText());
+            assertEquals("HasDependencyParameters", appStatements.get(2).required(0).asText());
             assertEquals("Allow", appStatements.get(2).required(1).required("Effect").asText());
             assertEquals("ssm:GetParameter", appStatements.get(2).required(1).required("Action").asText());
             assertEquals("AWS::NoValue", appPolicyBranch.required(2).asText());
+
+            var managedPolicyBranch = resources.path("WorkerRole").path("Properties").required("ManagedPolicyArns");
+            assertEquals("HasDependencyManagedPolicies", managedPolicyBranch.required(0).asText());
+            assertEquals("AWS::NoValue", managedPolicyBranch.required(2).asText());
 
             var envVars = resources.path("WorkerFunction").path("Properties").path("Environment").required("Variables");
             assertTrue(envVars.has("TPF_AWS_DURABLE_APP_CONFIG_PARAMETER_ARN"));
@@ -89,6 +93,8 @@ class AwsDurablePinnedWorkerDeploymentTest {
             assertTrue(envVars.has("TPF_WORKER_MAX_LOG_BYTES_PER_INVOKE"));
 
             var params = template.required("Parameters");
+            assertTrue(params.has("DependencyManagedPolicyArnsCsv"));
+            assertEquals("", params.required("DependencyManagedPolicyArnsCsv").required("Default").asText());
             assertEquals(1024, params.required("WorkerMemorySize").required("Default").asInt());
             assertEquals(300, params.required("WorkerTimeoutSeconds").required("Default").asInt());
             assertEquals(30, params.required("LogRetentionDays").required("Default").asInt());
@@ -100,7 +106,153 @@ class AwsDurablePinnedWorkerDeploymentTest {
             assertTrue(rules.has("CompleteAppConfigSource"));
             assertTrue(rules.has("CompleteAppSecretsSource"));
             assertTrue(rules.has("CompleteDependencyBindingsSource"));
+            assertFalse(template.toString().contains("dynamodb:"));
         }
+    }
+
+    @Test
+    void dependencyBindingsRuleAndConditionsSupportDependencyFreeSsmIamGrantAndMixedStacks() throws Exception {
+        try (var input = getClass().getResourceAsStream("/aws-durable-pinned-worker.yaml")) {
+            assertNotNull(input);
+            var root = new org.yaml.snakeyaml.Yaml().compose(
+                new java.io.InputStreamReader(input, java.nio.charset.StandardCharsets.UTF_8));
+            var ruleAssert = navigate(root, "Rules", "CompleteDependencyBindingsSource", "Assertions");
+            var assertExpr = findValue(
+                (org.yaml.snakeyaml.nodes.MappingNode) ((org.yaml.snakeyaml.nodes.SequenceNode) ruleAssert).getValue().getFirst(),
+                "Assert");
+            var conditions = (org.yaml.snakeyaml.nodes.MappingNode) navigate(root, "Conditions");
+            var envVars = (org.yaml.snakeyaml.nodes.MappingNode) navigate(
+                root, "Resources", "WorkerFunction", "Properties", "Environment", "Variables");
+            var workerRoleProps = (org.yaml.snakeyaml.nodes.MappingNode) navigate(
+                root, "Resources", "WorkerRole", "Properties");
+            var managedPoliciesExpr = findValue(workerRoleProps, "ManagedPolicyArns");
+            assertNotNull(managedPoliciesExpr);
+            assertEquals("!If", managedPoliciesExpr.getTag().getValue());
+            var splitNode = ((org.yaml.snakeyaml.nodes.SequenceNode) managedPoliciesExpr).getValue().get(1);
+            assertEquals("!Split", splitNode.getTag().getValue());
+            var jsonEnvExpr = findValue(envVars, "TPF_DEPENDENCY_BINDINGS_JSON");
+            var digestEnvExpr = findValue(envVars, "TPF_DEPENDENCY_BINDINGS_DIGEST");
+            assertEquals("HasDependencyBindings",
+                ((org.yaml.snakeyaml.nodes.ScalarNode) ((org.yaml.snakeyaml.nodes.SequenceNode) jsonEnvExpr).getValue().getFirst()).getValue());
+            assertEquals("HasDependencyBindings",
+                ((org.yaml.snakeyaml.nodes.ScalarNode) ((org.yaml.snakeyaml.nodes.SequenceNode) digestEnvExpr).getValue().getFirst()).getValue());
+
+            // Dependency-free stack
+            var none = params("", "", "", "", "", "");
+            assertTrue(evalBool(assertExpr, none, conditions));
+            assertFalse(evalCondition("HasDependencyBindings", none, conditions));
+            assertFalse(evalCondition("HasDependencyParameters", none, conditions));
+            assertFalse(evalCondition("HasDependencyManagedPolicies", none, conditions));
+            assertFalse(evalCondition("HasAppRuntimeParameters", none, conditions));
+
+            // SSM-only stack
+            var ssmOnly = params("[{}]", "sha256:abc", "arn:aws:ssm:us-east-2:123456789012:parameter/tpf/deps/a", "", "", "");
+            assertTrue(evalBool(assertExpr, ssmOnly, conditions));
+            assertTrue(evalCondition("HasDependencyBindings", ssmOnly, conditions));
+            assertTrue(evalCondition("HasDependencyParameters", ssmOnly, conditions));
+            assertFalse(evalCondition("HasDependencyManagedPolicies", ssmOnly, conditions));
+            assertTrue(evalCondition("HasAppRuntimeParameters", ssmOnly, conditions));
+
+            // IAM_GRANT-only stack (no SSM dependency policy created)
+            var iamOnly = params("[{}]", "sha256:abc", "", "arn:aws:iam::123456789012:policy/tpf/deps/s/e/slot/role", "", "");
+            assertTrue(evalBool(assertExpr, iamOnly, conditions));
+            assertTrue(evalCondition("HasDependencyBindings", iamOnly, conditions));
+            assertFalse(evalCondition("HasDependencyParameters", iamOnly, conditions));
+            assertTrue(evalCondition("HasDependencyManagedPolicies", iamOnly, conditions));
+            assertFalse(evalCondition("HasAppRuntimeParameters", iamOnly, conditions));
+
+            // IAM_GRANT + AppConfig stack (runtime parameters policy exists only for AppConfig)
+            var iamWithAppConfig = params("[{}]", "sha256:abc", "",
+                "arn:aws:iam::123456789012:policy/tpf/deps/s/e/slot/role",
+                "arn:aws:ssm:us-east-2:123456789012:parameter/tpf/app-config/e/v1", "");
+            assertTrue(evalBool(assertExpr, iamWithAppConfig, conditions));
+            assertFalse(evalCondition("HasDependencyParameters", iamWithAppConfig, conditions));
+            assertTrue(evalCondition("HasDependencyManagedPolicies", iamWithAppConfig, conditions));
+            assertTrue(evalCondition("HasAppRuntimeParameters", iamWithAppConfig, conditions));
+
+            // Mixed SSM + IAM_GRANT stack
+            var mixed = params("[{}]", "sha256:abc",
+                "arn:aws:ssm:us-east-2:123456789012:parameter/tpf/deps/a",
+                "arn:aws:iam::123456789012:policy/tpf/deps/s/e/slot/role", "", "");
+            assertTrue(evalBool(assertExpr, mixed, conditions));
+            assertTrue(evalCondition("HasDependencyBindings", mixed, conditions));
+            assertTrue(evalCondition("HasDependencyParameters", mixed, conditions));
+            assertTrue(evalCondition("HasDependencyManagedPolicies", mixed, conditions));
+            assertTrue(evalCondition("HasAppRuntimeParameters", mixed, conditions));
+
+            // Invalid partial combinations must fail CompleteDependencyBindingsSource
+            assertFalse(evalBool(assertExpr, params("[{}]", "sha256:abc", "", "", "", ""), conditions));
+            assertFalse(evalBool(assertExpr, params("", "", "", "arn:aws:iam::123456789012:policy/tpf/deps/s/e/slot/role", "", ""), conditions));
+            assertFalse(evalBool(assertExpr, params("", "", "arn:aws:ssm:us-east-2:123456789012:parameter/tpf/deps/a", "", "", ""), conditions));
+            assertFalse(evalBool(assertExpr, params("[{}]", "", "", "arn:aws:iam::123456789012:policy/tpf/deps/s/e/slot/role", "", ""), conditions));
+            assertFalse(evalBool(assertExpr, params("", "sha256:abc", "arn:aws:ssm:us-east-2:123456789012:parameter/tpf/deps/a", "", "", ""), conditions));
+            assertFalse(evalBool(assertExpr, params("", "", "arn:aws:ssm:us-east-2:123456789012:parameter/tpf/deps/a",
+                "arn:aws:iam::123456789012:policy/tpf/deps/s/e/slot/role", "", ""), conditions));
+        }
+    }
+
+    private static java.util.Map<String, String> params(
+        String json, String digest, String paramCsv, String policyCsv, String appConfigArn, String appSecretsArn) {
+        return java.util.Map.of(
+            "DependencyBindingsJson", json,
+            "DependencyBindingsDigest", digest,
+            "DependencyParameterArnsCsv", paramCsv,
+            "DependencyManagedPolicyArnsCsv", policyCsv,
+            "AppConfigParameterArn", appConfigArn,
+            "AppSecretsParameterArn", appSecretsArn);
+    }
+
+    private static boolean evalCondition(
+        String name, java.util.Map<String, String> paramValues, org.yaml.snakeyaml.nodes.MappingNode conditions) {
+        var expr = findValue(conditions, name);
+        assertNotNull(expr, "Missing condition: " + name);
+        return evalBool(expr, paramValues, conditions);
+    }
+
+    private static boolean evalBool(
+        org.yaml.snakeyaml.nodes.Node node,
+        java.util.Map<String, String> paramValues,
+        org.yaml.snakeyaml.nodes.MappingNode conditions) {
+        String tag = node.getTag().getValue();
+        return switch (tag) {
+            case "!Not" -> !evalBool(((org.yaml.snakeyaml.nodes.SequenceNode) node).getValue().getFirst(), paramValues, conditions);
+            case "!And" -> ((org.yaml.snakeyaml.nodes.SequenceNode) node).getValue().stream()
+                .allMatch(child -> evalBool(child, paramValues, conditions));
+            case "!Or" -> ((org.yaml.snakeyaml.nodes.SequenceNode) node).getValue().stream()
+                .anyMatch(child -> evalBool(child, paramValues, conditions));
+            case "!Equals" -> {
+                var items = ((org.yaml.snakeyaml.nodes.SequenceNode) node).getValue();
+                yield evalStr(items.get(0), paramValues).equals(evalStr(items.get(1), paramValues));
+            }
+            case "!Condition" -> evalCondition(((org.yaml.snakeyaml.nodes.ScalarNode) node).getValue(), paramValues, conditions);
+            default -> throw new IllegalArgumentException("Unsupported CloudFormation intrinsic in test: " + tag);
+        };
+    }
+
+    private static String evalStr(org.yaml.snakeyaml.nodes.Node node, java.util.Map<String, String> paramValues) {
+        String tag = node.getTag().getValue();
+        if ("!Ref".equals(tag)) {
+            String ref = ((org.yaml.snakeyaml.nodes.ScalarNode) node).getValue();
+            return paramValues.getOrDefault(ref, "");
+        }
+        return ((org.yaml.snakeyaml.nodes.ScalarNode) node).getValue();
+    }
+
+    private static org.yaml.snakeyaml.nodes.Node navigate(org.yaml.snakeyaml.nodes.Node node, String... path) {
+        org.yaml.snakeyaml.nodes.Node current = node;
+        for (String key : path) {
+            current = findValue(assertInstanceOf(org.yaml.snakeyaml.nodes.MappingNode.class, current), key);
+            assertNotNull(current, "Missing YAML path key: " + key);
+        }
+        return current;
+    }
+
+    private static org.yaml.snakeyaml.nodes.Node findValue(org.yaml.snakeyaml.nodes.MappingNode mapping, String key) {
+        return mapping.getValue().stream()
+            .filter(pair -> pair.getKeyNode() instanceof org.yaml.snakeyaml.nodes.ScalarNode scalar && key.equals(scalar.getValue()))
+            .map(org.yaml.snakeyaml.nodes.NodeTuple::getValueNode)
+            .findFirst()
+            .orElse(null);
     }
 
     private static void assertCredential(JsonNode statement, String action, String resource) {
