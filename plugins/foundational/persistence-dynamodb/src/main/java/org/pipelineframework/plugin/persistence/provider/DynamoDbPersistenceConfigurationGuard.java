@@ -86,6 +86,11 @@ public class DynamoDbPersistenceConfigurationGuard {
                 "DynamoDB reserved attribute names (pk-attribute, sk-attribute, entity-type-attribute, ttl-attribute) "
                     + "must be distinct.");
         }
+        if (distinct.contains(SnapshotDocumentAdapter.ID_FIELD_NAME)) {
+            throw new IllegalStateException(
+                "DynamoDB reserved attribute names must not use internal wire key '"
+                    + SnapshotDocumentAdapter.ID_FIELD_NAME + "'.");
+        }
         if (config.maxConcurrency() < 1) {
             throw new IllegalStateException(
                 "persistence.dynamodb.max-concurrency must be >= 1 (got " + config.maxConcurrency() + ").");

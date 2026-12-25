@@ -62,7 +62,13 @@ final class DynamoDbKeyCodec {
 
         String entityPrefix = escapeSegment(spec.collectionName());
         if (!spec.compositeId()) {
-            String idSegment = escapeSegment(canonicalScalarString(rawId, spec.idFields().getFirst()));
+            String rawSingle = canonicalScalarString(rawId, spec.idFields().getFirst());
+            if (rawSingle.isEmpty()) {
+                throw new IllegalArgumentException(
+                    "DynamoDB primary key component '" + spec.idFields().getFirst()
+                        + "' for collection '" + spec.collectionName() + "' must not be empty.");
+            }
+            String idSegment = escapeSegment(rawSingle);
             String fullKey = entityPrefix + "#" + idSegment;
             return new PartitionAndSortKey(fullKey, fullKey);
         }
@@ -75,16 +81,28 @@ final class DynamoDbKeyCodec {
         Map<String, AttributeValue> composite = rawId.m();
         String firstField = spec.idFields().getFirst();
         AttributeValue firstVal = composite.get(firstField);
-        String pk = entityPrefix + "#" + escapeSegment(canonicalScalarString(firstVal, firstField));
+        String rawFirst = canonicalScalarString(firstVal, firstField);
+        if (rawFirst.isEmpty()) {
+            throw new IllegalArgumentException(
+                "DynamoDB primary key component '" + firstField
+                    + "' for collection '" + spec.collectionName() + "' must not be empty.");
+        }
+        String pk = entityPrefix + "#" + escapeSegment(rawFirst);
 
         StringBuilder skBuilder = new StringBuilder();
         for (int i = 1; i < spec.idFields().size(); i++) {
             String fieldName = spec.idFields().get(i);
             AttributeValue partVal = composite.get(fieldName);
+            String rawPart = canonicalScalarString(partVal, fieldName);
+            if (rawPart.isEmpty()) {
+                throw new IllegalArgumentException(
+                    "DynamoDB sort key component '" + fieldName
+                        + "' for collection '" + spec.collectionName() + "' must not be empty.");
+            }
             if (i > 1) {
                 skBuilder.append('#');
             }
-            skBuilder.append(escapeSegment(canonicalScalarString(partVal, fieldName)));
+            skBuilder.append(escapeSegment(rawPart));
         }
         String sk = skBuilder.toString();
         if (sk.isEmpty()) {

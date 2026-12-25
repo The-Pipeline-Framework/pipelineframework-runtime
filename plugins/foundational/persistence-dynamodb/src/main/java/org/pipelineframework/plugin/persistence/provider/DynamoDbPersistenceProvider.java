@@ -18,12 +18,14 @@ package org.pipelineframework.plugin.persistence.provider;
 
 import java.time.Duration;
 import java.util.ArrayList;
+import java.util.HashSet;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Objects;
 import java.util.Optional;
 import java.util.Set;
+import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.atomic.AtomicInteger;
 import jakarta.enterprise.context.ApplicationScoped;
 import jakarta.enterprise.inject.CreationException;
@@ -195,6 +197,15 @@ public class DynamoDbPersistenceProvider implements PersistenceProvider<Object> 
         });
     }
 
+    private record TableKey(String tableName, String pk, String sk) {
+        static TableKey of(EncodedItem item) {
+            return new TableKey(item.tableName(), item.key().pk(), item.key().sk());
+        }
+    }
+
+    private record IgnoreOutcome(TableKey key, Throwable failure) {
+    }
+
     @Override
     public Uni<List<Object>> persistBatchIgnore(List<Object> entities) {
         return validateBatch(entities).onItem().transformToUni(batch -> {
@@ -205,15 +216,47 @@ public class DynamoDbPersistenceProvider implements PersistenceProvider<Object> 
                 return persistIgnore(batch.getFirst()).onItem().transform(List::of);
             }
             DynamoDbAsyncClient client = requireClient();
-            List<EncodedItem> encoded = deduplicateFirstWriteWins(encodeAll(batch));
+            List<EncodedItem> encodedAll = encodeAll(batch);
+            List<EncodedItem> uniqueFirst = deduplicateFirstWriteWins(encodedAll);
             int concurrency = Math.max(1, maxConcurrency());
-            return Multi.createFrom().iterable(encoded)
-                .onItem().transformToUni(item -> executeConditionalPut(client, item)
-                    .onFailure(DynamoDbFailureClassifier::isConditionalCheckFailed)
-                    .recoverWithNull())
+            return Multi.createFrom().iterable(uniqueFirst)
+                .onItem().transformToUni(item -> {
+                    TableKey key = TableKey.of(item);
+                    return executeConditionalPut(client, item)
+                        .onFailure(DynamoDbFailureClassifier::isConditionalCheckFailed)
+                        .recoverWithNull()
+                        .onItemOrFailure().transform((ignored, failure) -> new IgnoreOutcome(key, failure));
+                })
                 .merge(concurrency)
                 .collect().asList()
-                .replaceWith(batch);
+                .onItem().transformToUni(outcomes -> {
+                    Set<TableKey> succeeded = ConcurrentHashMap.newKeySet();
+                    Map<TableKey, Throwable> failures = new LinkedHashMap<>();
+                    for (IgnoreOutcome outcome : outcomes) {
+                        if (outcome.failure() == null) {
+                            succeeded.add(outcome.key());
+                        } else {
+                            failures.putIfAbsent(outcome.key(), outcome.failure());
+                        }
+                    }
+                    if (failures.isEmpty()) {
+                        return Uni.createFrom().item(batch);
+                    }
+                    int confirmedPrefixEnd = 0;
+                    while (confirmedPrefixEnd < batch.size()
+                        && succeeded.contains(TableKey.of(encodedAll.get(confirmedPrefixEnd)))) {
+                        confirmedPrefixEnd++;
+                    }
+                    TableKey failedKey = TableKey.of(encodedAll.get(confirmedPrefixEnd));
+                    Throwable cause = failures.getOrDefault(failedKey, failures.values().iterator().next());
+                    if (confirmedPrefixEnd > 0) {
+                        return Uni.createFrom().failure(new PartialBatchPersistenceException(
+                            List.copyOf(batch.subList(0, confirmedPrefixEnd)),
+                            confirmedPrefixEnd,
+                            cause));
+                    }
+                    return Uni.createFrom().failure(cause);
+                });
         });
     }
 
@@ -266,17 +309,27 @@ public class DynamoDbPersistenceProvider implements PersistenceProvider<Object> 
             return Uni.createFrom().item(batch);
         }
         int chunkEnd = Math.min(encoded.size(), chunkStart + BATCH_WRITE_LIMIT);
-        Map<String, List<WriteRequest>> requestItems = buildDeduplicatedChunk(encoded.subList(chunkStart, chunkEnd));
+        List<EncodedItem> chunk = encoded.subList(chunkStart, chunkEnd);
+        Map<String, List<WriteRequest>> requestItems = buildDeduplicatedChunk(chunk);
+        Set<TableKey> unacknowledgedKeys = new HashSet<>();
+        for (EncodedItem item : chunk) {
+            unacknowledgedKeys.add(TableKey.of(item));
+        }
         int maxAttempts = Math.max(1, batchRetryMaxAttempts());
         AtomicInteger attempt = new AtomicInteger(0);
 
-        return executeBatchWriteWithRetries(client, requestItems, attempt, maxAttempts)
+        return executeBatchWriteWithRetries(client, requestItems, unacknowledgedKeys, attempt, maxAttempts)
             .onItemOrFailure().transformToUni((ignored, failure) -> {
                 if (failure != null) {
-                    if (chunkStart > 0) {
+                    int confirmedPrefixEnd = chunkStart;
+                    while (confirmedPrefixEnd < chunkEnd
+                        && !unacknowledgedKeys.contains(TableKey.of(encoded.get(confirmedPrefixEnd)))) {
+                        confirmedPrefixEnd++;
+                    }
+                    if (confirmedPrefixEnd > 0) {
                         return Uni.createFrom().failure(new PartialBatchPersistenceException(
-                            List.copyOf(batch.subList(0, chunkStart)),
-                            chunkStart,
+                            List.copyOf(batch.subList(0, confirmedPrefixEnd)),
+                            confirmedPrefixEnd,
                             failure));
                     }
                     return Uni.createFrom().failure(failure);
@@ -288,10 +341,12 @@ public class DynamoDbPersistenceProvider implements PersistenceProvider<Object> 
     private Uni<Void> executeBatchWriteWithRetries(
         DynamoDbAsyncClient client,
         Map<String, List<WriteRequest>> pending,
+        Set<TableKey> unacknowledgedKeys,
         AtomicInteger attemptCounter,
         int maxAttempts
     ) {
         if (pending.isEmpty()) {
+            unacknowledgedKeys.clear();
             return Uni.createFrom().voidItem();
         }
         BatchWriteItemRequest request = BatchWriteItemRequest.builder()
@@ -303,11 +358,25 @@ public class DynamoDbPersistenceProvider implements PersistenceProvider<Object> 
                     ? response.unprocessedItems()
                     : Map.of();
                 Map<String, List<WriteRequest>> nonEmptyUnprocessed = new LinkedHashMap<>();
+                Set<TableKey> stillUnprocessedKeys = new HashSet<>();
+                String pkAttr = pkAttribute();
+                String skAttr = skAttribute();
                 for (Map.Entry<String, List<WriteRequest>> entry : unprocessed.entrySet()) {
                     if (entry.getValue() != null && !entry.getValue().isEmpty()) {
                         nonEmptyUnprocessed.put(entry.getKey(), entry.getValue());
+                        for (WriteRequest wr : entry.getValue()) {
+                            if (wr != null && wr.putRequest() != null && wr.putRequest().item() != null) {
+                                Map<String, AttributeValue> itemMap = wr.putRequest().item();
+                                AttributeValue pkVal = itemMap.get(pkAttr);
+                                AttributeValue skVal = itemMap.get(skAttr);
+                                if (pkVal != null && pkVal.s() != null && skVal != null && skVal.s() != null) {
+                                    stillUnprocessedKeys.add(new TableKey(entry.getKey(), pkVal.s(), skVal.s()));
+                                }
+                            }
+                        }
                     }
                 }
+                unacknowledgedKeys.retainAll(stillUnprocessedKeys);
                 if (nonEmptyUnprocessed.isEmpty()) {
                     return Uni.createFrom().voidItem();
                 }
@@ -322,19 +391,17 @@ public class DynamoDbPersistenceProvider implements PersistenceProvider<Object> 
                 long delayMs = Math.min(MAX_BACKOFF_MILLIS, BASE_BACKOFF_MILLIS << Math.min(attempt - 1, 6));
                 return Uni.createFrom().voidItem()
                     .onItem().delayIt().by(Duration.ofMillis(delayMs))
-                    .onItem().transformToUni(v ->
-                        executeBatchWriteWithRetries(client, nonEmptyUnprocessed, attemptCounter, maxAttempts));
+                    .onItem().transformToUni(v -> executeBatchWriteWithRetries(
+                        client, nonEmptyUnprocessed, unacknowledgedKeys, attemptCounter, maxAttempts));
             });
     }
 
     private List<EncodedItem> deduplicateFirstWriteWins(List<EncodedItem> items) {
         // Keep first-write-wins for duplicate (table, pk, sk) within the same ignore batch so
         // concurrent conditional PutItems cannot race a later duplicate ahead of an earlier item.
-        record TableKey(String tableName, String pk, String sk) {
-        }
         Map<TableKey, EncodedItem> firstByKey = new LinkedHashMap<>(items.size());
         for (EncodedItem item : items) {
-            firstByKey.putIfAbsent(new TableKey(item.tableName(), item.key().pk(), item.key().sk()), item);
+            firstByKey.putIfAbsent(TableKey.of(item), item);
         }
         return List.copyOf(firstByKey.values());
     }
@@ -342,11 +409,9 @@ public class DynamoDbPersistenceProvider implements PersistenceProvider<Object> 
     private Map<String, List<WriteRequest>> buildDeduplicatedChunk(List<EncodedItem> chunk) {
         // DynamoDB rejects BatchWriteItem if two items in one request share (table, pk, sk).
         // Keep last-write-wins within each chunk while preserving deterministic table grouping.
-        record TableKey(String tableName, String pk, String sk) {
-        }
         Map<TableKey, EncodedItem> deduped = new LinkedHashMap<>(chunk.size());
         for (EncodedItem item : chunk) {
-            deduped.put(new TableKey(item.tableName(), item.key().pk(), item.key().sk()), item);
+            deduped.put(TableKey.of(item), item);
         }
         Map<String, List<WriteRequest>> byTable = new LinkedHashMap<>();
         for (EncodedItem item : deduped.values()) {
@@ -415,7 +480,7 @@ public class DynamoDbPersistenceProvider implements PersistenceProvider<Object> 
         }
 
         for (Map.Entry<String, AttributeValue> entry : fieldsSink.toAttributeMap().entrySet()) {
-            if (!SnapshotDocumentAdapter.ID_FIELD_NAME.equals(entry.getKey())) {
+            if (!SnapshotDocumentAdapter.ID_FIELD_NAME.equals(entry.getKey()) || ttlAttr.equals(entry.getKey())) {
                 item.put(entry.getKey(), entry.getValue());
             }
         }

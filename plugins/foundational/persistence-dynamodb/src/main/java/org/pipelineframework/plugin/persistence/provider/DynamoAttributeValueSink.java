@@ -181,7 +181,11 @@ final class DynamoAttributeValueSink implements DocumentSink {
             return AttributeValue.fromN(Long.toString(l));
         }
         if (value instanceof Float f) {
-            return encodeDouble(f.doubleValue());
+            if (!Float.isFinite(f)) {
+                throw new IllegalArgumentException(
+                    "DynamoDB numeric attribute does not support non-finite floating-point value: " + f);
+            }
+            return AttributeValue.fromN(Float.toString(f));
         }
         if (value instanceof Double d) {
             return encodeDouble(d);
