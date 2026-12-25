@@ -197,6 +197,38 @@ class AwsDurablePinnedWorkerConfigSourceFactoryTest {
         assertTrue(ssmCalls.isEmpty());
     }
 
+    @Test
+    void supportsReadOnlyHostModeDirectlyInRuntimeAwsWithoutCoordinatorHost() {
+        var env = new HashMap<String, String>();
+        env.put("PIPELINE_HOST_READ_ONLY", "true");
+        env.put("TPF_AWS_DURABLE_PINNED_REST_WORKER", "false");
+        env.put("TPF_AWS_DURABLE_APP_CONFIG_PARAMETER_ARN", APP_CONFIG_ARN);
+        env.put("TPF_AWS_DURABLE_APP_CONFIG_PARAMETER_VERSION", "1");
+
+        var ssmCalls = new ArrayList<GetParameterRequest>();
+        SmallRyeConfig config = new SmallRyeConfigBuilder()
+            .withMapping(PipelineOrchestratorConfig.class)
+            .withSources(new EnvConfigSource(env, 300))
+            .withSources(new AwsDurablePinnedWorkerConfigSourceFactory(
+                req -> { throw new AssertionError("SecretsManager must not be called"); },
+                req -> {
+                    ssmCalls.add(req);
+                    if (req.name().equals(APP_CONFIG_ARN + ":1")) {
+                        return paramResponse(APP_CONFIG_ARN, 1L, ParameterType.STRING, "{\"app.page.size\":\"25\"}");
+                    }
+                    throw new AssertionError("Unexpected SSM read: " + req.name());
+                }))
+            .build();
+
+        assertEquals(1, ssmCalls.size());
+        assertEquals("true", config.getValue("pipeline.host.read-only", String.class));
+        assertEquals("true", config.getValue("pipeline.orchestrator.process-loops-disabled", String.class));
+        assertEquals("false", config.getValue("pipeline.orchestrator.worker.rest.server-enabled", String.class));
+        assertEquals("0.0.0.0", config.getValue("quarkus.http.host", String.class));
+        assertEquals("25", config.getValue("app.page.size", String.class));
+        assertTrue(config.getOptionalValue("tpf.aws.durable.worker-signing-key", String.class).isEmpty());
+    }
+
     private static Map<String, String> pinnedWorkerEnv() {
         var env = new HashMap<String, String>();
         env.put("TPF_AWS_DURABLE_PINNED_REST_WORKER", "true");

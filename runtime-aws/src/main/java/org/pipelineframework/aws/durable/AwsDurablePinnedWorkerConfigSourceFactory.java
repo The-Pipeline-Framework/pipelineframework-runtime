@@ -45,7 +45,7 @@ import tools.jackson.databind.json.JsonMapper;
 public final class AwsDurablePinnedWorkerConfigSourceFactory implements ConfigSourceFactory {
     static final String PREFIX = "tpf.aws.durable.";
     static final String ORCHESTRATOR = "pipeline.orchestrator.";
-    static final String READ_ONLY_HOST_PROPERTY = "pipeline.host.read-only";
+    public static final String READ_ONLY_HOST_PROPERTY = "pipeline.host.read-only";
     static final String DEPENDENCY_BINDINGS_JSON_PROPERTY = "tpf.dependency.bindings.json";
     static final String DEPENDENCY_BINDINGS_DIGEST_PROPERTY = "tpf.dependency.bindings.digest";
     static final String DEPENDENCY_PREFIX = "tpf.dependency.";
@@ -145,7 +145,7 @@ public final class AwsDurablePinnedWorkerConfigSourceFactory implements ConfigSo
         return List.of();
     }
 
-    static boolean isReadOnlyHost(ConfigSourceContext context) {
+    public static boolean isReadOnlyHost(ConfigSourceContext context) {
         Optional<String> raw = value(context, READ_ONLY_HOST_PROPERTY).filter(v -> !v.isBlank());
         if (raw.isEmpty()) {
             return false;
