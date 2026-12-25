@@ -25,6 +25,7 @@ export const expectedDeployability = new Map([
   ['persistence-plugin', true],
   ['persistence-sql-plugin', true],
   ['persistence-mongodb-plugin', true],
+  ['persistence-dynamodb-plugin', true],
   ['cache-plugin', true],
   ['repository-plugin', true],
   ['framework-plugins', false],

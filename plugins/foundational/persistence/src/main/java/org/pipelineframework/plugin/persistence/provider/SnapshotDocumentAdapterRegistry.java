@@ -99,6 +99,6 @@ public class SnapshotDocumentAdapterRegistry {
         Objects.requireNonNull(entity, "entity must not be null");
         return (SnapshotDocumentAdapter<T>) findFor(entity).orElseThrow(() -> new IllegalStateException(
             "No SnapshotDocumentAdapter registered for " + entity.getClass().getName()
-                + ". Ensure the type is compiled with MongoDB/document persistence enabled or register a SnapshotDocumentAdapter bean."));
+                + ". Ensure the type is compiled with MongoDB/DynamoDB document persistence enabled or register a SnapshotDocumentAdapter bean."));
     }
 }

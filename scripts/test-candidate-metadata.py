@@ -33,6 +33,7 @@ COORDS = [
     ("org.pipelineframework", "persistence-plugin", "jar"),
     ("org.pipelineframework", "persistence-sql-plugin", "jar"),
     ("org.pipelineframework", "persistence-mongodb-plugin", "jar"),
+    ("org.pipelineframework", "persistence-dynamodb-plugin", "jar"),
     ("org.pipelineframework", "repository-plugin", "jar"),
 ]
 

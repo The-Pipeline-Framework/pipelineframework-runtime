@@ -4,7 +4,7 @@
     <parent><groupId>org.pipelineframework</groupId><artifactId>pipelineframework-runtime-parent</artifactId><version>27.1.1-SNAPSHOT</version><relativePath>../../pom.xml</relativePath></parent>
     <artifactId>framework-foundational-plugins</artifactId><packaging>pom</packaging>
     <properties><maven.deploy.skip>true</maven.deploy.skip></properties>
-    <modules><module>persistence</module><module>persistence-sql</module><module>persistence-mongodb</module><module>cache</module><module>repository</module></modules>
+    <modules><module>persistence</module><module>persistence-sql</module><module>persistence-mongodb</module><module>persistence-dynamodb</module><module>cache</module><module>repository</module></modules>
     <build><plugins>
         <plugin><artifactId>maven-deploy-plugin</artifactId><configuration><skip>true</skip></configuration></plugin>
         <plugin><groupId>org.sonatype.central</groupId><artifactId>central-publishing-maven-plugin</artifactId><configuration><skipPublishing>true</skipPublishing></configuration></plugin>
