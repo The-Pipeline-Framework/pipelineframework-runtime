@@ -165,6 +165,23 @@ class JdbcSqlPersistenceProviderH2Test {
         org.mockito.Mockito.verify(conn).abort(org.mockito.ArgumentMatchers.any());
     }
 
+    @Test
+    @SuppressWarnings("unchecked")
+    void readOnlyHostSkipsSchemaBootstrapEvenWhenAutoCreateEnabled() {
+        Instance<DataSource> dsInstance = mock(Instance.class);
+        SnapshotSchemaBootstrapper bootstrapper = new SnapshotSchemaBootstrapper();
+        bootstrapper.readOnlyHost = true;
+        bootstrapper.config = config();
+        bootstrapper.sqlConfig = () -> "h2";
+        bootstrapper.schemaConfig = () -> true;
+        bootstrapper.adapterRegistry = new SnapshotSqlAdapterRegistry(List.of(ADAPTER));
+        bootstrapper.dataSourceInstance = dsInstance;
+
+        bootstrapper.bootstrapIfEnabled();
+
+        org.mockito.Mockito.verifyNoInteractions(dsInstance);
+    }
+
     private static int countRows(DataSource ds) throws Exception {
         try (Connection c = ds.getConnection();
              Statement s = c.createStatement();

@@ -44,6 +44,8 @@ import tools.jackson.databind.json.JsonMapper;
  */
 public final class AwsDurablePinnedWorkerConfigSourceFactory implements ConfigSourceFactory {
     static final String PREFIX = "tpf.aws.durable.";
+    static final String ORCHESTRATOR = "pipeline.orchestrator.";
+    public static final String READ_ONLY_HOST_PROPERTY = "pipeline.host.read-only";
     static final String DEPENDENCY_BINDINGS_JSON_PROPERTY = "tpf.dependency.bindings.json";
     static final String DEPENDENCY_BINDINGS_DIGEST_PROPERTY = "tpf.dependency.bindings.digest";
     static final String DEPENDENCY_PREFIX = "tpf.dependency.";
@@ -85,7 +87,7 @@ public final class AwsDurablePinnedWorkerConfigSourceFactory implements ConfigSo
         java.util.regex.Pattern.compile("(?i)\\b(Bearer|Basic)\\s+[A-Za-z0-9._~+/=-]{4,}"),
         java.util.regex.Pattern.compile("\\b(napi_|tpf_tok_|sk_live_|sk_test_|whsec_|ghp_|github_pat_|xox[baprs]-|AIza)"));
     private static final Set<String> RESERVED_APP_PREFIXES = Set.of(
-        "pipeline.orchestrator.", "tpf.aws.durable.", "tpf.dependency.",
+        "pipeline.host.", "pipeline.orchestrator.", "tpf.aws.durable.", "tpf.dependency.",
         "quarkus.lambda.", "quarkus.http.", "aws.", "lambda.", "java.", "jdk.");
 
     private final Function<GetSecretValueRequest, GetSecretValueResponse> secrets;
@@ -120,6 +122,9 @@ public final class AwsDurablePinnedWorkerConfigSourceFactory implements ConfigSo
 
     @Override
     public Iterable<ConfigSource> getConfigSources(ConfigSourceContext originalContext) {
+        if (isReadOnlyHost(originalContext)) {
+            return readOnlyHostSettings(originalContext);
+        }
         if (value(originalContext, PREFIX + "transition-worker-only").filter("true"::equals).isPresent()) {
             return List.of();
         }
@@ -138,6 +143,113 @@ public final class AwsDurablePinnedWorkerConfigSourceFactory implements ConfigSo
                 "AWS Durable pinned application parameters require tpf.aws.durable.pinned-rest-worker=true");
         }
         return List.of();
+    }
+
+    public static boolean isReadOnlyHost(ConfigSourceContext context) {
+        Optional<String> raw = value(context, READ_ONLY_HOST_PROPERTY).filter(v -> !v.isBlank());
+        if (raw.isEmpty()) {
+            return false;
+        }
+        String normalized = raw.get().trim();
+        if ("true".equalsIgnoreCase(normalized)) {
+            return true;
+        }
+        if ("false".equalsIgnoreCase(normalized)) {
+            return false;
+        }
+        throw new IllegalArgumentException("Unsupported boolean value for " + READ_ONLY_HOST_PROPERTY);
+    }
+
+    public Iterable<ConfigSource> readOnlyHostSettings(ConfigSourceContext context) {
+        for (String flag : List.of(
+            PREFIX + "pinned-rest-worker",
+            PREFIX + "rest-lifecycle-only",
+            PREFIX + "transition-worker-only",
+            PREFIX + "http.enabled",
+            ORCHESTRATOR + "worker.rest.server-enabled")) {
+            if (value(context, flag).filter(v -> !v.isBlank() && !"false".equalsIgnoreCase(v.trim())).isPresent()) {
+                throw new IllegalArgumentException(
+                    "Read-only host mode cannot be combined with " + flag);
+            }
+        }
+        for (String forbidden : List.of(
+            PREFIX + "deployment-validation",
+            PREFIX + "configuration",
+            PREFIX + "shared-rest-coordination",
+            PREFIX + "transition-worker-placement",
+            PREFIX + "http.coordinator-function-family",
+            PREFIX + "command-effect-table",
+            PREFIX + "query-capture-table",
+            PREFIX + "signing-source",
+            PREFIX + "resume-token-secret-arn",
+            PREFIX + "resume-token-secret-version",
+            PREFIX + "resume-token-parameter-arn",
+            PREFIX + "resume-token-parameter-version",
+            PREFIX + "worker-secret-arn",
+            PREFIX + "worker-secret-version",
+            PREFIX + "worker-parameter-arn",
+            PREFIX + "worker-parameter-version",
+            ORCHESTRATOR + "resume-token-secret",
+            ORCHESTRATOR + "worker.sqs.shared-secret",
+            ORCHESTRATOR + "worker.sqs.shared-secret-ref",
+            ORCHESTRATOR + "worker.rest.shared-secret",
+            ORCHESTRATOR + "worker.rest.shared-secret-ref")) {
+            if (value(context, forbidden).filter(v -> !v.isBlank()).isPresent()) {
+                throw new IllegalArgumentException("Read-only host mode forbids " + forbidden);
+            }
+        }
+        // Validate optional SSM parameters and dependency bindings before performing any AWS call.
+        PinnedParameter appConfigParameter = optionalParameterRequest(context, "app-config", false);
+        PinnedParameter appSecretsParameter = optionalParameterRequest(context, "app-secrets", true);
+        List<ParsedDependencyBinding> dependencyBindings = optionalDependencyBindings(
+            context, null, appConfigParameter, appSecretsParameter);
+        if (appConfigParameter != null && appSecretsParameter != null
+            && appConfigParameter.arn().equals(appSecretsParameter.arn())) {
+            throw new IllegalArgumentException("App config and app secrets parameters must be distinct");
+        }
+        var defaults = new java.util.HashMap<String, String>();
+        defaults.put(READ_ONLY_HOST_PROPERTY, "true");
+        defaults.put(ORCHESTRATOR + "process-loops-disabled", "true");
+        defaults.put(ORCHESTRATOR + "worker.rest.server-enabled", "false");
+        if (value(context, PREFIX + "pinned-rest-worker").filter(v -> !v.isBlank()).isPresent()
+            || appConfigParameter != null
+            || appSecretsParameter != null
+            || !dependencyBindings.isEmpty()
+            || value(context, "aws.lambda.function.name").filter(v -> !v.isBlank()).isPresent()
+            || value(context, "AWS_LAMBDA_FUNCTION_NAME").filter(v -> !v.isBlank()).isPresent()
+            || (System.getenv("AWS_LAMBDA_FUNCTION_NAME") != null
+                && !System.getenv("AWS_LAMBDA_FUNCTION_NAME").isBlank())) {
+            defaults.put("quarkus.http.host", "0.0.0.0");
+        }
+        var sources = new java.util.ArrayList<ConfigSource>(4);
+        sources.add(new ReadOnlyHostDefaults(defaults));
+        Map<String, String> dependencyProperties = dependencyBindings.isEmpty() ? Map.of()
+            : resolveDependencyBindings(dependencyBindings, true);
+        if (!dependencyProperties.isEmpty()) {
+            sources.add(new DependencyBindingsConfigSource(dependencyProperties));
+        }
+        Map<String, String> appConfigEntries = appConfigParameter == null ? Map.of()
+            : parseAppParameterBundle(resolveAppParameter(appConfigParameter, ParameterType.STRING, "app-config"), "app-config");
+        Map<String, String> appSecretEntries = appSecretsParameter == null ? Map.of()
+            : parseAppParameterBundle(resolveAppParameter(appSecretsParameter, ParameterType.SECURE_STRING, "app-secrets"), "app-secrets");
+        if (!appConfigEntries.isEmpty() && !appSecretEntries.isEmpty()) {
+            var configNormalized = new java.util.HashSet<String>();
+            for (String key : appConfigEntries.keySet()) {
+                configNormalized.add(normalizeAppKey(key));
+            }
+            for (String key : appSecretEntries.keySet()) {
+                if (configNormalized.contains(normalizeAppKey(key))) {
+                    throw new IllegalStateException("App config and app secrets must not define overlapping keys");
+                }
+            }
+        }
+        if (!appSecretEntries.isEmpty()) {
+            sources.add(new AppParameterConfigSource("aws-durable-app-secrets", appSecretEntries, APP_SECRETS_SOURCE_ORDINAL));
+        }
+        if (!appConfigEntries.isEmpty()) {
+            sources.add(new AppParameterConfigSource("aws-durable-app-config", appConfigEntries, APP_CONFIG_SOURCE_ORDINAL));
+        }
+        return List.copyOf(sources);
     }
 
     static Map<String, String> deploymentSettings(ConfigSourceContext context) {
@@ -266,11 +378,12 @@ public final class AwsDurablePinnedWorkerConfigSourceFactory implements ConfigSo
         // *.lambda-url.<region>.on.aws. Quarkus 4 enables strict loopback-only Host validation
         // whenever quarkus.http.host=127.0.0.1 is inherited from app defaults, silently rejecting
         // real Function URL probes with HTTP 400. Force 0.0.0.0 inside the virtual HTTP bridge.
+        resolved.put(READ_ONLY_HOST_PROPERTY, "false");
         resolved.put("quarkus.http.host", "0.0.0.0");
         var sources = new java.util.ArrayList<ConfigSource>(4);
         sources.add(new PinnedSecrets(resolved));
         Map<String, String> dependencyProperties = dependencyBindings.isEmpty() ? Map.of()
-            : resolveDependencyBindings(dependencyBindings);
+            : resolveDependencyBindings(dependencyBindings, false);
         if (!dependencyProperties.isEmpty()) {
             sources.add(new DependencyBindingsConfigSource(dependencyProperties));
         }
@@ -458,7 +571,9 @@ public final class AwsDurablePinnedWorkerConfigSourceFactory implements ConfigSo
         return parseDependencyBindings(rawJson.get(), rawDigest.get(), workerParameter, appConfigParameter, appSecretsParameter);
     }
 
-    private Map<String, String> resolveDependencyBindings(List<ParsedDependencyBinding> bindings) {
+    private Map<String, String> resolveDependencyBindings(
+        List<ParsedDependencyBinding> bindings,
+        boolean readOnlyHost) {
         var resolvedPayloadsByParamKey = new java.util.LinkedHashMap<String, DependencyCredentialPayload>();
         for (ParsedDependencyBinding binding : bindings) {
             if (!BINDING_MODE_SSM_SECRET_REF.equals(binding.bindingMode())) {
@@ -476,6 +591,12 @@ public final class AwsDurablePinnedWorkerConfigSourceFactory implements ConfigSo
         }
         var properties = new java.util.LinkedHashMap<String, String>();
         var dynamoIamBindings = new java.util.ArrayList<ParsedDependencyBinding>();
+        boolean defaultDatasourceHydrated = false;
+        PostgresUriParts queryDefaultPg = null;
+        int queryDefaultMaxPool = 0;
+        int postgresBindingCount = 0;
+        PostgresUriParts solePg = null;
+        int solePgMaxPool = 0;
         for (ParsedDependencyBinding binding : bindings) {
             String bindingPrefix = DEPENDENCY_PREFIX + "bindings." + binding.bindingId() + ".";
             String slotRoleKey = binding.slotName() + "." + binding.principalRole();
@@ -531,18 +652,16 @@ public final class AwsDurablePinnedWorkerConfigSourceFactory implements ConfigSo
                     pgParts, redisParts, objectParts, httpApiKeyParts);
             }
 
-            if ("persistence.default".equals(binding.bindingId()) && pgParts != null) {
-                properties.put("quarkus.datasource.db-kind", "postgresql");
-                properties.put("quarkus.datasource.jdbc.url", pgParts.jdbcUrl());
-                properties.put("quarkus.datasource.reactive.url", pgParts.reactiveUrl());
-                properties.put("quarkus.datasource.jdbc.max-size", Integer.toString(effectiveMaxPool));
-                properties.put("quarkus.datasource.reactive.max-size", Integer.toString(effectiveMaxPool));
-                properties.put("quarkus.datasource.jdbc.min-size", "0");
-                if (pgParts.username() != null && !pgParts.username().isBlank()) {
-                    properties.put("quarkus.datasource.username", pgParts.username());
-                }
-                if (pgParts.password() != null) {
-                    properties.put("quarkus.datasource.password", pgParts.password());
+            if (pgParts != null) {
+                postgresBindingCount++;
+                solePg = pgParts;
+                solePgMaxPool = effectiveMaxPool;
+                if ("persistence.default".equals(binding.bindingId())) {
+                    putQuarkusPostgresDatasourceProperties(properties, pgParts, effectiveMaxPool);
+                    defaultDatasourceHydrated = true;
+                } else if ("query.default".equals(binding.bindingId())) {
+                    queryDefaultPg = pgParts;
+                    queryDefaultMaxPool = effectiveMaxPool;
                 }
             }
             if ("cache.default".equals(binding.bindingId()) && redisParts != null) {
@@ -550,8 +669,33 @@ public final class AwsDurablePinnedWorkerConfigSourceFactory implements ConfigSo
                 properties.put("quarkus.redis.max-pool-size", Integer.toString(effectiveMaxPool));
             }
         }
+        if (readOnlyHost && !defaultDatasourceHydrated) {
+            if (queryDefaultPg != null) {
+                putQuarkusPostgresDatasourceProperties(properties, queryDefaultPg, queryDefaultMaxPool);
+            } else if (postgresBindingCount == 1 && solePg != null) {
+                putQuarkusPostgresDatasourceProperties(properties, solePg, solePgMaxPool);
+            }
+        }
         hydrateDynamoDbIamGrantProperties(properties, dynamoIamBindings);
         return Map.copyOf(properties);
+    }
+
+    private static void putQuarkusPostgresDatasourceProperties(
+        Map<String, String> properties,
+        PostgresUriParts pgParts,
+        int effectiveMaxPool) {
+        properties.put("quarkus.datasource.db-kind", "postgresql");
+        properties.put("quarkus.datasource.jdbc.url", pgParts.jdbcUrl());
+        properties.put("quarkus.datasource.reactive.url", pgParts.reactiveUrl());
+        properties.put("quarkus.datasource.jdbc.max-size", Integer.toString(effectiveMaxPool));
+        properties.put("quarkus.datasource.reactive.max-size", Integer.toString(effectiveMaxPool));
+        properties.put("quarkus.datasource.jdbc.min-size", "0");
+        if (pgParts.username() != null && !pgParts.username().isBlank()) {
+            properties.put("quarkus.datasource.username", pgParts.username());
+        }
+        if (pgParts.password() != null) {
+            properties.put("quarkus.datasource.password", pgParts.password());
+        }
     }
 
     private static void putIamGrantProperties(
@@ -1549,6 +1693,16 @@ public final class AwsDurablePinnedWorkerConfigSourceFactory implements ConfigSo
         @Override public Set<String> getPropertyNames() { return values.keySet(); }
         @Override public String getValue(String name) { return values.get(name); }
         @Override public String getName() { return "aws-durable-pinned-signing-keys"; }
+        @Override public int getOrdinal() { return PINNED_SOURCE_ORDINAL; }
+        @Override public String toString() { return getName(); }
+    }
+
+    private record ReadOnlyHostDefaults(Map<String, String> values) implements ConfigSource {
+        private ReadOnlyHostDefaults { values = Map.copyOf(values); }
+        @Override public Map<String, String> getProperties() { return values; }
+        @Override public Set<String> getPropertyNames() { return values.keySet(); }
+        @Override public String getValue(String name) { return values.get(name); }
+        @Override public String getName() { return "aws-durable-read-only-host-defaults"; }
         @Override public int getOrdinal() { return PINNED_SOURCE_ORDINAL; }
         @Override public String toString() { return getName(); }
     }

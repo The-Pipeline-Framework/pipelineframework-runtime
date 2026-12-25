@@ -165,6 +165,18 @@ class SqsAwaitCompletionPollerTest {
     }
 
     @Test
+    void readOnlyHostSkipsStartupStartPollingAndPollOnce() {
+        poller.readOnlyHost = true;
+
+        assertDoesNotThrow(() -> poller.onStartup(null));
+        assertDoesNotThrow(() -> poller.startPolling(enabledConfig()));
+        assertDoesNotThrow(() -> awaitPoll(enabledConfig()));
+
+        verify(client, never()).receiveMessage(any(ReceiveMessageRequest.class));
+        verify(executionService, never()).completeAwaitInteraction(any(AwaitCompletionCommand.class));
+    }
+
+    @Test
     void pollOnceUsesConfiguredReceiveSettings() {
         when(client.receiveMessage(any(ReceiveMessageRequest.class)))
             .thenReturn(ReceiveMessageResponse.builder().messages(List.of()).build());

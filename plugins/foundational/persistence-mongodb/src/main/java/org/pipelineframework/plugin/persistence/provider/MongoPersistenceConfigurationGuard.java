@@ -24,6 +24,7 @@ import jakarta.interceptor.Interceptor;
 
 import io.quarkus.arc.Unremovable;
 import io.quarkus.runtime.StartupEvent;
+import org.eclipse.microprofile.config.inject.ConfigProperty;
 import org.pipelineframework.plugin.persistence.PersistenceConfig;
 
 /**
@@ -33,6 +34,10 @@ import org.pipelineframework.plugin.persistence.PersistenceConfig;
 @ApplicationScoped
 @Unremovable
 public class MongoPersistenceConfigurationGuard {
+
+    @Inject
+    @ConfigProperty(name = "pipeline.host.read-only", defaultValue = "false")
+    boolean readOnlyHost;
 
     @Inject
     PersistenceConfig persistenceConfig;
@@ -48,7 +53,7 @@ public class MongoPersistenceConfigurationGuard {
     }
 
     void validate() {
-        if (mongoProvider == null) {
+        if (readOnlyHost || mongoProvider == null) {
             return;
         }
         boolean explicitlySelected = isMongoExplicitlySelected();

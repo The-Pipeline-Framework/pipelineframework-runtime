@@ -21,6 +21,7 @@ import io.quarkus.runtime.StartupEvent;
 import io.smallrye.mutiny.Multi;
 import io.smallrye.mutiny.Uni;
 import org.eclipse.microprofile.config.ConfigProvider;
+import org.eclipse.microprofile.config.inject.ConfigProperty;
 import org.jboss.logging.Logger;
 import org.pipelineframework.orchestrator.PipelineOrchestratorConfig;
 import org.pipelineframework.orchestrator.SqsInboundMessage;
@@ -49,6 +50,10 @@ public class SqsAwaitCompletionPoller {
     private static final int DEFAULT_WAIT_TIME_SECONDS = 1;
     private static final int DEFAULT_MAX_MESSAGES = 1;
     static final int RECEIVE_LOOP_CONCURRENCY = 4;
+
+    @Inject
+    @ConfigProperty(name = "pipeline.host.read-only", defaultValue = "false")
+    boolean readOnlyHost;
 
     @Inject
     PipelineOrchestratorConfig orchestratorConfig;
@@ -83,14 +88,14 @@ public class SqsAwaitCompletionPoller {
     }
 
     void onStartup(@Observes StartupEvent event) {
-        if (orchestratorConfig.processLoopsDisabled()) {
+        if (readOnlyHost || orchestratorConfig.processLoopsDisabled()) {
             return;
         }
         startPolling(SqsAwaitPollerConfig.fromRuntime());
     }
 
     synchronized void startPolling(SqsAwaitPollerConfig config) {
-        if (!config.enabled() || running) {
+        if (readOnlyHost || !config.enabled() || running) {
             return;
         }
         if (shutdownCoordinator != null && shutdownCoordinator.isDraining()) {
@@ -155,7 +160,7 @@ public class SqsAwaitCompletionPoller {
     }
 
     private Uni<ReceivedMessages> receiveMessages(SqsAwaitPollerConfig config) {
-        if (!config.enabled()) {
+        if (readOnlyHost || !config.enabled()) {
             return Uni.createFrom().item(new ReceivedMessages("", List.of()));
         }
         ensureExecutors(config.maxMessages());

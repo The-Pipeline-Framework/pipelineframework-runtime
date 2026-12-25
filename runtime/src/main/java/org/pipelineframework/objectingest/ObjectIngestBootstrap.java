@@ -9,6 +9,7 @@ import jakarta.enterprise.inject.Instance;
 import jakarta.inject.Inject;
 
 import io.quarkus.runtime.StartupEvent;
+import org.eclipse.microprofile.config.inject.ConfigProperty;
 import org.jboss.logging.Logger;
 import org.pipelineframework.PipelineExecutionService;
 import org.pipelineframework.connector.ConnectorBindingRegistry;
@@ -27,6 +28,10 @@ public class ObjectIngestBootstrap {
     private static final Logger LOG = Logger.getLogger(ObjectIngestBootstrap.class);
 
     @Inject
+    @ConfigProperty(name = "pipeline.host.read-only", defaultValue = "false")
+    boolean readOnlyHost;
+
+    @Inject
     PipelineOrchestratorConfig orchestratorConfig;
 
     @Inject
@@ -41,6 +46,9 @@ public class ObjectIngestBootstrap {
     private volatile ObjectIngestRunner runner;
 
     void onStartup(@Observes StartupEvent event) {
+        if (readOnlyHost) {
+            return;
+        }
         if (!autostartEnabled()) {
             LOG.info("Object ingest autostart disabled; waiting for explicit runner invocation.");
             return;

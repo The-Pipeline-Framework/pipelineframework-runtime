@@ -19,6 +19,7 @@ import jakarta.ws.rs.core.Response;
 
 import io.smallrye.mutiny.Uni;
 import io.smallrye.common.annotation.Blocking;
+import org.eclipse.microprofile.config.inject.ConfigProperty;
 import org.jboss.logging.Logger;
 import org.pipelineframework.PipelineExecutionService;
 import org.pipelineframework.config.pipeline.PipelineJson;
@@ -38,6 +39,10 @@ public class RestTransitionWorkerResource {
 
     private static final Logger LOG = Logger.getLogger(RestTransitionWorkerResource.class);
     private static final ObjectMapper JSON = PipelineJson.mapper();
+
+    @Inject
+    @ConfigProperty(name = "pipeline.host.read-only", defaultValue = "false")
+    boolean readOnlyHost;
 
     @Inject
     PipelineOrchestratorConfig orchestratorConfig;
@@ -67,6 +72,14 @@ public class RestTransitionWorkerResource {
 
     @PostConstruct
     void validateServerConfig() {
+        if (readOnlyHost) {
+            if (orchestratorConfig != null && orchestratorConfig.workerRest().serverEnabled()) {
+                throw new IllegalStateException(
+                    "pipeline.host.read-only=true cannot be combined with "
+                        + "pipeline.orchestrator.worker.rest.server-enabled=true");
+            }
+            return;
+        }
         if (!orchestratorConfig.workerRest().serverEnabled()) {
             return;
         }
@@ -100,7 +113,7 @@ public class RestTransitionWorkerResource {
         @HeaderParam(TransitionWorkerSignature.SIGNATURE_HEADER) String signature,
         byte[] body
     ) {
-        if (!orchestratorConfig.workerRest().serverEnabled()) {
+        if (readOnlyHost || !orchestratorConfig.workerRest().serverEnabled()) {
             return Uni.createFrom().item(Response.status(Response.Status.NOT_FOUND).build());
         }
         int payloadCap = budgetsConfig == null
@@ -187,7 +200,7 @@ public class RestTransitionWorkerResource {
         @HeaderParam(TransitionWorkerSignature.SIGNATURE_HEADER) String signature,
         byte[] body
     ) {
-        if (!orchestratorConfig.workerRest().serverEnabled()) {
+        if (readOnlyHost || !orchestratorConfig.workerRest().serverEnabled()) {
             return Uni.createFrom().item(Response.status(Response.Status.NOT_FOUND).build());
         }
         int payloadCap = budgetsConfig == null
@@ -234,7 +247,7 @@ public class RestTransitionWorkerResource {
         @HeaderParam(TransitionWorkerSignature.NONCE_HEADER) String nonce,
         @HeaderParam(TransitionWorkerSignature.SIGNATURE_HEADER) String signature
     ) {
-        if (!orchestratorConfig.workerRest().serverEnabled()) {
+        if (readOnlyHost || !orchestratorConfig.workerRest().serverEnabled()) {
             return Uni.createFrom().item(Response.status(Response.Status.NOT_FOUND).build());
         }
         Response authFailure = authenticate(

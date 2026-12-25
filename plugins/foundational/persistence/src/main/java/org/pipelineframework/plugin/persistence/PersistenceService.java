@@ -37,6 +37,7 @@ import io.smallrye.mutiny.Uni;
 import io.smallrye.mutiny.subscription.Cancellable;
 import io.vertx.core.Context;
 import io.vertx.core.Vertx;
+import org.eclipse.microprofile.config.inject.ConfigProperty;
 import org.jboss.logging.Logger;
 import org.pipelineframework.blocking.BlockingExecutions;
 import org.pipelineframework.config.PipelineConfig;
@@ -81,6 +82,10 @@ public class PersistenceService<T> implements ReactiveStreamSideEffectService<T>
     private final Logger logger = Logger.getLogger(PersistenceService.class);
 
     @Inject
+    @ConfigProperty(name = "pipeline.host.read-only", defaultValue = "false")
+    boolean readOnlyHost;
+
+    @Inject
     PersistenceManager persistenceManager;
 
     @Inject
@@ -106,6 +111,10 @@ public class PersistenceService<T> implements ReactiveStreamSideEffectService<T>
      */
     @Override
     public Uni<T> process(T item) {
+        if (readOnlyHost) {
+            return Uni.createFrom().failure(
+                new IllegalStateException("Write persistence is disabled when pipeline.host.read-only=true"));
+        }
         logger.debugf("PersistenceService.process() called with item: %s (class: %s)",
             item != null ? item.toString() : "null",
             item != null ? item.getClass().getName() : "null");
@@ -162,6 +171,10 @@ public class PersistenceService<T> implements ReactiveStreamSideEffectService<T>
      */
     @Override
     public Multi<T> process(Multi<T> input) {
+        if (readOnlyHost) {
+            return Multi.createFrom().failure(
+                new IllegalStateException("Write persistence is disabled when pipeline.host.read-only=true"));
+        }
         if (input == null) {
             return Multi.createFrom().failure(new IllegalArgumentException("input stream must not be null"));
         }
@@ -390,6 +403,10 @@ public class PersistenceService<T> implements ReactiveStreamSideEffectService<T>
      * @return the persisted representation
      */
     protected <R> Uni<R> persistRepresentation(R representation) {
+        if (readOnlyHost) {
+            return Uni.createFrom().failure(
+                new IllegalStateException("Write persistence is disabled when pipeline.host.read-only=true"));
+        }
         java.util.Objects.requireNonNull(representation, "representation must not be null");
         logger.debugf("Using persistenceManager: %s to persist item of type: %s",
             persistenceManager != null ? persistenceManager.getClass().getName() : "null",

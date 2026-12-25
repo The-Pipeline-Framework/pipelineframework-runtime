@@ -60,4 +60,18 @@ class ObjectIngestBootstrapTest {
 
         verifyNoInteractions(bootstrap.orchestratorConfig, bootstrap.executionService, bootstrap.telemetry);
     }
+
+    @Test
+    void onStartupSkipsWhenReadOnlyHostEnabled() {
+        System.setProperty("pipeline.object-ingest.autostart", "true");
+        ObjectIngestBootstrap bootstrap = new ObjectIngestBootstrap();
+        bootstrap.readOnlyHost = true;
+        bootstrap.orchestratorConfig = mock(PipelineOrchestratorConfig.class);
+        bootstrap.executionService = mock(PipelineExecutionService.class);
+        bootstrap.telemetry = mock(Instance.class);
+
+        bootstrap.onStartup(null);
+
+        verifyNoInteractions(bootstrap.orchestratorConfig, bootstrap.executionService, bootstrap.telemetry);
+    }
 }

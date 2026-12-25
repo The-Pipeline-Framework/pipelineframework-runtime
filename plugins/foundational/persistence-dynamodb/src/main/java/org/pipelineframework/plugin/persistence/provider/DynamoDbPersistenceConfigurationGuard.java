@@ -28,6 +28,7 @@ import jakarta.interceptor.Interceptor;
 
 import io.quarkus.arc.Unremovable;
 import io.quarkus.runtime.StartupEvent;
+import org.eclipse.microprofile.config.inject.ConfigProperty;
 import org.pipelineframework.persistence.document.DocumentCollectionSpec;
 import org.pipelineframework.persistence.document.DocumentFieldSpec;
 import org.pipelineframework.persistence.document.SnapshotDocumentAdapter;
@@ -43,6 +44,10 @@ import org.pipelineframework.plugin.persistence.PersistenceConfig;
 public class DynamoDbPersistenceConfigurationGuard {
 
     @Inject
+    @ConfigProperty(name = "pipeline.host.read-only", defaultValue = "false")
+    boolean readOnlyHost;
+
+    @Inject
     PersistenceConfig persistenceConfig;
 
     @Inject
@@ -56,7 +61,7 @@ public class DynamoDbPersistenceConfigurationGuard {
     }
 
     void validateAndBootstrap() {
-        if (dynamoProvider == null) {
+        if (readOnlyHost || dynamoProvider == null) {
             return;
         }
         boolean explicitlySelected = isDynamoExplicitlySelected();

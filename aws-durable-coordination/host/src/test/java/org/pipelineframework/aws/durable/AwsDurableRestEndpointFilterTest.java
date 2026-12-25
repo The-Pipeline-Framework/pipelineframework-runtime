@@ -8,6 +8,8 @@ import org.pipelineframework.awaitable.RestAwaitLifecycleProtocol;
 import org.pipelineframework.command.RestCommandEffectProtocol;
 import org.pipelineframework.orchestrator.RestTransitionWorkerProtocol;
 
+import static org.junit.jupiter.api.Assertions.assertDoesNotThrow;
+import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.Mockito.*;
 
@@ -58,6 +60,45 @@ class AwsDurableRestEndpointFilterTest {
             filter.filter(blocked);
             verify(blocked).abortWith(argThat(response -> response.getStatus() == Response.Status.NOT_FOUND.getStatusCode()));
         }
+
+        var queryPost = request("POST", "/app/queries/list-items");
+        filter.filter(queryPost);
+        verify(queryPost).abortWith(argThat(response -> response.getStatus() == Response.Status.NOT_FOUND.getStatusCode()));
+
+        var queryGet = request("GET", "/app/queries/item-summary");
+        filter.filter(queryGet);
+        verify(queryGet).abortWith(argThat(response -> response.getStatus() == Response.Status.NOT_FOUND.getStatusCode()));
+    }
+
+    @Test
+    void readOnlyHostAllowsQueryRoutesAndFailsClosedWhenCombinedWithDurableRoles() {
+        var readOnly = new AwsDurableRestEndpointFilter();
+        readOnly.readOnlyHost = true;
+        assertDoesNotThrow(readOnly::validateMode);
+
+        var queryPost = request("POST", "/app/queries/list-items");
+        readOnly.filter(queryPost);
+        verify(queryPost, never()).abortWith(any());
+
+        var queryGet = request("GET", "/app/queries/item-summary");
+        readOnly.filter(queryGet);
+        verify(queryGet, never()).abortWith(any());
+
+        var conflictingWorker = new AwsDurableRestEndpointFilter();
+        conflictingWorker.readOnlyHost = true;
+        conflictingWorker.worker = true;
+        assertThrows(IllegalStateException.class, conflictingWorker::validateMode);
+        var blockedWorkerQuery = request("GET", "/app/queries/item-summary");
+        conflictingWorker.filter(blockedWorkerQuery);
+        verify(blockedWorkerQuery).abortWith(argThat(response -> response.getStatus() == Response.Status.NOT_FOUND.getStatusCode()));
+
+        var conflictingLifecycle = new AwsDurableRestEndpointFilter();
+        conflictingLifecycle.readOnlyHost = true;
+        conflictingLifecycle.lifecycle = true;
+        assertThrows(IllegalStateException.class, conflictingLifecycle::validateMode);
+        var blockedLifecycleQuery = request("POST", "/app/queries/list-items");
+        conflictingLifecycle.filter(blockedLifecycleQuery);
+        verify(blockedLifecycleQuery).abortWith(argThat(response -> response.getStatus() == Response.Status.NOT_FOUND.getStatusCode()));
     }
 
     private static ContainerRequestContext request(String method, String path) {

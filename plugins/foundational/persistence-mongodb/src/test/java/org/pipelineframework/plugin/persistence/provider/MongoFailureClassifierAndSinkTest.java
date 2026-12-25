@@ -182,5 +182,8 @@ class MongoFailureClassifierAndSinkTest {
         IllegalStateException failure = assertThrows(IllegalStateException.class, guard::validate);
         assertTrue(failure.getMessage().contains("persistence.mongodb.database"));
         assertFalse(provider.isBlocking());
+
+        guard.readOnlyHost = true;
+        guard.validate();
     }
 }

@@ -13,6 +13,7 @@ import jakarta.enterprise.event.Observes;
 import jakarta.inject.Inject;
 
 import io.quarkus.runtime.StartupEvent;
+import org.eclipse.microprofile.config.inject.ConfigProperty;
 import org.jboss.logging.Logger;
 import org.pipelineframework.orchestrator.OrchestratorMode;
 import org.pipelineframework.orchestrator.CoordinationHost;
@@ -27,6 +28,10 @@ import org.pipelineframework.runtime.PipelineShutdownCoordinator;
 class QueueAsyncSweepLoopHost {
 
   private static final Logger LOG = Logger.getLogger(QueueAsyncSweepLoopHost.class);
+
+  @Inject
+  @ConfigProperty(name = "pipeline.host.read-only", defaultValue = "false")
+  boolean readOnlyHost;
 
   @Inject
   PipelineOrchestratorConfig orchestratorConfig;
@@ -65,6 +70,9 @@ class QueueAsyncSweepLoopHost {
   }
 
   synchronized void start() {
+    if (readOnlyHost) {
+      return;
+    }
     CoordinationHost host = orchestratorConfig.coordinationHost();
     if (orchestratorConfig.mode() != OrchestratorMode.QUEUE_ASYNC
         || orchestratorConfig.processLoopsDisabled()

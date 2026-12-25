@@ -24,6 +24,7 @@ import jakarta.interceptor.Interceptor;
 
 import io.quarkus.arc.Unremovable;
 import io.quarkus.runtime.StartupEvent;
+import org.eclipse.microprofile.config.inject.ConfigProperty;
 import org.pipelineframework.persistence.sql.SqlDialects;
 
 /**
@@ -34,6 +35,10 @@ import org.pipelineframework.persistence.sql.SqlDialects;
 public class SqlPersistenceConfigurationGuard {
 
     @Inject
+    @ConfigProperty(name = "pipeline.host.read-only", defaultValue = "false")
+    boolean readOnlyHost;
+
+    @Inject
     SqlPersistenceConfig sqlConfig;
 
     void onStart(@Observes @Priority(Interceptor.Priority.APPLICATION + 600) StartupEvent event) {
@@ -41,7 +46,7 @@ public class SqlPersistenceConfigurationGuard {
     }
 
     void validate() {
-        if (sqlConfig == null) {
+        if (readOnlyHost || sqlConfig == null) {
             return;
         }
         String dialect = sqlConfig.dialect();

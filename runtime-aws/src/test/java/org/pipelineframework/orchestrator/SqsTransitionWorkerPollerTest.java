@@ -245,6 +245,21 @@ class SqsTransitionWorkerPollerTest {
         assertTrue(error.getMessage().contains("pipeline.orchestrator.worker.sqs.shared-secret"));
     }
 
+    @Test
+    void readOnlyHostSkipsValidationStartupAndPollingWhenSqsConfigAbsent() {
+        poller.readOnlyHost = true;
+        when(sqsWorkerConfig.requestQueueUrl()).thenReturn(Optional.empty());
+        when(sqsWorkerConfig.responseQueueUrl()).thenReturn(Optional.empty());
+        when(sqsWorkerConfig.sharedSecret()).thenReturn(Optional.empty());
+        when(sqsWorkerConfig.sharedSecretRef()).thenReturn(Optional.empty());
+
+        poller.validateServerConfig();
+        poller.onStartup(null);
+        assertEquals(0, poller.pollOnce());
+
+        verify(client, never()).receiveMessage(any(ReceiveMessageRequest.class));
+    }
+
     private TransitionCommandEnvelope envelope() {
         return TransitionEnvelopeFixtures.envelope(payloadCodec);
     }
