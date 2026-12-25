@@ -6,7 +6,9 @@ import java.util.Objects;
 import java.util.Optional;
 import java.util.OptionalInt;
 import java.util.concurrent.atomic.AtomicLong;
+import java.util.concurrent.atomic.AtomicReference;
 import java.util.function.Function;
+import java.util.function.LongSupplier;
 import java.util.function.Supplier;
 
 import io.smallrye.mutiny.Uni;
@@ -53,6 +55,7 @@ class QueueAsyncSegmentPipeline {
   private final Function<ExecutionRecord<?, ?>, OptionalInt> pipelineStepCount;
   private final SegmentCommitEffects segmentCommitEffects;
   private final SegmentPerimeterGuard perimeterGuard;
+  LongSupplier nanoClock = System::nanoTime;
 
   QueueAsyncSegmentPipeline(
       PipelineOrchestratorConfig orchestratorConfig,
@@ -96,7 +99,7 @@ class QueueAsyncSegmentPipeline {
     this.saturatedDelay = Objects.requireNonNull(saturatedDelay, "saturatedDelay must not be null");
     this.pipelineStepCount = Objects.requireNonNull(pipelineStepCount, "pipelineStepCount must not be null");
     this.segmentCommitEffects = Objects.requireNonNull(segmentCommitEffects, "segmentCommitEffects must not be null");
-    this.perimeterGuard = new SegmentPerimeterGuard(executionStateStore, stepUsageRecorder, segmentBoundaryLedger);
+    this.perimeterGuard = new SegmentPerimeterGuard(executionStateStore, stepUsageRecorder, segmentBoundaryLedger, () -> nanoClock.getAsLong());
   }
 
   Uni<Void> process(
@@ -159,8 +162,8 @@ class QueueAsyncSegmentPipeline {
         return segmentCommitEffects.fail(segment, maxStepsViolation.get())
             .chain(() -> perimeterGuard.recordRunawayBound(segment));
       }
-      AtomicLong workerStartNanos = new AtomicLong(0L);
-      AtomicLong workerEndNanos = new AtomicLong(0L);
+      AtomicReference<Long> workerStartNanos = new AtomicReference<>();
+      AtomicReference<Long> workerEndNanos = new AtomicReference<>();
       AtomicLong requestBytes = new AtomicLong(0L);
       return segmentBoundaryLedger.get()
           .recordSegmentAttemptStarted(record, segment.transitionKey(), claimedAtEpochMs)
@@ -182,7 +185,7 @@ class QueueAsyncSegmentPipeline {
   }
 
   private Uni<TransitionResultEnvelope> executeTransition(ClaimedSegment segment, PipelineTransitionWorker worker,
-      AtomicLong requestBytesOut, AtomicLong workerStartNanosOut, AtomicLong workerEndNanosOut) {
+      AtomicLong requestBytesOut, AtomicReference<Long> workerStartNanosOut, AtomicReference<Long> workerEndNanosOut) {
     boolean atRootEnd = isCoordinatorTerminalMaterialization(segment);
     if (atRootEnd && !segment.resumesFromAwait()) {
       return Uni.createFrom().item(withRetainedPageCompletion(
@@ -199,8 +202,8 @@ class QueueAsyncSegmentPipeline {
       return perimeterGuard.checkOutboundPayloadAsync(segment.record(), command)
           .invoke(requestBytesOut::set)
           .chain(() -> transitionWorkerExecutor.execute(worker, command,
-                  () -> workerStartNanosOut.compareAndSet(0L, System.nanoTime()))
-              .onTermination().invoke(() -> workerEndNanosOut.compareAndSet(0L, System.nanoTime())))
+                  () -> workerStartNanosOut.compareAndSet(null, nanoClock.getAsLong()))
+              .onTermination().invoke(() -> workerEndNanosOut.compareAndSet(null, nanoClock.getAsLong())))
           .chain(result -> perimeterGuard.checkReturnPayloadAsync(segment.record(), result))
           .chain(result -> normalizeTerminalAwaitResult(segment, result));
     });
@@ -245,20 +248,15 @@ class QueueAsyncSegmentPipeline {
   }
 
   private static List<?> terminalOutputItems(ClaimedSegment segment, Object payload) {
-    if (segment.record().resultShape() == ExecutionResultShape.SINGLE) {
-      return List.of(payload);
-    }
-    if (payload instanceof Iterable<?> items) {
-      return java.util.stream.StreamSupport.stream(items.spliterator(), false).toList();
-    }
+    if (segment.record().resultShape() == ExecutionResultShape.SINGLE) return List.of(payload);
+    if (payload instanceof Iterable<?> items) return java.util.stream.StreamSupport.stream(items.spliterator(), false).toList();
     return List.of(payload);
   }
 
   private Uni<Object> inputPayload(ClaimedSegment segment) {
-    if (!segment.resumesFromAwait()) {
-      return Uni.createFrom().item(segment.record().inputPayload());
-    }
-    return awaitCoordinator.loadResumeInput(segment.record().tenantId(), segment.record().awaitUnitId());
+    return segment.resumesFromAwait()
+        ? awaitCoordinator.loadResumeInput(segment.record().tenantId(), segment.record().awaitUnitId())
+        : Uni.createFrom().item(segment.record().inputPayload());
   }
 
   private Uni<SegmentCommitPlan> suspendedPlan(ClaimedSegment segment, Throwable failure) {

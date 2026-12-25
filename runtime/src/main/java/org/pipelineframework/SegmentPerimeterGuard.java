@@ -3,8 +3,10 @@ package org.pipelineframework;
 import java.nio.charset.StandardCharsets;
 import java.time.Duration;
 import java.util.List;
+import java.util.Objects;
 import java.util.Optional;
 import java.util.OptionalInt;
+import java.util.function.LongSupplier;
 import java.util.function.Supplier;
 
 import io.smallrye.mutiny.Uni;
@@ -45,14 +47,24 @@ final class SegmentPerimeterGuard {
   private final ExecutionStateStore executionStateStore;
   private final CoordinatorStepUsageRecorder stepUsageRecorder;
   private final Supplier<SegmentBoundaryLedger> segmentBoundaryLedger;
+  private final LongSupplier nanoClock;
 
   SegmentPerimeterGuard(
       ExecutionStateStore executionStateStore,
       CoordinatorStepUsageRecorder stepUsageRecorder,
       Supplier<SegmentBoundaryLedger> segmentBoundaryLedger) {
+    this(executionStateStore, stepUsageRecorder, segmentBoundaryLedger, System::nanoTime);
+  }
+
+  SegmentPerimeterGuard(
+      ExecutionStateStore executionStateStore,
+      CoordinatorStepUsageRecorder stepUsageRecorder,
+      Supplier<SegmentBoundaryLedger> segmentBoundaryLedger,
+      LongSupplier nanoClock) {
     this.executionStateStore = executionStateStore;
     this.stepUsageRecorder = stepUsageRecorder;
     this.segmentBoundaryLedger = segmentBoundaryLedger;
+    this.nanoClock = Objects.requireNonNull(nanoClock, "nanoClock must not be null");
   }
 
   Uni<Void> deferIfRunnable(
@@ -221,10 +233,10 @@ final class SegmentPerimeterGuard {
       ClaimedSegment segment,
       PipelineTransitionWorker worker,
       TransitionResultEnvelope result,
-      long startNanos,
-      long workerEndNanos,
+      Long startNanos,
+      Long workerEndNanos,
       long requestBytes) {
-    long wallMs = measuredWorkerWallMs(startNanos, workerEndNanos);
+    long wallMs = measuredWorkerWallMs(startNanos, workerEndNanos, nanoClock);
     long responseBytes = estimateResponsePayloadBytes(result);
     StepUsageStatus status = usageStatusForResult(result);
     long finishedDelta = finishedItemDelta(segment, result);
@@ -236,10 +248,10 @@ final class SegmentPerimeterGuard {
   Uni<Void> recordSuspended(
       ClaimedSegment segment,
       PipelineTransitionWorker worker,
-      long startNanos,
-      long workerEndNanos,
+      Long startNanos,
+      Long workerEndNanos,
       long requestBytes) {
-    long wallMs = measuredWorkerWallMs(startNanos, workerEndNanos);
+    long wallMs = measuredWorkerWallMs(startNanos, workerEndNanos, nanoClock);
     return record(segment.record(), segment.transitionKey(), "step-return",
         wallMs, declaredMemoryMb(worker, segment.record()),
         requestBytes, 0L, StepUsageStatus.WAITING_EXTERNAL, 0L, System.currentTimeMillis());
@@ -249,21 +261,21 @@ final class SegmentPerimeterGuard {
       ClaimedSegment segment,
       PipelineTransitionWorker worker,
       Throwable failure,
-      long startNanos,
-      long workerEndNanos,
+      Long startNanos,
+      Long workerEndNanos,
       long requestBytes) {
-    long wallMs = measuredWorkerWallMs(startNanos, workerEndNanos);
+    long wallMs = measuredWorkerWallMs(startNanos, workerEndNanos, nanoClock);
     return record(segment.record(), segment.transitionKey(), "step-return",
         wallMs, declaredMemoryMb(worker, segment.record()),
         requestBytes, payloadTooLargeBytes(failure), usageStatusForFailure(failure), 0L,
         System.currentTimeMillis());
   }
 
-  private static long measuredWorkerWallMs(long workerStartNanos, long workerEndNanos) {
-    if (workerStartNanos <= 0L) {
+  static long measuredWorkerWallMs(Long workerStartNanos, Long workerEndNanos, LongSupplier nanoClock) {
+    if (workerStartNanos == null) {
       return 0L;
     }
-    long endNanos = workerEndNanos > 0L ? workerEndNanos : System.nanoTime();
+    long endNanos = workerEndNanos != null ? workerEndNanos : nanoClock.getAsLong();
     return CoordinatorStepUsageRecorder.elapsedWallMs(workerStartNanos, endNanos, Optional.empty());
   }
 

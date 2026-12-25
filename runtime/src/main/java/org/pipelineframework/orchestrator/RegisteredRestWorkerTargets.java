@@ -9,6 +9,7 @@ import java.util.Optional;
 import java.util.Set;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.ConcurrentMap;
+import java.util.concurrent.atomic.AtomicReference;
 import java.util.function.LongSupplier;
 import java.util.stream.Collectors;
 
@@ -154,18 +155,37 @@ public class RegisteredRestWorkerTargets implements PipelineTransitionWorker {
 
     public Uni<Void> verifyRegistration(PipelineWorkerRegistration registration) {
         if (!enabled(config)) return Uni.createFrom().voidItem();
-        return targets().invoke(snapshot -> requireRegistration(snapshot, registration)).replaceWithVoid();
+        return targets().chain(snapshot -> {
+            if (matchesRegistration(snapshot, registration)) {
+                return Uni.createFrom().voidItem();
+            }
+            if (targetSource().isPresent()) {
+                return refreshTargets().invoke(refreshed -> {
+                    if (refreshed == snapshot || !matchesRegistration(refreshed, registration)) {
+                        throw new IllegalArgumentException("Worker registration does not match a server-owned target binding");
+                    }
+                }).replaceWithVoid();
+            }
+            return Uni.createFrom().failure(
+                new IllegalArgumentException("Worker registration does not match a server-owned target binding"));
+        });
     }
 
     private void requireRegistration(Map<String, PipelineOrchestratorConfig.RegisteredRestTargetConfig> snapshot,
                                      PipelineWorkerRegistration registration) {
-        boolean bound = snapshot.values().stream().anyMatch(target ->
+        if (!matchesRegistration(snapshot, registration)) {
+            throw new IllegalArgumentException("Worker registration does not match a server-owned target binding");
+        }
+    }
+
+    private boolean matchesRegistration(Map<String, PipelineOrchestratorConfig.RegisteredRestTargetConfig> snapshot,
+                                        PipelineWorkerRegistration registration) {
+        return snapshot.values().stream().anyMatch(target ->
             target.tenantId().equals(registration.tenantId()) && target.pipelineId().equals(registration.pipelineId())
                 && target.workerId().equals(registration.workerId()) && target.contractVersion().equals(registration.contractVersion())
                 && target.releaseVersion().equals(registration.releaseVersion()) && target.protocol().equals(registration.protocol())
                 && target.artifactId().equals(registration.artifactId()) && target.artifactDigest().equals(registration.artifactDigest())
                 && endpoint(target.endpoint()).equals(endpoint(registration.endpoint())));
-        if (!bound) throw new IllegalArgumentException("Worker registration does not match a server-owned target binding");
     }
 
     public Uni<PipelineWorkerAvailabilityResult> check(PipelineWorkerAvailabilityRequest request) {
@@ -229,9 +249,11 @@ public class RegisteredRestWorkerTargets implements PipelineTransitionWorker {
     }
 
     /**
-     * Resolves the pinned REST worker target, invokes {@code onWorkerDispatchStart} right before
-     * dispatching the HTTP transition request (excluding coordinator target discovery/probing from
-     * worker wall-time measurement), and evicts cached verification on transport/auth failures.
+     * Resolves the pinned REST worker target, passes {@code onWorkerDispatchStart} into
+     * {@link RestPipelineTransitionWorker} so it runs immediately before {@code sendAsync()}
+     * (excluding coordinator target discovery/probing, policy resolution, and request signing from
+     * worker wall-time measurement), and evicts cached target and binding verifier state on
+     * transport/auth failures.
      */
     public Uni<TransitionResultEnvelope> executeTransition(
         TransitionCommandEnvelope command,
@@ -240,13 +262,13 @@ public class RegisteredRestWorkerTargets implements PipelineTransitionWorker {
             command.contractVersion(), command.releaseVersion(), "", "");
         // Never recover an execution failure by dispatching to another replica: the remote outcome may be unknown.
         // Capability encodings describe the wire envelope, not the command's encoded application payload.
-        return resolveExecution(request, command.executionId()).chain(selected -> {
-            if (onWorkerDispatchStart != null) {
-                onWorkerDispatchStart.run();
-            }
-            return rest.executeTransition(command, endpoint(selected.target().endpoint()), selected.target().sharedSecretRef())
-                .onFailure().invoke(failure -> selected.cacheKey().ifPresent(verifiedTargets::remove));
-        });
+        return resolveExecution(request, command.executionId()).chain(selected ->
+            rest.executeTransition(
+                    command,
+                    endpoint(selected.target().endpoint()),
+                    selected.target().sharedSecretRef(),
+                    onWorkerDispatchStart)
+                .onFailure().invoke(failure -> invalidateVerifiedTarget(selected.cacheKey(), selected.binding())));
     }
 
     /** Uses the same scoped Release/worker binding for pure typed Await operations. */
@@ -256,7 +278,16 @@ public class RegisteredRestWorkerTargets implements PipelineTransitionWorker {
             operation.contractVersion(), operation.releaseVersion(), "", "");
         return resolveExecution(request, operation.executionId()).chain(selected -> rest.executeAwaitValueOperation(operation,
             endpoint(selected.target().endpoint()), selected.target().sharedSecretRef())
-            .onFailure().invoke(failure -> selected.cacheKey().ifPresent(verifiedTargets::remove)));
+            .onFailure().invoke(failure -> invalidateVerifiedTarget(selected.cacheKey(), selected.binding())));
+    }
+
+    private void invalidateVerifiedTarget(
+        Optional<VerifiedPinnedTargetKey> cacheKey,
+        Optional<PipelineReleaseEntryBinding> binding) {
+        cacheKey.ifPresent(verifiedTargets::remove);
+        if (bindingVerifier != null && !bindingVerifier.isUnsatisfied()) {
+            binding.ifPresent(b -> bindingVerifier.get().invalidate(b));
+        }
     }
 
     private boolean serializedCoordination() {
@@ -322,30 +353,46 @@ public class RegisteredRestWorkerTargets implements PipelineTransitionWorker {
                 }
                 var pin = execution.dispatchPin().orElseThrow(() -> new IllegalStateException("Execution dispatch pin is absent"));
                 if (!pin.entryId().equals(entryId)) throw new IllegalStateException("Await caller entry differs from execution pin");
-                var candidates = snapshot.values().stream().filter(target ->
-                    scope.tenantId().equals(target.tenantId()) && scope.pipelineId().equals(target.pipelineId())
-                        && scope.contractVersion().equals(target.contractVersion()) && scope.releaseVersion().equals(target.releaseVersion())
-                        && workerId.equals(target.workerId()) && target.entryId().filter(entryId::equals).isPresent()).toList();
-                if (candidates.size() != 1) throw new IllegalStateException("Await caller has no unique pinned worker binding");
-                var target = candidates.getFirst();
-                return releases.get(scope.tenantId(), scope.pipelineId(), scope.releaseVersion())
-                    .chain(release -> retainedBinding(release.orElseThrow(), target)).chain(binding -> {
-                        if (!pin.deploymentOperationId().equals(binding.deploymentOperationId())) {
-                            throw new IllegalStateException("Await caller binding differs from execution revision");
-                        }
-                        String reference = binding.dispatchBinding().orElseThrow().credentialRef();
-                        if (!requireHealthyWorker) return prepareCredential(reference).replaceWith(reference);
-                        return workers.list(scope.tenantId(), scope.pipelineId(), System.currentTimeMillis(),
-                            PipelineReleaseRuntimeBeans.workerStaleAfter(config)).chain(records -> {
-                                if (records.stream().noneMatch(record -> eligibleRecord(record, target))) {
-                                    throw new IllegalStateException("Await caller worker is unavailable");
-                                }
-                                // The lifecycle endpoint authenticates the caller with this exact credential.
-                                return prepareCredential(reference).replaceWith(reference);
-                            });
-                    });
+                var candidates = lifecycleCandidates(snapshot, scope, workerId, entryId);
+                Uni<List<PipelineOrchestratorConfig.RegisteredRestTargetConfig>> resolvedCandidates =
+                    candidates.isEmpty() && targetSource().isPresent()
+                        ? refreshTargets().map(refreshed -> refreshed == snapshot
+                            ? candidates
+                            : lifecycleCandidates(refreshed, scope, workerId, entryId))
+                        : Uni.createFrom().item(candidates);
+                return resolvedCandidates.chain(matched -> {
+                    if (matched.size() != 1) throw new IllegalStateException("Await caller has no unique pinned worker binding");
+                    var target = matched.getFirst();
+                    return releases.get(scope.tenantId(), scope.pipelineId(), scope.releaseVersion())
+                        .chain(release -> retainedBinding(release.orElseThrow(), target)).chain(binding -> {
+                            if (!pin.deploymentOperationId().equals(binding.deploymentOperationId())) {
+                                throw new IllegalStateException("Await caller binding differs from execution revision");
+                            }
+                            String reference = binding.dispatchBinding().orElseThrow().credentialRef();
+                            if (!requireHealthyWorker) return prepareCredential(reference).replaceWith(reference);
+                            return workers.list(scope.tenantId(), scope.pipelineId(), System.currentTimeMillis(),
+                                PipelineReleaseRuntimeBeans.workerStaleAfter(config)).chain(records -> {
+                                    if (records.stream().noneMatch(record -> eligibleRecord(record, target))) {
+                                        throw new IllegalStateException("Await caller worker is unavailable");
+                                    }
+                                    // The lifecycle endpoint authenticates the caller with this exact credential.
+                                    return prepareCredential(reference).replaceWith(reference);
+                                });
+                        });
+                });
             }));
         });
+    }
+
+    private List<PipelineOrchestratorConfig.RegisteredRestTargetConfig> lifecycleCandidates(
+        Map<String, PipelineOrchestratorConfig.RegisteredRestTargetConfig> snapshot,
+        org.pipelineframework.awaitable.AwaitTransitionScope scope,
+        String workerId,
+        String entryId) {
+        return snapshot.values().stream().filter(target ->
+            scope.tenantId().equals(target.tenantId()) && scope.pipelineId().equals(target.pipelineId())
+                && scope.contractVersion().equals(target.contractVersion()) && scope.releaseVersion().equals(target.releaseVersion())
+                && workerId.equals(target.workerId()) && target.entryId().filter(entryId::equals).isPresent()).toList();
     }
 
     /** Server-verified worker identity derived strictly from registered target bindings. */
@@ -402,46 +449,66 @@ public class RegisteredRestWorkerTargets implements PipelineTransitionWorker {
             Optional<String> canonicalTenantHint = tenantHint == null ? Optional.empty()
                 : tenantHint.filter(v -> v != null && !v.isBlank() && v.equals(v.trim()));
             return targets().chain(snapshot -> {
-                var candidates = snapshot.values().stream()
-                    .filter(target -> canonicalWorkerId.equals(target.workerId())
-                        && target.entryId().filter(canonicalEntryId::equals).isPresent())
-                    .toList();
-                if (candidates.size() > 1 && canonicalTenantHint.isPresent()) {
-                    String hint = canonicalTenantHint.orElseThrow();
-                    candidates = candidates.stream()
-                        .filter(target -> hint.equals(target.tenantId()))
-                        .toList();
-                }
-                if (candidates.size() != 1) {
-                    throw new IllegalStateException("Command effect caller has no unique pinned worker binding");
-                }
-                var target = candidates.getFirst();
-                return releases.get(target.tenantId(), target.pipelineId(), target.releaseVersion())
-                    .chain(release -> retainedBinding(release.orElseThrow(), target))
-                    .chain(binding -> {
-                        String reference = binding.dispatchBinding().orElseThrow().credentialRef();
-                        var authenticated = new AuthenticatedCommandWorker(
-                            target.tenantId(),
-                            target.pipelineId(),
-                            target.contractVersion(),
-                            target.releaseVersion(),
-                            target.workerId(),
-                            canonicalEntryId,
-                            reference);
-                        if (!requireHealthyWorker) {
-                            return prepareCredential(reference).replaceWith(authenticated);
-                        }
-                        return workers.list(target.tenantId(), target.pipelineId(), System.currentTimeMillis(),
-                                PipelineReleaseRuntimeBeans.workerStaleAfter(config))
-                            .chain(records -> {
-                                if (records.stream().noneMatch(record -> eligibleRecord(record, target))) {
-                                    throw new IllegalStateException("Command effect caller worker is unavailable");
-                                }
+                var candidates = commandEffectCandidates(snapshot, canonicalWorkerId, canonicalEntryId, canonicalTenantHint);
+                boolean needsRefresh = candidates.isEmpty()
+                    || (candidates.size() == 1 && canonicalTenantHint.isPresent()
+                        && !canonicalTenantHint.orElseThrow().equals(candidates.getFirst().tenantId()));
+                Uni<List<PipelineOrchestratorConfig.RegisteredRestTargetConfig>> resolvedCandidates =
+                    needsRefresh && targetSource().isPresent()
+                        ? refreshTargets().map(refreshed -> refreshed == snapshot
+                            ? candidates
+                            : commandEffectCandidates(refreshed, canonicalWorkerId, canonicalEntryId, canonicalTenantHint))
+                        : Uni.createFrom().item(candidates);
+                return resolvedCandidates.chain(matched -> {
+                    if (matched.size() != 1) {
+                        throw new IllegalStateException("Command effect caller has no unique pinned worker binding");
+                    }
+                    var target = matched.getFirst();
+                    return releases.get(target.tenantId(), target.pipelineId(), target.releaseVersion())
+                        .chain(release -> retainedBinding(release.orElseThrow(), target))
+                        .chain(binding -> {
+                            String reference = binding.dispatchBinding().orElseThrow().credentialRef();
+                            var authenticated = new AuthenticatedCommandWorker(
+                                target.tenantId(),
+                                target.pipelineId(),
+                                target.contractVersion(),
+                                target.releaseVersion(),
+                                target.workerId(),
+                                canonicalEntryId,
+                                reference);
+                            if (!requireHealthyWorker) {
                                 return prepareCredential(reference).replaceWith(authenticated);
-                            });
-                    });
+                            }
+                            return workers.list(target.tenantId(), target.pipelineId(), System.currentTimeMillis(),
+                                    PipelineReleaseRuntimeBeans.workerStaleAfter(config))
+                                .chain(records -> {
+                                    if (records.stream().noneMatch(record -> eligibleRecord(record, target))) {
+                                        throw new IllegalStateException("Command effect caller worker is unavailable");
+                                    }
+                                    return prepareCredential(reference).replaceWith(authenticated);
+                                });
+                        });
+                });
             });
         });
+    }
+
+    private List<PipelineOrchestratorConfig.RegisteredRestTargetConfig> commandEffectCandidates(
+        Map<String, PipelineOrchestratorConfig.RegisteredRestTargetConfig> snapshot,
+        String canonicalWorkerId,
+        String canonicalEntryId,
+        Optional<String> canonicalTenantHint) {
+        var candidates = snapshot.values().stream()
+            .filter(target -> canonicalWorkerId.equals(target.workerId())
+                && target.entryId().filter(canonicalEntryId::equals).isPresent())
+            .toList();
+        if (candidates.size() > 1 && canonicalTenantHint.isPresent()) {
+            String hint = canonicalTenantHint.orElseThrow();
+            candidates = candidates.stream()
+                .filter(target -> hint.equals(target.tenantId()))
+                .toList();
+        }
+        return candidates;
     }
 
     private ExecutionStateStore executions() {
@@ -657,16 +724,31 @@ public class RegisteredRestWorkerTargets implements PipelineTransitionWorker {
             if (cached != null
                 && clock.getAsLong() - cached.verifiedAtNanos() < VERIFIED_TARGET_TTL_NANOS
                 && (pin.isEmpty() || pin.orElseThrow().deploymentOperationId().equals(cached.binding().deploymentOperationId()))) {
-                return prepareCredential(target.sharedSecretRef())
-                    .replaceWith(new Selection(target, cached.capability(), Optional.of(cached.binding()), Optional.of(cacheKey)));
+                Uni<Void> verifyWarm = bindingVerifier == null || bindingVerifier.isUnsatisfied()
+                    ? Uni.createFrom().voidItem()
+                    : bindingVerifier.get().verify(cached.binding());
+                return verifyWarm
+                    .chain(() -> prepareCredential(target.sharedSecretRef()))
+                    .replaceWith(new Selection(target, cached.capability(), Optional.of(cached.binding()), Optional.of(cacheKey)))
+                    .onFailure().invoke(failure -> {
+                        LOG.warnf("Cached registered REST target re-verification failed for tenant=%s worker=%s (%s)",
+                            target.tenantId(), target.workerId(), failure.getClass().getName());
+                        verifiedTargets.remove(cacheKey, cached);
+                        if (bindingVerifier != null && !bindingVerifier.isUnsatisfied()) {
+                            bindingVerifier.get().invalidate(cached.binding());
+                        }
+                    })
+                    .onFailure().recoverWithUni(failure -> probe(validated, targets, index + 1, pin, allowVerifiedCache));
             }
         }
 
+        AtomicReference<PipelineReleaseEntryBinding> resolvedBinding = new AtomicReference<>();
         Uni<Optional<PipelineReleaseEntryBinding>> bindingUni = !serialized
             ? Uni.createFrom().item(Optional.empty())
             : retainedBinding(validated.release(), target).map(binding -> {
+                resolvedBinding.set(binding);
                 if (pin.isPresent() && !pin.orElseThrow().deploymentOperationId().equals(binding.deploymentOperationId())) {
-                    throw new IllegalStateException("Execution dispatch revision differs from retained binding");
+                    throw new ExecutionPinMismatchException("Execution dispatch revision differs from retained binding");
                 }
                 return Optional.of(binding);
             });
@@ -696,9 +778,26 @@ public class RegisteredRestWorkerTargets implements PipelineTransitionWorker {
                     }
                     return new Selection(target, capability, binding, Optional.ofNullable(cacheKey));
                 });
-        })).onFailure().invoke(failure -> LOG.warnf("Registered REST capability probe failed for tenant=%s worker=%s (%s)",
-            target.tenantId(), target.workerId(), failure.getClass().getName()))
+        })).onFailure().invoke(failure -> {
+            LOG.warnf("Registered REST capability probe failed for tenant=%s worker=%s (%s)",
+                target.tenantId(), target.workerId(), failure.getClass().getName());
+            if (!(failure instanceof ExecutionPinMismatchException)) {
+                VerifiedPinnedTarget evicted = cacheKey != null ? verifiedTargets.remove(cacheKey) : null;
+                PipelineReleaseEntryBinding toInvalidate = resolvedBinding.get() != null
+                    ? resolvedBinding.get()
+                    : (evicted != null ? evicted.binding() : null);
+                if (toInvalidate != null && bindingVerifier != null && !bindingVerifier.isUnsatisfied()) {
+                    bindingVerifier.get().invalidate(toInvalidate);
+                }
+            }
+        })
             .onFailure().recoverWithUni(failure -> probe(validated, targets, index + 1, pin, allowVerifiedCache));
+    }
+
+    private static final class ExecutionPinMismatchException extends IllegalStateException {
+        private ExecutionPinMismatchException(String message) {
+            super(message);
+        }
     }
 
     private record RequiredCapabilities(boolean awaitAuthority, boolean commandAuthority) {}

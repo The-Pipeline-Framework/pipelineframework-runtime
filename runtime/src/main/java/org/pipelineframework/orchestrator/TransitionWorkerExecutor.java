@@ -114,6 +114,8 @@ public class TransitionWorkerExecutor {
                     Uni<TransitionResultEnvelope> result;
                     if (worker instanceof RegisteredRestWorkerTargets registered) {
                         result = registered.executeTransition(command, onWorkerDispatchStart);
+                    } else if (worker instanceof RestPipelineTransitionWorker restWorker) {
+                        result = restWorker.executeTransition(command, onWorkerDispatchStart);
                     } else {
                         if (onWorkerDispatchStart != null) {
                             onWorkerDispatchStart.run();

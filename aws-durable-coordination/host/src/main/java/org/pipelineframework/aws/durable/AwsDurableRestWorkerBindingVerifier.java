@@ -73,6 +73,13 @@ public class AwsDurableRestWorkerBindingVerifier implements RestWorkerBindingVer
             .replaceWithVoid();
     }
 
+    @Override
+    public void invalidate(PipelineReleaseEntryBinding binding) {
+        if (binding != null) {
+            verifiedAt.remove(binding);
+        }
+    }
+
     void verifyCurrent(PipelineReleaseEntryBinding binding) {
         verifyPublication(lambda, region.orElseThrow(), binding);
     }

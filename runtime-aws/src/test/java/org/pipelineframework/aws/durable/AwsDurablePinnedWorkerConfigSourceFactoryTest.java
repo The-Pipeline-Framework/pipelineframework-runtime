@@ -151,6 +151,52 @@ class AwsDurablePinnedWorkerConfigSourceFactoryTest {
         assertTrue(ssmCalls.isEmpty());
     }
 
+    @Test
+    void expandsCompactConfigurationJsonForPinnedRestWorkersWithSingleSigningKeyRead() {
+        var env = new HashMap<String, String>();
+        env.put("TPF_AWS_DURABLE_PINNED_REST_WORKER", "true");
+        env.put("TPF_AWS_DURABLE_REST_SIGNING_REGION", "us-east-2");
+        env.put("TPF_AWS_DURABLE_WORKER_PARAMETER_ARN", WORKER_ARN);
+        env.put("TPF_AWS_DURABLE_WORKER_PARAMETER_VERSION", "7");
+        env.put("PIPELINE_ORCHESTRATOR_WORKER_REST_SERVER_ENABLED", "true");
+        env.put("PIPELINE_ORCHESTRATOR_WORKER_ARTIFACT_ID", "worker-zip");
+        env.put("PIPELINE_ORCHESTRATOR_WORKER_ARTIFACT_DIGEST", "sha256:abc123");
+        env.put("TPF_AWS_DURABLE_CONFIGURATION", """
+            {"mode":"SYNC","process-loops-disabled":"true","state-provider":"memory",\
+            "releases.registry.provider":"memory","releases.storage.provider":"local",\
+            "pipeline-id":"orders","release-version":"1.2.3"}""");
+
+        var ssmCalls = new ArrayList<GetParameterRequest>();
+        SmallRyeConfig config = new SmallRyeConfigBuilder()
+            .withMapping(PipelineOrchestratorConfig.class)
+            .withSources(new EnvConfigSource(env, 300))
+            .withSources(new AwsDurablePinnedWorkerConfigSourceFactory(
+                req -> { throw new AssertionError("SecretsManager must not be called"); },
+                req -> {
+                    ssmCalls.add(req);
+                    return paramResponse(WORKER_ARN, 7L, ParameterType.SECURE_STRING, SIGNING_KEY);
+                }))
+            .build();
+
+        assertEquals(1, ssmCalls.size());
+        assertEquals("SYNC", config.getValue("pipeline.orchestrator.mode", String.class));
+        assertEquals("orders", config.getValue("pipeline.orchestrator.pipeline-id", String.class));
+        assertEquals("1.2.3", config.getValue("pipeline.orchestrator.release-version", String.class));
+        assertEquals(SIGNING_KEY, config.getValue("tpf.aws.durable.worker-signing-key", String.class));
+
+        // Unsupported compact setting fails closed before any AWS read.
+        env.put("TPF_AWS_DURABLE_CONFIGURATION", "{\"mode\":\"SYNC\",\"unsupported.key\":\"x\"}");
+        ssmCalls.clear();
+        assertThrows(IllegalArgumentException.class, () ->
+            new SmallRyeConfigBuilder()
+                .withSources(new EnvConfigSource(env, 300))
+                .withSources(new AwsDurablePinnedWorkerConfigSourceFactory(
+                    req -> { throw new AssertionError("No SecretsManager call expected"); },
+                    req -> { ssmCalls.add(req); throw new AssertionError("No SSM call expected"); }))
+                .build());
+        assertTrue(ssmCalls.isEmpty());
+    }
+
     private static Map<String, String> pinnedWorkerEnv() {
         var env = new HashMap<String, String>();
         env.put("TPF_AWS_DURABLE_PINNED_REST_WORKER", "true");

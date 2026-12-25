@@ -29,8 +29,6 @@ import software.amazon.awssdk.services.secretsmanager.model.GetSecretValueRespon
 import software.amazon.awssdk.services.ssm.SsmClient;
 import software.amazon.awssdk.services.ssm.model.GetParameterRequest;
 import software.amazon.awssdk.services.ssm.model.GetParameterResponse;
-import tools.jackson.core.StreamReadFeature;
-import tools.jackson.databind.json.JsonMapper;
 
 /** Validates the deployment-owned Lambda configuration before resolving pinned signing keys. */
 public final class AwsDurableDeploymentConfigSourceFactory implements ConfigSourceFactory {
@@ -74,7 +72,7 @@ public final class AwsDurableDeploymentConfigSourceFactory implements ConfigSour
         this(secrets, parameters, false);
     }
 
-    private AwsDurableDeploymentConfigSourceFactory(
+    AwsDurableDeploymentConfigSourceFactory(
         Function<GetSecretValueRequest, GetSecretValueResponse> secrets,
         Function<GetParameterRequest, GetParameterResponse> parameters,
         boolean spiManaged) {
@@ -89,27 +87,22 @@ public final class AwsDurableDeploymentConfigSourceFactory implements ConfigSour
             validateTransitionWorkerOnly(originalContext);
             return List.of();
         }
-        Map<String, String> settings = deploymentSettings(originalContext);
-        ConfigSourceContext context = new ConfigSourceContext() {
-            @Override public ConfigValue getValue(String name) {
-                return settings.containsKey(name)
-                    ? ConfigValue.builder().withName(name).withValue(settings.get(name))
-                        .withConfigSourceName("aws-durable-deployment-settings").withConfigSourceOrdinal(PINNED_SOURCE_ORDINAL).build()
-                    : originalContext.getValue(name);
-            }
-            @Override public java.util.Iterator<String> iterateNames() { return originalContext.iterateNames(); }
-        };
-        boolean http = value(context, PREFIX + "http.enabled").filter("true"::equals).isPresent();
-        if (value(context, PREFIX + "pinned-rest-worker").isPresent()) {
-            requireEqual(context, PREFIX + "pinned-rest-worker", "true");
+        if (value(originalContext, PREFIX + "pinned-rest-worker").isPresent()) {
+            requireEqual(originalContext, PREFIX + "pinned-rest-worker", "true");
             if (spiManaged) {
                 // Handled once by AwsDurablePinnedWorkerConfigSourceFactory via runtime-aws SPI
-                // to avoid duplicate SSM/Secrets reads when both artifacts are on the classpath.
+                // (including compact tpf.aws.durable.configuration expansion) to avoid duplicate
+                // SSM/Secrets reads when both artifacts are on the classpath.
                 return List.of();
             }
+            Map<String, String> settings = AwsDurablePinnedWorkerConfigSourceFactory.deploymentSettings(originalContext);
+            ConfigSourceContext context = AwsDurablePinnedWorkerConfigSourceFactory.withDeploymentSettings(originalContext, settings);
             return new AwsDurablePinnedWorkerConfigSourceFactory(secrets, parameters)
                 .resolvePinnedWorkerSettings(context, settings);
         }
+        Map<String, String> settings = AwsDurablePinnedWorkerConfigSourceFactory.deploymentSettings(originalContext);
+        ConfigSourceContext context = AwsDurablePinnedWorkerConfigSourceFactory.withDeploymentSettings(originalContext, settings);
+        boolean http = value(context, PREFIX + "http.enabled").filter("true"::equals).isPresent();
         if (value(context, PREFIX + "deployment-validation").isEmpty()) {
             if (http || !settings.isEmpty() || List.of(PREFIX + "configuration", PREFIX + "shared-rest-coordination", PREFIX + "transition-worker-placement", PREFIX + "http.coordinator-function-family",
                 PREFIX + "command-effect-table", PREFIX + "query-capture-table", PREFIX + "signing-source", PREFIX + "resume-token-parameter-arn", PREFIX + "worker-parameter-arn",
@@ -413,37 +406,6 @@ public final class AwsDurableDeploymentConfigSourceFactory implements ConfigSour
                 "Coordinator command-effect table conflicts with effective runtime configuration");
         }
         return Map.of(key, tableName);
-    }
-
-    private Map<String, String> deploymentSettings(ConfigSourceContext context) {
-        Optional<String> encoded = value(context, PREFIX + "configuration");
-        if (encoded.isEmpty()) {
-            return Map.of();
-        }
-        Set<String> allowed = Set.of("mode", "strict-startup", "state-provider", "dispatcher-provider", "dlq-provider", "sqs.local-loopback",
-            "pipeline-id", "release-version", "idempotency-policy", "coordination-host", "process-loops-disabled", "queue-url", "dlq-url",
-            "dynamo.region", "dynamo.execution-table", "dynamo.execution-key-table", "dynamo.execution-payload-table",
-            "dynamo.await-interaction-table", "dynamo.await-interaction-key-table", "dynamo.await-completion-lifecycle-table", "dynamo.await-unit-table",
-            "dynamo.await-admission-table", "dynamo.release-table", "dynamo.worker-table", "releases.registry.provider",
-            "releases.storage.provider", "releases.storage.s3.bucket", "worker.sqs.pipeline-id",
-            "worker.sqs.contract-version", "worker.sqs.release-version", "worker.sqs.artifact-id",
-            "worker.sqs.artifact-digest", "worker.sqs.visibility-timeout",
-            "worker.sqs.request-queue-url", "worker.sqs.response-queue-url");
-        try {
-            var mapper = JsonMapper.builder().enable(StreamReadFeature.STRICT_DUPLICATE_DETECTION).build();
-            var object = mapper.readTree(encoded.orElseThrow());
-            if (!object.isObject()) throw new IllegalArgumentException("Deployment settings must be an object");
-            var settings = new java.util.HashMap<String, String>();
-            for (var entry : object.properties()) {
-                if (!allowed.contains(entry.getKey()) || !entry.getValue().isString()) {
-                    throw new IllegalArgumentException("Unsupported deployment setting");
-                }
-                settings.put("pipeline.orchestrator." + entry.getKey(), entry.getValue().asString());
-            }
-            return Map.copyOf(settings);
-        } catch (Exception invalid) {
-            throw new IllegalArgumentException("Invalid AWS Durable deployment settings");
-        }
     }
 
     private void rejectConfigured(ConfigSourceContext context, String... suffixes) {

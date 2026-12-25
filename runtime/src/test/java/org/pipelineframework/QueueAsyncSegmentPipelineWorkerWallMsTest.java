@@ -6,6 +6,8 @@ import java.util.ArrayList;
 import java.util.List;
 import java.util.Optional;
 import java.util.OptionalInt;
+import java.util.concurrent.atomic.AtomicInteger;
+import java.util.concurrent.atomic.AtomicLong;
 
 import io.smallrye.config.SmallRyeConfigBuilder;
 import io.smallrye.mutiny.Uni;
@@ -168,6 +170,75 @@ class QueueAsyncSegmentPipelineWorkerWallMsTest {
         assertEquals(1, recorded.size());
         assertEquals(0L, recorded.getFirst().workerWallMs(),
             "Pre-dispatch discovery failure must record 0ms workerWallMs");
+    }
+
+    @Test
+    void workerWallMsHandlesNegativeAndZeroMonotonicNanoTimeTimestamps() {
+        var recorded = new ArrayList<StepUsageRecord>();
+        var executions = new InMemoryExecutionStateStore();
+        var config = new SmallRyeConfigBuilder().withMapping(PipelineOrchestratorConfig.class).withValidateUnknown(false)
+            .withDefaultValue("pipeline.orchestrator.mode", "QUEUE_ASYNC")
+            .withDefaultValue("pipeline.orchestrator.strict-startup", "false")
+            .build().getConfigMapping(PipelineOrchestratorConfig.class);
+
+        TenantBudgetPolicyProvider policyProvider = (tenantId, scopeId) ->
+            Uni.createFrom().item(TenantBudgetPolicy.unbounded(tenantId));
+        StepUsageSink sink = record -> {
+            recorded.add(record);
+            return Uni.createFrom().voidItem();
+        };
+        var usageRecorder = new CoordinatorStepUsageRecorder(
+            config, policyProvider, new InMemoryTenantUsageStore(), sink, Clock.systemUTC());
+        var codec = new JsonTransitionPayloadCodec();
+        var ledger = new SegmentBoundaryLedger(new InMemoryControlPlaneJournal());
+        var dispatcher = noopDispatcher();
+        SegmentCommitEffects commitEffects = mock(SegmentCommitEffects.class);
+        when(commitEffects.commit(any(), any())).thenReturn(Uni.createFrom().voidItem());
+
+        // Start at -20_000_000L ns, end at +5_000_000L ns -> exactly 25 ms across zero.
+        long[] ticks = {-20_000_000L, 5_000_000L};
+        AtomicInteger tickIndex = new AtomicInteger(0);
+        var pipeline = new QueueAsyncSegmentPipeline(
+            config, executions, dispatcher, new AwaitCoordinator(),
+            new TransitionWorkerExecutor(config, new PipelineInvocationRuntime()),
+            allowAllPolicy(), () -> codec, () -> ledger,
+            () -> Duration.ofSeconds(1), rec -> OptionalInt.empty(), commitEffects,
+            "worker-1", usageRecorder);
+        pipeline.nanoClock = () -> ticks[Math.min(tickIndex.getAndIncrement(), ticks.length - 1)];
+
+        var created = executions.createOrGetExecution(new ExecutionCreateCommand(
+            "tenant-1", "key-wall-neg", "pipe", "v1", "1.0.0", "\"in\"", ExecutionResultShape.SINGLE,
+            Optional.of("java.lang.String"), 0, Optional.empty(), System.currentTimeMillis(),
+            System.currentTimeMillis() / 1000 + 3600, Optional.empty())).await().indefinitely().record();
+
+        RegisteredRestWorkerTargets worker = new RegisteredRestWorkerTargets() {
+            @Override
+            public Uni<TransitionResultEnvelope> executeTransition(
+                TransitionCommandEnvelope command,
+                Runnable onWorkerDispatchStart) {
+                return Uni.createFrom().item(() -> {
+                    if (onWorkerDispatchStart != null) {
+                        onWorkerDispatchStart.run();
+                    }
+                    return TransitionResultEnvelope.completed(codec, List.of("done"));
+                });
+            }
+        };
+
+        pipeline.process(new ExecutionWorkItem("tenant-1", created.executionId()),
+            worker, null).await().indefinitely();
+
+        assertEquals(1, recorded.size());
+        assertEquals(25L, recorded.getFirst().workerWallMs(),
+            "Negative monotonic nanoTime start (-20ms -> +5ms) must record 25ms, not 0ms");
+
+        // Direct guard checks for all negative / zero / unset combinations.
+        AtomicLong fallbackClock = new AtomicLong(-5_000_000L);
+        assertEquals(25L, SegmentPerimeterGuard.measuredWorkerWallMs(-20_000_000L, 5_000_000L, fallbackClock::get));
+        assertEquals(25L, SegmentPerimeterGuard.measuredWorkerWallMs(-30_000_000L, -5_000_000L, fallbackClock::get));
+        assertEquals(10L, SegmentPerimeterGuard.measuredWorkerWallMs(0L, 10_000_000L, fallbackClock::get));
+        assertEquals(25L, SegmentPerimeterGuard.measuredWorkerWallMs(-30_000_000L, null, fallbackClock::get));
+        assertEquals(0L, SegmentPerimeterGuard.measuredWorkerWallMs(null, 5_000_000L, fallbackClock::get));
     }
 
     private static WorkDispatcher noopDispatcher() {

@@ -50,6 +50,29 @@ class AwsDurableRestWorkerBindingVerifierTest {
     }
 
     @Test
+    void invalidateForcesImmediateReverificationWithinTtl() {
+        var clock = new java.util.concurrent.atomic.AtomicLong(1_000L);
+        var verifier = new AwsDurableRestWorkerBindingVerifier(clock::get);
+        verifier.lambda = lambda(GetAliasResponse.builder().functionVersion("3").build(), "configuration");
+        verifier.region = Optional.of("us-east-1");
+        verifier.verificationTtl = java.time.Duration.ofMinutes(1);
+
+        verifier.verify(BINDING).await().indefinitely();
+        verifier.verify(BINDING).await().indefinitely();
+        verify(verifier.lambda, times(1)).getAlias(any(Consumer.class));
+
+        // Explicit invalidation evicts cached observation immediately even before the 1m TTL elapses.
+        verifier.invalidate(BINDING);
+        verifier.verify(BINDING).await().indefinitely();
+        verify(verifier.lambda, times(2)).getAlias(any(Consumer.class));
+
+        // Shorter configured TTL (1m) also expires cleanly.
+        clock.addAndGet(java.time.Duration.ofSeconds(61).toNanos());
+        verifier.verify(BINDING).await().indefinitely();
+        verify(verifier.lambda, times(3)).getAlias(any(Consumer.class));
+    }
+
+    @Test
     void publicationRejectsRepointingWeightedRoutingAndConfigurationDrift() {
         var repointed = GetAliasResponse.builder().functionVersion("4").build();
         var weighted = GetAliasResponse.builder().functionVersion("3")

@@ -579,6 +579,43 @@ class AwsDurableDeploymentConfigSourceFactoryTest {
     }
 
     @Test
+    void dualSpiRegistrationPreservesCompactConfigurationWithoutDuplicateSigningKeyReads() {
+        var values = new HashMap<String, String>();
+        values.put("tpf.aws.durable.pinned-rest-worker", "true");
+        values.put("tpf.aws.durable.rest-signing-region", "us-east-1");
+        values.put("tpf.aws.durable.worker-parameter-arn",
+            "arn:aws:ssm:us-east-1:123456789012:parameter/tpf/worker-signing/example/worker");
+        values.put("tpf.aws.durable.worker-parameter-version", "7");
+        values.put("pipeline.orchestrator.worker.rest.server-enabled", "true");
+        values.put("pipeline.orchestrator.worker.artifact-id", "artifact");
+        values.put("pipeline.orchestrator.worker.artifact-digest", "digest");
+        values.put("tpf.aws.durable.configuration", """
+            {"mode":"SYNC","process-loops-disabled":"true","state-provider":"memory",\
+            "releases.registry.provider":"memory","releases.storage.provider":"local",\
+            "pipeline-id":"compact-orders","release-version":"2.0.0"}""");
+
+        var parameters = new ArrayList<GetParameterRequest>();
+        var config = new SmallRyeConfigBuilder()
+            .withMapping(PipelineOrchestratorConfig.class)
+            .withSources(new PropertiesConfigSource(values, "deployment", 300))
+            .withSources(new AwsDurableDeploymentConfigSourceFactory(
+                request -> { throw new AssertionError("Secrets Manager must not be read"); },
+                request -> { parameters.add(request); return validParameterResponse(request); },
+                true))
+            .withSources(new AwsDurablePinnedWorkerConfigSourceFactory(
+                request -> { throw new AssertionError("Secrets Manager must not be read"); },
+                request -> { parameters.add(request); return validParameterResponse(request); }))
+            .build();
+
+        assertThat(parameters).containsExactly(GetParameterRequest.builder()
+            .name(values.get("tpf.aws.durable.worker-parameter-arn") + ":7").withDecryption(true).build());
+        assertThat(config.getValue("pipeline.orchestrator.mode", String.class)).isEqualTo("SYNC");
+        assertThat(config.getValue("pipeline.orchestrator.pipeline-id", String.class)).isEqualTo("compact-orders");
+        assertThat(config.getValue("pipeline.orchestrator.release-version", String.class)).isEqualTo("2.0.0");
+        assertThat(config.getValue("tpf.aws.durable.worker-signing-key", String.class)).isEqualTo(SECRET);
+    }
+
+    @Test
     void sharedRestMapsOptionalCoordinatorCommandEffectTableWithoutForcingDynamoStoreProvider() {
         var values = validSsmConfiguration();
         values.put("tpf.aws.durable.shared-rest-coordination", "true");

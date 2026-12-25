@@ -98,23 +98,75 @@ public final class AwsDurablePinnedWorkerConfigSourceFactory implements ConfigSo
     }
 
     @Override
-    public Iterable<ConfigSource> getConfigSources(ConfigSourceContext context) {
-        if (value(context, PREFIX + "transition-worker-only").filter("true"::equals).isPresent()) {
+    public Iterable<ConfigSource> getConfigSources(ConfigSourceContext originalContext) {
+        if (value(originalContext, PREFIX + "transition-worker-only").filter("true"::equals).isPresent()) {
             return List.of();
         }
-        if (value(context, PREFIX + "pinned-rest-worker").isPresent()) {
-            requireEqual(context, PREFIX + "pinned-rest-worker", "true");
-            return resolvePinnedWorkerSettings(context, Map.of());
+        if (value(originalContext, PREFIX + "pinned-rest-worker").isPresent()) {
+            requireEqual(originalContext, PREFIX + "pinned-rest-worker", "true");
+            Map<String, String> settings = deploymentSettings(originalContext);
+            ConfigSourceContext context = withDeploymentSettings(originalContext, settings);
+            return resolvePinnedWorkerSettings(context, settings);
         }
-        if (value(context, PREFIX + "deployment-validation").isPresent()) {
+        if (value(originalContext, PREFIX + "deployment-validation").isPresent()) {
             // Handled by coordinator-side AwsDurableDeploymentConfigSourceFactory.
             return List.of();
         }
-        if (hasAnyBoundWorkerAppParameter(context)) {
+        if (hasAnyBoundWorkerAppParameter(originalContext)) {
             throw new IllegalArgumentException(
                 "AWS Durable pinned application parameters require tpf.aws.durable.pinned-rest-worker=true");
         }
         return List.of();
+    }
+
+    static Map<String, String> deploymentSettings(ConfigSourceContext context) {
+        Optional<String> encoded = value(context, PREFIX + "configuration");
+        if (encoded.isEmpty()) {
+            return Map.of();
+        }
+        Set<String> allowed = Set.of("mode", "strict-startup", "state-provider", "dispatcher-provider", "dlq-provider", "sqs.local-loopback",
+            "pipeline-id", "release-version", "idempotency-policy", "coordination-host", "process-loops-disabled", "queue-url", "dlq-url",
+            "dynamo.region", "dynamo.execution-table", "dynamo.execution-key-table", "dynamo.execution-payload-table",
+            "dynamo.await-interaction-table", "dynamo.await-interaction-key-table", "dynamo.await-completion-lifecycle-table", "dynamo.await-unit-table",
+            "dynamo.await-admission-table", "dynamo.release-table", "dynamo.worker-table", "releases.registry.provider",
+            "releases.storage.provider", "releases.storage.s3.bucket", "worker.sqs.pipeline-id",
+            "worker.sqs.contract-version", "worker.sqs.release-version", "worker.sqs.artifact-id",
+            "worker.sqs.artifact-digest", "worker.sqs.visibility-timeout",
+            "worker.sqs.request-queue-url", "worker.sqs.response-queue-url");
+        try {
+            var mapper = JsonMapper.builder().enable(StreamReadFeature.STRICT_DUPLICATE_DETECTION).build();
+            var object = mapper.readTree(encoded.orElseThrow());
+            if (!object.isObject()) throw new IllegalArgumentException("Deployment settings must be an object");
+            var settings = new java.util.HashMap<String, String>();
+            for (var entry : object.properties()) {
+                if (!allowed.contains(entry.getKey()) || !entry.getValue().isString()) {
+                    throw new IllegalArgumentException("Unsupported deployment setting");
+                }
+                settings.put("pipeline.orchestrator." + entry.getKey(), entry.getValue().asString());
+            }
+            return Map.copyOf(settings);
+        } catch (Exception invalid) {
+            throw new IllegalArgumentException("Invalid AWS Durable deployment settings");
+        }
+    }
+
+    static ConfigSourceContext withDeploymentSettings(
+        ConfigSourceContext originalContext, Map<String, String> settings) {
+        if (settings.isEmpty()) {
+            return originalContext;
+        }
+        return new ConfigSourceContext() {
+            @Override public ConfigValue getValue(String name) {
+                return settings.containsKey(name)
+                    ? ConfigValue.builder().withName(name).withValue(settings.get(name))
+                        .withConfigSourceName("aws-durable-deployment-settings")
+                        .withConfigSourceOrdinal(PINNED_SOURCE_ORDINAL).build()
+                    : originalContext.getValue(name);
+            }
+            @Override public java.util.Iterator<String> iterateNames() {
+                return originalContext.iterateNames();
+            }
+        };
     }
 
     private static boolean hasAnyBoundWorkerAppParameter(ConfigSourceContext context) {
