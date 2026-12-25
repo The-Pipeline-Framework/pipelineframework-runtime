@@ -224,8 +224,7 @@ final class SegmentPerimeterGuard {
       long startNanos,
       long workerEndNanos,
       long requestBytes) {
-    long endNanos = workerEndNanos > 0L ? workerEndNanos : System.nanoTime();
-    long wallMs = CoordinatorStepUsageRecorder.elapsedWallMs(startNanos, endNanos, Optional.empty());
+    long wallMs = measuredWorkerWallMs(startNanos, workerEndNanos);
     long responseBytes = estimateResponsePayloadBytes(result);
     StepUsageStatus status = usageStatusForResult(result);
     long finishedDelta = finishedItemDelta(segment, result);
@@ -240,8 +239,7 @@ final class SegmentPerimeterGuard {
       long startNanos,
       long workerEndNanos,
       long requestBytes) {
-    long endNanos = workerEndNanos > 0L ? workerEndNanos : System.nanoTime();
-    long wallMs = CoordinatorStepUsageRecorder.elapsedWallMs(startNanos, endNanos, Optional.empty());
+    long wallMs = measuredWorkerWallMs(startNanos, workerEndNanos);
     return record(segment.record(), segment.transitionKey(), "step-return",
         wallMs, declaredMemoryMb(worker, segment.record()),
         requestBytes, 0L, StepUsageStatus.WAITING_EXTERNAL, 0L, System.currentTimeMillis());
@@ -254,12 +252,19 @@ final class SegmentPerimeterGuard {
       long startNanos,
       long workerEndNanos,
       long requestBytes) {
-    long endNanos = workerEndNanos > 0L ? workerEndNanos : System.nanoTime();
-    long wallMs = CoordinatorStepUsageRecorder.elapsedWallMs(startNanos, endNanos, Optional.empty());
+    long wallMs = measuredWorkerWallMs(startNanos, workerEndNanos);
     return record(segment.record(), segment.transitionKey(), "step-return",
         wallMs, declaredMemoryMb(worker, segment.record()),
         requestBytes, payloadTooLargeBytes(failure), usageStatusForFailure(failure), 0L,
         System.currentTimeMillis());
+  }
+
+  private static long measuredWorkerWallMs(long workerStartNanos, long workerEndNanos) {
+    if (workerStartNanos <= 0L) {
+      return 0L;
+    }
+    long endNanos = workerEndNanos > 0L ? workerEndNanos : System.nanoTime();
+    return CoordinatorStepUsageRecorder.elapsedWallMs(workerStartNanos, endNanos, Optional.empty());
   }
 
   Uni<Void> recordRunawayBound(ClaimedSegment segment) {

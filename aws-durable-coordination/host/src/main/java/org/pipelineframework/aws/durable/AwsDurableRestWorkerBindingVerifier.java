@@ -1,9 +1,11 @@
 package org.pipelineframework.aws.durable;
 
 import java.time.Duration;
+import java.util.Objects;
 import java.util.Optional;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.ConcurrentMap;
+import java.util.function.LongSupplier;
 
 import io.smallrye.mutiny.Uni;
 import jakarta.enterprise.context.ApplicationScoped;
@@ -20,29 +22,51 @@ import software.amazon.awssdk.services.lambda.model.FunctionUrlAuthType;
 /** Checks immutable version evidence on cold start or expiry of trusted routing state. */
 @ApplicationScoped
 public class AwsDurableRestWorkerBindingVerifier implements RestWorkerBindingVerifier {
-    private static final long MAX_AGE_NANOS = Duration.ofSeconds(60).toNanos();
+    static final Duration DEFAULT_VERIFICATION_TTL = Duration.ofMinutes(15);
     private static final String VERSION_ARN = "arn:[^:]+:lambda:[^:]+:[0-9]{12}:function:[A-Za-z0-9_-]+:[1-9][0-9]*";
 
     @Inject LambdaClient lambda;
     @Inject
     @ConfigProperty(name = "tpf.aws.durable.rest-signing-region")
     Optional<String> region;
+    @Inject
+    @ConfigProperty(name = "tpf.aws.durable.binding-verification-ttl", defaultValue = "PT15M")
+    Duration verificationTtl = DEFAULT_VERIFICATION_TTL;
 
+    private final LongSupplier clock;
     private final ConcurrentMap<PipelineReleaseEntryBinding, Long> verifiedAt = new ConcurrentHashMap<>();
+
+    public AwsDurableRestWorkerBindingVerifier() {
+        this(System::nanoTime);
+    }
+
+    AwsDurableRestWorkerBindingVerifier(LongSupplier clock) {
+        this.clock = Objects.requireNonNull(clock, "clock");
+    }
+
+    private long maxAgeNanos() {
+        Duration ttl = verificationTtl;
+        if (ttl == null || ttl.isZero() || ttl.isNegative()) {
+            return DEFAULT_VERIFICATION_TTL.toNanos();
+        }
+        return ttl.toNanos();
+    }
 
     @Override
     public Uni<Void> verify(PipelineReleaseEntryBinding binding) {
         if (region.isEmpty()) {
             return Uni.createFrom().voidItem();
         }
+        long maxAge = maxAgeNanos();
         Long last = verifiedAt.get(binding);
-        if (last != null && System.nanoTime() - last < MAX_AGE_NANOS) {
+        if (last != null && clock.getAsLong() - last < maxAge) {
             return Uni.createFrom().voidItem();
         }
         return Uni.createFrom().item(() -> verifiedAt.compute(binding, (key, previous) -> {
-            if (previous == null || System.nanoTime() - previous >= MAX_AGE_NANOS) {
+            long now = clock.getAsLong();
+            if (previous == null || now - previous >= maxAge) {
                 verifyCurrent(key);
-                return System.nanoTime();
+                return clock.getAsLong();
             }
             return previous;
         })).runSubscriptionOn(io.smallrye.mutiny.infrastructure.Infrastructure.getDefaultWorkerPool())

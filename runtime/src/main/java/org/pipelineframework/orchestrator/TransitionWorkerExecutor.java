@@ -87,6 +87,23 @@ public class TransitionWorkerExecutor {
     public Uni<TransitionResultEnvelope> execute(
         PipelineTransitionWorker worker,
         TransitionCommandEnvelope command) {
+        return execute(worker, command, null);
+    }
+
+    /**
+     * Executes a transition worker for an already-admitted command, invoking
+     * {@code onWorkerDispatchStart} immediately before the worker transition call itself begins
+     * (after any coordinator target discovery/probing).
+     *
+     * @param worker transition worker
+     * @param command transition command
+     * @param onWorkerDispatchStart optional callback invoked right before worker dispatch
+     * @return worker result envelope
+     */
+    public Uni<TransitionResultEnvelope> execute(
+        PipelineTransitionWorker worker,
+        TransitionCommandEnvelope command,
+        Runnable onWorkerDispatchStart) {
         Uni<TransitionResultEnvelope> execution = invocationRuntime().invokeTransitionWorker(
             duration -> record(new TransitionObservation.DurationRecorded(duration, Instant.now())),
             () -> {
@@ -94,7 +111,15 @@ public class TransitionWorkerExecutor {
                 int stepIndex = command == null ? -1 : command.currentStepIndex();
                 TransitionLoggingContext.Snapshot previousMdc = TransitionLoggingContext.enter(command);
                 try {
-                    Uni<TransitionResultEnvelope> result = worker.executeTransition(command);
+                    Uni<TransitionResultEnvelope> result;
+                    if (worker instanceof RegisteredRestWorkerTargets registered) {
+                        result = registered.executeTransition(command, onWorkerDispatchStart);
+                    } else {
+                        if (onWorkerDispatchStart != null) {
+                            onWorkerDispatchStart.run();
+                        }
+                        result = worker.executeTransition(command);
+                    }
                     if (result == null) {
                         IllegalStateException failure = new IllegalStateException("PipelineTransitionWorker returned null");
                         TransitionLoggingContext.logTransitionFailure(LOG, command, stepIndex, failure);

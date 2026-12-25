@@ -27,15 +27,26 @@ class AwsDurableRestWorkerBindingVerifierTest {
 
     @Test
     void reusesTrustedObservationAcrossCalls() {
-        var verifier = new AwsDurableRestWorkerBindingVerifier();
+        var clock = new java.util.concurrent.atomic.AtomicLong(1_000L);
+        var verifier = new AwsDurableRestWorkerBindingVerifier(clock::get);
         verifier.lambda = lambda(GetAliasResponse.builder().functionVersion("3").build(), "configuration");
         verifier.region = Optional.of("us-east-1");
 
         verifier.verify(BINDING).await().indefinitely();
         verifier.verify(BINDING).await().indefinitely();
 
+        // Still cached after 5 minutes (15-minute default TTL avoids 60s Lambda API storms).
+        clock.addAndGet(java.time.Duration.ofMinutes(5).toNanos());
+        verifier.verify(BINDING).await().indefinitely();
+
         verify(verifier.lambda, times(1)).getAlias(any(Consumer.class));
         verify(verifier.lambda, times(1)).getFunctionConfiguration(any(Consumer.class));
+
+        // Re-verifies once the 15-minute TTL expires.
+        clock.addAndGet(java.time.Duration.ofMinutes(11).toNanos());
+        verifier.verify(BINDING).await().indefinitely();
+        verify(verifier.lambda, times(2)).getAlias(any(Consumer.class));
+        verify(verifier.lambda, times(2)).getFunctionConfiguration(any(Consumer.class));
     }
 
     @Test

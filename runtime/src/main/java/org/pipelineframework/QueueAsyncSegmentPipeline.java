@@ -159,21 +159,20 @@ class QueueAsyncSegmentPipeline {
         return segmentCommitEffects.fail(segment, maxStepsViolation.get())
             .chain(() -> perimeterGuard.recordRunawayBound(segment));
       }
-      long startNanos = System.nanoTime();
+      AtomicLong workerStartNanos = new AtomicLong(0L);
       AtomicLong workerEndNanos = new AtomicLong(0L);
       AtomicLong requestBytes = new AtomicLong(0L);
       return segmentBoundaryLedger.get()
           .recordSegmentAttemptStarted(record, segment.transitionKey(), claimedAtEpochMs)
-          .chain(() -> executeTransition(segment, worker, requestBytes)
-              .onTermination().invoke(() -> workerEndNanos.compareAndSet(0L, System.nanoTime())))
+          .chain(() -> executeTransition(segment, worker, requestBytes, workerStartNanos, workerEndNanos))
           .chain(result -> commitTransition(segment, result, itemContinuationHandler)
-              .chain(() -> perimeterGuard.recordResult(segment, worker, result, startNanos, workerEndNanos.get(), requestBytes.get())))
+              .chain(() -> perimeterGuard.recordResult(segment, worker, result, workerStartNanos.get(), workerEndNanos.get(), requestBytes.get())))
           .onFailure(AwaitThrowableSupport::containsAwaitSuspension)
           .recoverWithUni(failure -> suspendedPlan(segment, failure)
               .onItem().transformToUni(plan -> segmentCommitEffects.commit(plan, itemContinuationHandler))
-              .chain(() -> perimeterGuard.recordSuspended(segment, worker, startNanos, workerEndNanos.get(), requestBytes.get())))
+              .chain(() -> perimeterGuard.recordSuspended(segment, worker, workerStartNanos.get(), workerEndNanos.get(), requestBytes.get())))
           .onFailure().recoverWithUni(failure -> segmentCommitEffects.fail(segment, failure)
-              .chain(() -> perimeterGuard.recordFailure(segment, worker, failure, startNanos, workerEndNanos.get(), requestBytes.get())));
+              .chain(() -> perimeterGuard.recordFailure(segment, worker, failure, workerStartNanos.get(), workerEndNanos.get(), requestBytes.get())));
     });
   }
 
@@ -182,10 +181,8 @@ class QueueAsyncSegmentPipeline {
     return segmentCommitEffects.commit(SegmentCommitPlan.from(segment, result, payloadCodec.get()), itemContinuationHandler);
   }
 
-  private Uni<TransitionResultEnvelope> executeTransition(
-      ClaimedSegment segment,
-      PipelineTransitionWorker worker,
-      AtomicLong requestBytesOut) {
+  private Uni<TransitionResultEnvelope> executeTransition(ClaimedSegment segment, PipelineTransitionWorker worker,
+      AtomicLong requestBytesOut, AtomicLong workerStartNanosOut, AtomicLong workerEndNanosOut) {
     boolean atRootEnd = isCoordinatorTerminalMaterialization(segment);
     if (atRootEnd && !segment.resumesFromAwait()) {
       return Uni.createFrom().item(withRetainedPageCompletion(
@@ -201,7 +198,9 @@ class QueueAsyncSegmentPipeline {
       TransitionCommandEnvelope command = segment.transitionCommand(payload, payloadCodec.get());
       return perimeterGuard.checkOutboundPayloadAsync(segment.record(), command)
           .invoke(requestBytesOut::set)
-          .chain(() -> transitionWorkerExecutor.execute(worker, command))
+          .chain(() -> transitionWorkerExecutor.execute(worker, command,
+                  () -> workerStartNanosOut.compareAndSet(0L, System.nanoTime()))
+              .onTermination().invoke(() -> workerEndNanosOut.compareAndSet(0L, System.nanoTime())))
           .chain(result -> perimeterGuard.checkReturnPayloadAsync(segment.record(), result))
           .chain(result -> normalizeTerminalAwaitResult(segment, result));
     });
