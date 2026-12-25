@@ -2320,6 +2320,7 @@ class AwsDurableDeploymentConfigSourceFactoryTest {
         var uppercaseReadOnly = new HashMap<String, String>();
         uppercaseReadOnly.put("pipeline.host.read-only", "TRUE");
         uppercaseReadOnly.put("tpf.aws.durable.pinned-rest-worker", "FALSE");
+        uppercaseReadOnly.put("tpf.aws.durable.rest-lifecycle-only", "   ");
         var parameters = new ArrayList<GetParameterRequest>();
         var config = buildSsm(uppercaseReadOnly, new ArrayList<>(), parameters, this::validParameterResponse);
         assertThat(parameters).isEmpty();

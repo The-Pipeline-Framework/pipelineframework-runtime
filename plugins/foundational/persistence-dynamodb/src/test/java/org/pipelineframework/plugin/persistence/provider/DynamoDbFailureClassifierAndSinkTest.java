@@ -189,6 +189,30 @@ class DynamoDbFailureClassifierAndSinkTest {
                 ttlCollision, "pk", "sk", "_entityType", "ttl"));
     }
 
+    @Test
+    void readOnlyHostSkipsDynamoDbStartupValidationAndTableBootstrap() {
+        DynamoDbPersistenceProvider provider = new DynamoDbPersistenceProvider();
+        DynamoDbPersistenceConfigurationGuard guard = new DynamoDbPersistenceConfigurationGuard();
+        guard.dynamoProvider = provider;
+        guard.persistenceConfig = new org.pipelineframework.plugin.persistence.PersistenceConfig() {
+            @Override public String duplicateKey() { return "ignore"; }
+            @Override public Optional<String> providerClass() {
+                return Optional.of(DynamoDbPersistenceProvider.class.getName());
+            }
+            @Override public int vertxContextTimeoutSeconds() { return 30; }
+            @Override public boolean batchEnabled() { return true; }
+            @Override public int batchMaxSize() { return 25; }
+            @Override public Optional<String> ordering() { return Optional.empty(); }
+        };
+
+        // Without read-only host mode, missing config fails closed.
+        assertThrows(IllegalStateException.class, guard::validateAndBootstrap);
+
+        // In read-only host mode, startup validation and table bootstrap are skipped cleanly.
+        guard.readOnlyHost = true;
+        guard.validateAndBootstrap();
+    }
+
     static DynamoDbPersistenceConfig testConfig(
         Optional<String> table,
         Optional<String> tablePrefix,
