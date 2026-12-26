@@ -66,9 +66,9 @@ class SegmentCommitPlanTest {
     ClaimedSegment segment = ClaimedSegment.from(record("exec-failed", ExecutionResultShape.SINGLE));
 
     FailedSegment failed = assertInstanceOf(FailedSegment.class,
-        SegmentCommitPlan.from(segment, TransitionResultEnvelope.failed(new IllegalArgumentException("boom"))));
+        SegmentCommitPlan.from(segment, TransitionResultEnvelope.failed(new IllegalStateException("boom"))));
 
-    assertTrue(failed.failure().getMessage().contains(IllegalArgumentException.class.getName()));
+    assertTrue(failed.failure().getMessage().contains(IllegalStateException.class.getName()));
     assertTrue(failed.failure().getMessage().contains("boom"));
   }
 
