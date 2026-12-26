@@ -639,6 +639,9 @@ public final class AwsDurablePinnedWorkerConfigSourceFactory implements ConfigSo
         int postgresBindingCount = 0;
         PostgresUriParts solePg = null;
         int solePgMaxPool = 0;
+        int writablePostgresBindingCount = 0;
+        PostgresUriParts soleWritablePg = null;
+        int soleWritablePgMaxPool = 0;
         for (ParsedDependencyBinding binding : bindings) {
             String bindingPrefix = DEPENDENCY_PREFIX + "bindings." + binding.bindingId() + ".";
             String slotRoleKey = binding.slotName() + "." + binding.principalRole();
@@ -698,6 +701,11 @@ public final class AwsDurablePinnedWorkerConfigSourceFactory implements ConfigSo
                 postgresBindingCount++;
                 solePg = pgParts;
                 solePgMaxPool = effectiveMaxPool;
+                if (isWritablePostgresRole(binding.principalRole())) {
+                    writablePostgresBindingCount++;
+                    soleWritablePg = pgParts;
+                    soleWritablePgMaxPool = effectiveMaxPool;
+                }
                 if ("persistence.default".equals(binding.bindingId())) {
                     putQuarkusPostgresDatasourceProperties(properties, pgParts, effectiveMaxPool);
                     defaultDatasourceHydrated = true;
@@ -711,15 +719,23 @@ public final class AwsDurablePinnedWorkerConfigSourceFactory implements ConfigSo
                 properties.put("quarkus.redis.max-pool-size", Integer.toString(effectiveMaxPool));
             }
         }
-        if (readOnlyHost && !defaultDatasourceHydrated) {
-            if (queryDefaultPg != null) {
-                putQuarkusPostgresDatasourceProperties(properties, queryDefaultPg, queryDefaultMaxPool);
-            } else if (postgresBindingCount == 1 && solePg != null) {
-                putQuarkusPostgresDatasourceProperties(properties, solePg, solePgMaxPool);
+        if (!defaultDatasourceHydrated) {
+            if (readOnlyHost) {
+                if (queryDefaultPg != null) {
+                    putQuarkusPostgresDatasourceProperties(properties, queryDefaultPg, queryDefaultMaxPool);
+                } else if (postgresBindingCount == 1 && solePg != null) {
+                    putQuarkusPostgresDatasourceProperties(properties, solePg, solePgMaxPool);
+                }
+            } else if (writablePostgresBindingCount == 1 && soleWritablePg != null) {
+                putQuarkusPostgresDatasourceProperties(properties, soleWritablePg, soleWritablePgMaxPool);
             }
         }
         hydrateDynamoDbIamGrantProperties(properties, dynamoIamBindings);
         return Map.copyOf(properties);
+    }
+
+    private static boolean isWritablePostgresRole(String principalRole) {
+        return "app_rw".equals(principalRole) || "persistence_runtime".equals(principalRole);
     }
 
     private static void putQuarkusPostgresDatasourceProperties(
