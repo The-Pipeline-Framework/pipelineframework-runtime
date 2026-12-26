@@ -40,9 +40,13 @@ import software.amazon.awssdk.services.dynamodb.model.TransactionCanceledExcepti
  * timestamp/Release ordering of unchanged legacy history. The first new write starts a separate
  * ordered-event sequence; it does not rewrite history or manufacture receipts for previous activations.
  * All activation writers in this binary, including the legacy API, then use the common CAS head.
+ * Conditional deactivation advances the same ordered sequence with an immutable {@code DEACTIVATION}
+ * event and a {@code DEACTIVATION_HEAD_V1} head without mutating or deleting registered releases,
+ * entry bindings, or prior activation history; older readers/writers fail closed on that head type.
  * Rolling back to an older reader/writer after new writes is unsafe without a separately planned
- * migration. Actual activation time is retained independently of sequence and never synthesized.
- * Operation receipts have no automatic expiry or key reuse; inquiry never mutates any registry row.</p>
+ * migration. Actual activation and deactivation times are retained independently of sequence and
+ * never synthesized. Operation receipts have no automatic expiry or key reuse; inquiry never mutates
+ * any registry row.</p>
  */
 public class DynamoPipelineReleaseRegistry implements PipelineReleaseRegistry {
 
@@ -104,6 +108,9 @@ public class DynamoPipelineReleaseRegistry implements PipelineReleaseRegistry {
                     ? CurrentActivationObservation.State.LEGACY_UNKNOWN : CurrentActivationObservation.State.NONE, Optional.empty());
             }
             validateHead(head, tenant, pipeline);
+            if (isDeactivatedHead(head)) {
+                return new CurrentActivationObservation(1, tenant, pipeline, CurrentActivationObservation.State.NONE, Optional.empty());
+            }
             var release = getReleaseRecord(tenant, pipeline, stringValue(head, RELEASE_VERSION), Optional.empty())
                 .orElseThrow(() -> new IllegalStateException("Current activation lacks immutable registered Release"));
             return new CurrentActivationObservation(1, tenant, pipeline, CurrentActivationObservation.State.IDENTIFIED,
@@ -118,11 +125,15 @@ public class DynamoPipelineReleaseRegistry implements PipelineReleaseRegistry {
     private static final String RECORD_TYPE = "record_type";
     private static final String RECORD_TYPE_RELEASE = "RELEASE";
     private static final String RECORD_TYPE_ACTIVATION = "ACTIVATION";
+    private static final String RECORD_TYPE_DEACTIVATION = "DEACTIVATION";
     private static final String RELEASE_PREFIX = "release:";
     private static final String ACTIVATION_PREFIX = "activation:";
     private static final String HEAD_SORT = "activation-head:v1";
     private static final String HEAD_TYPE = "ACTIVATION_HEAD_V1";
+    private static final String DEACTIVATED_HEAD_TYPE = "DEACTIVATION_HEAD_V1";
     private static final String OPERATION_TYPE = "ACTIVATION_OPERATION_V1";
+    private static final String DEACTIVATION_OPERATION_PREFIX = "deactivation-operation:v1:";
+    private static final String DEACTIVATION_OPERATION_TYPE = "DEACTIVATION_OPERATION_V1";
     private static final String EXPECTED_ACTIVATION_ID = "expected_activation_id";
     private static final String ENTRY_BINDING_PREFIX = "entry-binding:v1:";
     private static final String ENTRY_BINDING_TYPE = "ENTRY_BINDING_V1";
@@ -130,6 +141,10 @@ public class DynamoPipelineReleaseRegistry implements PipelineReleaseRegistry {
     private static final String SEQUENCE = "activation_sequence";
     private static final String RECEIPT_JSON = "receipt_json";
     private static final String ACTIVATION_ID = "activation_id";
+    private static final String DEACTIVATION_ID = "deactivation_id";
+    private static final String DEACTIVATED_ACTIVATION_ID = "deactivated_activation_id";
+    private static final String DEACTIVATED_RELEASE_VERSION = "deactivated_release_version";
+    private static final String DEACTIVATED_AT_EPOCH_MS = "deactivated_at_epoch_ms";
     private static final String TENANT_ID = "tenant_id";
     private static final String PIPELINE_ID = "pipeline_id";
     private static final String CONTRACT_VERSION = "contract_version";
@@ -238,6 +253,22 @@ public class DynamoPipelineReleaseRegistry implements PipelineReleaseRegistry {
     public Uni<Optional<ActivationOperationReceipt>> getActivationOperation(
         String tenantId, String pipelineId, String operationKey) {
         return blocking(() -> operationBlocking(tenantId, pipelineId, operationKey).map(StoredActivationOperation::receipt));
+    }
+
+    @Override
+    public Uni<DeactivationOperationReceipt> deactivateOnceIfCurrent(
+        DeactivationOperationCommand command, CurrentActivationObservation expected) {
+        return Uni.createFrom().deferred(() -> {
+            CurrentActivationEvent expectedEvent = ActivationPrecondition.forDeactivation(command, expected);
+            return blocking(() -> deactivateBlocking(command, expectedEvent));
+        });
+    }
+
+    @Override
+    public Uni<Optional<DeactivationOperationReceipt>> getDeactivationOperation(
+        String tenantId, String pipelineId, String operationKey) {
+        return blocking(() -> deactivationOperationBlocking(tenantId, pipelineId, operationKey)
+            .map(StoredDeactivationOperation::receipt));
     }
 
     @PreDestroy
@@ -353,6 +384,9 @@ public class DynamoPipelineReleaseRegistry implements PipelineReleaseRegistry {
         Map<String, AttributeValue> head = readActivationHead(tenantId, pipelineId);
         if (!head.isEmpty()) {
             validateHead(head, tenantId, pipelineId);
+            if (isDeactivatedHead(head)) {
+                return Optional.empty();
+            }
             return Optional.of(new ActivationEvent(stringValue(head, RELEASE_VERSION), longValue(head, ACTIVATED_AT_EPOCH_MS)));
         }
         return legacyLatestActivation(tenantId, pipelineId);
@@ -383,13 +417,16 @@ public class DynamoPipelineReleaseRegistry implements PipelineReleaseRegistry {
             Map<String, AttributeValue> registeredSnapshot = activationReleaseSnapshot(release);
             Map<String, AttributeValue> previous = readActivationHead(tenant, pipeline);
             long sequence = 1;
+            String previousType = "";
+            String previousId = "";
             if (!previous.isEmpty()) {
                 validateHead(previous, tenant, pipeline);
                 sequence = Math.addExact(longValue(previous, SEQUENCE), 1);
+                previousType = stringValue(previous, RECORD_TYPE);
+                previousId = HEAD_TYPE.equals(previousType) ? stringValue(previous, ACTIVATION_ID) : "";
             }
             // Retained legacy history is read-only. Older writers must be quiesced before first new write.
             boolean legacyUnknown = previous.isEmpty() && legacyLatestActivation(tenant, pipeline).isPresent();
-            String previousId = previous.isEmpty() ? "" : stringValue(previous, ACTIVATION_ID);
             if (!ActivationPrecondition.matches(expected, previousId, legacyUnknown)) {
                 // Another exact retry may have committed between the first operation lookup and this head read.
                 var replay = command.flatMap(value -> replayActivation(value, expected));
@@ -417,7 +454,7 @@ public class DynamoPipelineReleaseRegistry implements PipelineReleaseRegistry {
             } else {
                 headPut.conditionExpression("#sequence = :previous AND #type = :type")
                     .expressionAttributeNames(Map.of("#sequence", SEQUENCE, "#type", RECORD_TYPE))
-                    .expressionAttributeValues(Map.of(":previous", avN(sequence - 1), ":type", avS(HEAD_TYPE)));
+                    .expressionAttributeValues(Map.of(":previous", avN(sequence - 1), ":type", avS(previousType)));
             }
             writes.add(TransactWriteItem.builder().put(headPut.build()).build());
             receipt.ifPresent(value -> {
@@ -456,6 +493,147 @@ public class DynamoPipelineReleaseRegistry implements PipelineReleaseRegistry {
             }
         }
         throw new IllegalStateException("Activation head remained contended; no effect inferred");
+    }
+
+    private DeactivationOperationReceipt deactivateBlocking(
+        DeactivationOperationCommand command,
+        CurrentActivationEvent expectedEvent) {
+        String tenant = command.tenantId();
+        String pipeline = command.pipelineId();
+        var existing = replayDeactivation(command, expectedEvent);
+        if (existing.isPresent()) {
+            return existing.orElseThrow();
+        }
+        String deactivationId = UUID.randomUUID().toString();
+        for (int attempt = 0; attempt < 32; attempt++) {
+            Map<String, AttributeValue> previous = readActivationHead(tenant, pipeline);
+            boolean legacyUnknown = previous.isEmpty() && legacyLatestActivation(tenant, pipeline).isPresent();
+            if (previous.isEmpty()) {
+                var replay = replayDeactivation(command, expectedEvent);
+                if (replay.isPresent()) {
+                    return replay.orElseThrow();
+                }
+                ActivationPrecondition.requireMatch(expectedEvent.activationId(), "", legacyUnknown);
+            }
+            validateHead(previous, tenant, pipeline);
+            boolean activeHead = HEAD_TYPE.equals(stringValue(previous, RECORD_TYPE));
+            String previousId = activeHead ? stringValue(previous, ACTIVATION_ID) : "";
+            if (!ActivationPrecondition.matches(expectedEvent.activationId(), previousId, false)) {
+                var replay = replayDeactivation(command, expectedEvent);
+                if (replay.isPresent()) {
+                    return replay.orElseThrow();
+                }
+                ActivationPrecondition.requireMatch(expectedEvent.activationId(), previousId, false);
+            }
+            if (!expectedEvent.releaseVersion().equals(stringValue(previous, RELEASE_VERSION))
+                || expectedEvent.activatedAtEpochMs() != longValue(previous, ACTIVATED_AT_EPOCH_MS)) {
+                throw new IllegalStateException("Expected activation metadata does not match the current activation head");
+            }
+            PipelineReleaseRecord registered = getReleaseRecord(tenant, pipeline, expectedEvent.releaseVersion(), Optional.empty())
+                .orElseThrow(() -> new IllegalStateException("Current activation lacks immutable registered Release"));
+            if (!expectedEvent.contractVersion().equals(registered.contractVersion())
+                || !expectedEvent.immutableReleaseIdentity().equals(PipelineReleaseEvidence.from(registered))) {
+                throw new IllegalStateException("Expected activation Release evidence does not match the registered Release");
+            }
+            long sequence = Math.addExact(longValue(previous, SEQUENCE), 1);
+            DeactivationOperationReceipt receipt = new DeactivationOperationReceipt(
+                1,
+                command.operationKey(),
+                deactivationId,
+                tenant,
+                pipeline,
+                expectedEvent.activationId(),
+                registered.contractVersion(),
+                registered.releaseVersion(),
+                PipelineReleaseEvidence.from(registered),
+                command.deactivatedAtEpochMs());
+            Map<String, AttributeValue> orderedEvent = toDeactivationEventItem(tenant, pipeline, sequence, receipt);
+            Map<String, AttributeValue> nextHead = toDeactivatedHeadItem(tenant, pipeline, sequence, receipt);
+            Map<String, AttributeValue> operationItem = Map.of(
+                REGISTRY_KEY, avS(partitionKey(tenant, pipeline)),
+                REGISTRY_SORT, avS(deactivationOperationSort(tenant, pipeline, command.operationKey())),
+                RECORD_TYPE, avS(DEACTIVATION_OPERATION_TYPE),
+                RECEIPT_JSON, avS(toJson(receipt)),
+                EXPECTED_ACTIVATION_ID, avS(expectedEvent.activationId()));
+            Put headPut = Put.builder()
+                .tableName(releaseTable())
+                .item(nextHead)
+                .conditionExpression("#sequence = :previous AND #type = :type AND #activationId = :expectedActivationId")
+                .expressionAttributeNames(Map.of(
+                    "#sequence", SEQUENCE,
+                    "#type", RECORD_TYPE,
+                    "#activationId", ACTIVATION_ID))
+                .expressionAttributeValues(Map.of(
+                    ":previous", avN(sequence - 1),
+                    ":type", avS(HEAD_TYPE),
+                    ":expectedActivationId", avS(expectedEvent.activationId())))
+                .build();
+            List<TransactWriteItem> writes = List.of(
+                absentPut(orderedEvent),
+                TransactWriteItem.builder().put(headPut).build(),
+                absentPut(operationItem));
+            try {
+                dynamoClient().transactWriteItems(TransactWriteItemsRequest.builder().transactItems(writes).build());
+                return receipt;
+            } catch (TransactionCanceledException conflict) {
+                var reasons = conflict.cancellationReasons();
+                var winner = replayDeactivation(command, expectedEvent);
+                if (winner.isPresent()) {
+                    return winner.orElseThrow();
+                }
+                if (reasons.stream().anyMatch(reason -> "TransactionConflict".equals(reason.code())
+                    || "ThrottlingError".equals(reason.code()))) {
+                    try {
+                        Thread.sleep(Math.min(50L, 2L * (attempt + 1)));
+                    } catch (InterruptedException interrupted) {
+                        Thread.currentThread().interrupt();
+                        throw new IllegalStateException("Deactivation contention retry interrupted", interrupted);
+                    }
+                    continue;
+                }
+                Map<String, AttributeValue> current = readItem(tenant, pipeline, HEAD_SORT);
+                if (current.equals(previous)) {
+                    throw conflict;
+                }
+            }
+        }
+        throw new IllegalStateException("Activation head remained contended; no effect inferred");
+    }
+
+    private Map<String, AttributeValue> toDeactivationEventItem(
+        String tenantId,
+        String pipelineId,
+        long sequence,
+        DeactivationOperationReceipt receipt) {
+        return Map.ofEntries(
+            Map.entry(REGISTRY_KEY, avS(partitionKey(tenantId, pipelineId))),
+            Map.entry(REGISTRY_SORT, avS("activation-v2:" + String.format("%019d", sequence))),
+            Map.entry(RECORD_TYPE, avS(RECORD_TYPE_DEACTIVATION)),
+            Map.entry(TENANT_ID, avS(tenantId)),
+            Map.entry(PIPELINE_ID, avS(pipelineId)),
+            Map.entry(SEQUENCE, avN(sequence)),
+            Map.entry(DEACTIVATION_ID, avS(receipt.deactivationId())),
+            Map.entry(DEACTIVATED_ACTIVATION_ID, avS(receipt.deactivatedActivationId())),
+            Map.entry(DEACTIVATED_RELEASE_VERSION, avS(receipt.deactivatedReleaseVersion())),
+            Map.entry(DEACTIVATED_AT_EPOCH_MS, avN(receipt.deactivatedAtEpochMs())));
+    }
+
+    private Map<String, AttributeValue> toDeactivatedHeadItem(
+        String tenantId,
+        String pipelineId,
+        long sequence,
+        DeactivationOperationReceipt receipt) {
+        return Map.ofEntries(
+            Map.entry(REGISTRY_KEY, avS(partitionKey(tenantId, pipelineId))),
+            Map.entry(REGISTRY_SORT, avS(HEAD_SORT)),
+            Map.entry(RECORD_TYPE, avS(DEACTIVATED_HEAD_TYPE)),
+            Map.entry(TENANT_ID, avS(tenantId)),
+            Map.entry(PIPELINE_ID, avS(pipelineId)),
+            Map.entry(SEQUENCE, avN(sequence)),
+            Map.entry(DEACTIVATION_ID, avS(receipt.deactivationId())),
+            Map.entry(DEACTIVATED_ACTIVATION_ID, avS(receipt.deactivatedActivationId())),
+            Map.entry(DEACTIVATED_RELEASE_VERSION, avS(receipt.deactivatedReleaseVersion())),
+            Map.entry(DEACTIVATED_AT_EPOCH_MS, avN(receipt.deactivatedAtEpochMs())));
     }
 
     private Map<String, AttributeValue> activationReleaseSnapshot(PipelineReleaseRecord selected) {
@@ -518,7 +696,8 @@ public class DynamoPipelineReleaseRegistry implements PipelineReleaseRegistry {
     private Map<String, AttributeValue> readActivationHead(String tenant, String pipeline) {
         Map<String, AttributeValue> head = readItem(tenant, pipeline, HEAD_SORT);
         if (head.isEmpty() && (hasNamespaceEvidence(tenant, pipeline, "activation-v2:")
-            || hasNamespaceEvidence(tenant, pipeline, "activation-operation:v1:"))) {
+            || hasNamespaceEvidence(tenant, pipeline, "activation-operation:v1:")
+            || hasNamespaceEvidence(tenant, pipeline, DEACTIVATION_OPERATION_PREFIX))) {
             // A legitimate concurrent first commit may have appeared after the initial absent read.
             head = readItem(tenant, pipeline, HEAD_SORT);
             if (head.isEmpty()) {
@@ -570,11 +749,58 @@ public class DynamoPipelineReleaseRegistry implements PipelineReleaseRegistry {
 
     private record StoredActivationOperation(ActivationOperationReceipt receipt, String expectedActivationId) {}
 
+    private Optional<DeactivationOperationReceipt> replayDeactivation(
+        DeactivationOperationCommand command,
+        CurrentActivationEvent expectedEvent) {
+        return deactivationOperationBlocking(command.tenantId(), command.pipelineId(), command.operationKey())
+            .map(operation -> {
+                operation.receipt().requireIntent(command, expectedEvent);
+                ActivationPrecondition.requireReplay(operation.expectedActivationId(), expectedEvent.activationId());
+                return operation.receipt();
+            });
+    }
+
+    private Optional<StoredDeactivationOperation> deactivationOperationBlocking(
+        String tenant, String pipeline, String operationKey) {
+        Map<String, AttributeValue> item = readItem(tenant, pipeline, deactivationOperationSort(tenant, pipeline, operationKey));
+        if (item.isEmpty()) {
+            return Optional.empty();
+        }
+        if (!DEACTIVATION_OPERATION_TYPE.equals(stringValue(item, RECORD_TYPE))) {
+            throw new IllegalStateException("Unknown deactivation operation record type");
+        }
+        DeactivationOperationReceipt receipt = fromJson(stringValue(item, RECEIPT_JSON), DeactivationOperationReceipt.class);
+        if (!receipt.tenantId().equals(tenant) || !receipt.pipelineId().equals(pipeline)
+            || !receipt.operationKey().equals(operationKey)) {
+            throw new IllegalStateException("Deactivation operation scope mismatch");
+        }
+        String expected = stringValue(item, EXPECTED_ACTIVATION_ID);
+        if (!receipt.deactivatedActivationId().equals(expected)) {
+            throw new IllegalStateException("Deactivation operation expected head disagrees with receipt");
+        }
+        return Optional.of(new StoredDeactivationOperation(receipt, expected));
+    }
+
+    private record StoredDeactivationOperation(DeactivationOperationReceipt receipt, String expectedActivationId) {}
+
     private static String operationSort(String tenant, String pipeline, String operationKey) {
         if (operationKey == null || operationKey.isBlank()) {
             throw new IllegalArgumentException("operationKey must not be blank");
         }
         return scopedSort("activation-operation:v1:", List.of(tenant, pipeline, operationKey));
+    }
+
+    private static String deactivationOperationSort(String tenant, String pipeline, String operationKey) {
+        if (tenant == null || tenant.isBlank()) {
+            throw new IllegalArgumentException("tenantId must not be blank");
+        }
+        if (pipeline == null || pipeline.isBlank()) {
+            throw new IllegalArgumentException("pipelineId must not be blank");
+        }
+        if (operationKey == null || operationKey.isBlank()) {
+            throw new IllegalArgumentException("operationKey must not be blank");
+        }
+        return scopedSort(DEACTIVATION_OPERATION_PREFIX, List.of(tenant, pipeline, operationKey));
     }
 
     /** Hashes a structured identity to keep the storage key bounded and unambiguous. */
@@ -588,18 +814,38 @@ public class DynamoPipelineReleaseRegistry implements PipelineReleaseRegistry {
         }
     }
 
+    private boolean isDeactivatedHead(Map<String, AttributeValue> head) {
+        return DEACTIVATED_HEAD_TYPE.equals(stringValue(head, RECORD_TYPE));
+    }
+
     private void validateHead(Map<String, AttributeValue> head, String tenant, String pipeline) {
-        if (!HEAD_TYPE.equals(stringValue(head, RECORD_TYPE)) || !tenant.equals(stringValue(head, TENANT_ID))
-            || !pipeline.equals(stringValue(head, PIPELINE_ID)) || longValue(head, SEQUENCE) <= 0) {
+        String recordType = stringValue(head, RECORD_TYPE);
+        if ((!HEAD_TYPE.equals(recordType) && !DEACTIVATED_HEAD_TYPE.equals(recordType))
+            || !tenant.equals(stringValue(head, TENANT_ID))
+            || !pipeline.equals(stringValue(head, PIPELINE_ID))
+            || longValue(head, SEQUENCE) <= 0) {
             throw new IllegalStateException("Unknown or corrupt activation head");
         }
         Map<String, AttributeValue> event = readItem(tenant, pipeline,
             "activation-v2:" + String.format("%019d", longValue(head, SEQUENCE)));
-        if (event.isEmpty() || !RECORD_TYPE_ACTIVATION.equals(stringValue(event, RECORD_TYPE))
+        if (HEAD_TYPE.equals(recordType)) {
+            if (event.isEmpty() || !RECORD_TYPE_ACTIVATION.equals(stringValue(event, RECORD_TYPE))
+                || !tenant.equals(stringValue(event, TENANT_ID)) || !pipeline.equals(stringValue(event, PIPELINE_ID))
+                || !stringValue(head, RELEASE_VERSION).equals(stringValue(event, RELEASE_VERSION))
+                || !stringValue(head, ACTIVATION_ID).equals(stringValue(event, ACTIVATION_ID))
+                || longValue(head, ACTIVATED_AT_EPOCH_MS) != longValue(event, ACTIVATED_AT_EPOCH_MS)
+                || longValue(head, SEQUENCE) != longValue(event, SEQUENCE)) {
+                throw new IllegalStateException("Activation head lacks matching immutable event");
+            }
+            return;
+        }
+        if (event.isEmpty() || !RECORD_TYPE_DEACTIVATION.equals(stringValue(event, RECORD_TYPE))
             || !tenant.equals(stringValue(event, TENANT_ID)) || !pipeline.equals(stringValue(event, PIPELINE_ID))
-            || !stringValue(head, RELEASE_VERSION).equals(stringValue(event, RELEASE_VERSION))
-            || !stringValue(head, ACTIVATION_ID).equals(stringValue(event, ACTIVATION_ID))
-            || longValue(head, ACTIVATED_AT_EPOCH_MS) != longValue(event, ACTIVATED_AT_EPOCH_MS)
+            || !stringValue(head, DEACTIVATION_ID).equals(stringValue(event, DEACTIVATION_ID))
+            || !stringValue(head, DEACTIVATED_ACTIVATION_ID).equals(stringValue(event, DEACTIVATED_ACTIVATION_ID))
+            || !stringValue(head, DEACTIVATED_RELEASE_VERSION).equals(stringValue(event, DEACTIVATED_RELEASE_VERSION))
+            || longValue(head, DEACTIVATED_AT_EPOCH_MS) <= 0
+            || longValue(head, DEACTIVATED_AT_EPOCH_MS) != longValue(event, DEACTIVATED_AT_EPOCH_MS)
             || longValue(head, SEQUENCE) != longValue(event, SEQUENCE)) {
             throw new IllegalStateException("Activation head lacks matching immutable event");
         }

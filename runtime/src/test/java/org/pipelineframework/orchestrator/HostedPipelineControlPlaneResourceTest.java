@@ -195,6 +195,36 @@ class HostedPipelineControlPlaneResourceTest {
     }
 
     @Test
+    void submitExecutionFailsClosedAfterActiveHeadDeactivation() {
+        when(controlPlaneConfig.enabled()).thenReturn(true);
+        var realRegistry = new org.pipelineframework.orchestrator.release.InMemoryPipelineReleaseRegistry();
+        var release = releaseRecord().withStatus(PipelineReleaseStatus.REGISTERED, 1L);
+        realRegistry.register(release).await().indefinitely();
+        var none = realRegistry.currentActivationObservation("tenant-1", "org.example.restaurant").await().indefinitely();
+        realRegistry.activateOnceIfCurrent(
+            new org.pipelineframework.orchestrator.release.ActivationOperationCommand("act-1", release, 1000L), none)
+            .await().indefinitely();
+        var activeHead = realRegistry.currentActivationObservation("tenant-1", "org.example.restaurant").await().indefinitely();
+        realRegistry.deactivateOnceIfCurrent(
+            new org.pipelineframework.orchestrator.release.DeactivationOperationCommand(
+                "deact-1", "tenant-1", "org.example.restaurant", 2000L),
+            activeHead).await().indefinitely();
+        resource.releaseRegistry = realRegistry;
+
+        HostedExecutionSubmitRequest request = new HostedExecutionSubmitRequest(
+            "org.example.restaurant",
+            ExecutionInputShape.UNI,
+            payloadCodec.encode("order"),
+            "idem-1",
+            false);
+
+        Response response = resource.submitExecution("tenant-1", AUTH, request).await().indefinitely();
+
+        assertEquals(409, response.getStatus());
+        verify(controlPlane, never()).executePipelineAsync(any(), any(), any(), any(boolean.class), any(), any(), any());
+    }
+
+    @Test
     void submitExecutionCoercesInputUsingActiveContract() {
         when(controlPlaneConfig.enabled()).thenReturn(true);
         RunAsyncAcceptedDto accepted = new RunAsyncAcceptedDto("exec-1", false, "/pipeline/executions/exec-1", 1L);
