@@ -212,7 +212,8 @@ final class CanonicalFunctionHostSupport {
     static boolean isNonRetryableOrUnknown(Throwable failure) {
         for (Throwable current = failure; current != null; current = current.getCause()) {
             if (current instanceof RemoteTransitionOutcomeUnknownException
-                || current instanceof NonRetryableException) {
+                || current instanceof NonRetryableException
+                || current instanceof IllegalArgumentException) {
                 return true;
             }
         }
@@ -401,7 +402,7 @@ final class CanonicalFunctionHostSupport {
             return ForeignDispatchIntentStore.SettlementStatus.UNCERTAIN;
         }
         for (Throwable cur = failure; cur != null; cur = cur.getCause()) {
-            if (cur instanceof NonRetryableException) {
+            if (cur instanceof NonRetryableException || cur instanceof IllegalArgumentException) {
                 return ForeignDispatchIntentStore.SettlementStatus.VALIDATED_TERMINAL;
             }
         }

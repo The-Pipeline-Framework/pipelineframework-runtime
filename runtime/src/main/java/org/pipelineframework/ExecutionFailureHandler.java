@@ -395,6 +395,11 @@ class ExecutionFailureHandler {
     if (controlFlow.isPresent()) {
       return new FailureClassification(false, controlFlow.orElseThrow());
     }
+    Optional<IllegalArgumentException> illegalArgument = findThrowable(
+        failure, IllegalArgumentException.class);
+    if (illegalArgument.isPresent()) {
+      return new FailureClassification(false, illegalArgument.orElseThrow());
+    }
     return new FailureClassification(true, failure);
   }
 

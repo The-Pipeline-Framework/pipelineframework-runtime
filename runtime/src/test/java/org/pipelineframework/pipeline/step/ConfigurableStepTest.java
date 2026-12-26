@@ -84,4 +84,13 @@ class ConfigurableStepTest {
 
         assertFalse(step.shouldRetry(new CancellationException("HTTP server call cancelled")));
     }
+
+    @Test
+    void shouldRetryRejectsIllegalArgumentException() {
+        TestStepOneToOne step = new TestStepOneToOne();
+
+        assertFalse(step.shouldRetry(new IllegalArgumentException("Enter 1 to 5 public GitHub repository URLs.")));
+        assertFalse(step.shouldRetry(new IllegalStateException(
+            "outer wrapper", new IllegalArgumentException("invalid input"))));
+    }
 }

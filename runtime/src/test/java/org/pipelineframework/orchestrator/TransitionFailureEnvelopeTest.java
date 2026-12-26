@@ -82,6 +82,24 @@ class TransitionFailureEnvelopeTest {
     assertEquals(Optional.of("cmd-finalize-order"), cause.failedCommandId());
   }
 
+  @Test
+  void preservesIllegalArgumentExceptionAsNonRetryableAcrossPortableFailureRoundTrip() {
+    Throwable failure = new IllegalStateException(
+        "outer wrapper",
+        new IllegalArgumentException("Enter 1 to 5 public GitHub repository URLs."));
+
+    TransitionFailureEnvelope envelope = TransitionFailureRuntimeAdapter.from(failure, 3);
+    RuntimeException decoded = TransitionFailureRuntimeAdapter.toException(envelope);
+
+    assertEquals(IllegalArgumentException.class.getName(), envelope.failureClass());
+    assertEquals("Enter 1 to 5 public GitHub repository URLs.", envelope.message());
+    assertEquals(3, envelope.failedStepIndex());
+    NonRetryableException nonRetryable = assertInstanceOf(NonRetryableException.class, decoded);
+    TransitionWorkerFailureException cause = assertInstanceOf(
+        TransitionWorkerFailureException.class, nonRetryable.getCause());
+    assertEquals(3, cause.failedStepIndex());
+  }
+
   private static final class CustomNonRetryableException extends NonRetryableException {
     private CustomNonRetryableException(String message) {
       super(message);

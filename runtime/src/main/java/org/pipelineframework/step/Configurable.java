@@ -95,11 +95,18 @@ default String backpressureStrategy() { return effectiveConfig().backpressureStr
         if (containsClientError(failure)) {
             return false;
         }
+        if (containsIllegalArgument(failure)) {
+            return false;
+        }
         return !containsNullPointer(failure);
     }
 
     private boolean containsNonRetryable(Throwable failure) {
         return containsThrowable(failure, NonRetryableException.class);
+    }
+
+    private boolean containsIllegalArgument(Throwable failure) {
+        return containsThrowable(failure, IllegalArgumentException.class);
     }
 
     private boolean containsCancellation(Throwable failure) {

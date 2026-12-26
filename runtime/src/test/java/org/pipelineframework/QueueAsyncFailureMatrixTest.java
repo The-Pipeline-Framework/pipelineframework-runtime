@@ -449,6 +449,76 @@ class QueueAsyncFailureMatrixTest {
             anyLong());
     }
 
+    @Test
+    void failsFastOnIllegalArgumentExceptionWithoutSchedulingCoordinatorRetries() {
+        when(orchestratorConfig.maxRetries()).thenReturn(3);
+        ExecutionRecord<Object, Object> record = record("tenant-a", "exec-iae", 2L, 0);
+        when(executionStateStore.markTerminalFailure(
+            anyString(), anyString(), anyLong(), any(), anyString(), anyString(), anyString(), anyLong()))
+            .thenReturn(Uni.createFrom().item(Optional.of(record)));
+        when(deadLetterPublisher.publish(any())).thenReturn(Uni.createFrom().voidItem());
+
+        failureHandler.handleExecutionFailure(
+            record,
+            "exec-iae:0:0",
+            new IllegalArgumentException("Enter 1 to 5 public GitHub repository URLs."),
+            executionStateStore,
+            workDispatcher,
+            deadLetterPublisher).await().atMost(Duration.ofSeconds(3));
+
+        verify(executionStateStore).markTerminalFailure(
+            eq("tenant-a"),
+            eq("exec-iae"),
+            eq(2L),
+            eq(ExecutionStatus.FAILED),
+            eq("exec-iae:0:0"),
+            eq("IllegalArgumentException"),
+            eq("Enter 1 to 5 public GitHub repository URLs."),
+            anyLong());
+        verify(executionStateStore, never()).scheduleRetry(
+            anyString(), anyString(), anyLong(), anyInt(), anyLong(), anyString(), anyString(), anyString(), anyLong());
+        verify(workDispatcher, never()).enqueueDelayed(any(), any());
+    }
+
+    @Test
+    void failsFastOnIllegalArgumentExceptionReportedAcrossWorkerEnvelope() {
+        when(orchestratorConfig.maxRetries()).thenReturn(3);
+        ExecutionRecord<Object, Object> record = record("tenant-a", "exec-iae-wire", 4L, 0);
+        when(executionStateStore.markTerminalFailure(
+            anyString(), anyString(), anyLong(), any(), anyString(), anyString(), anyString(), anyInt(), any(), anyLong()))
+            .thenReturn(Uni.createFrom().item(Optional.of(record)));
+        when(deadLetterPublisher.publish(any())).thenReturn(Uni.createFrom().voidItem());
+
+        Throwable wireFailure = TransitionResultEnvelope.failed(new TransitionFailureEnvelope(
+            IllegalArgumentException.class.getName(),
+            "Enter 1 to 5 public GitHub repository URLs.",
+            1,
+            Optional.empty())).failureException();
+
+        failureHandler.handleExecutionFailure(
+            record,
+            "exec-iae-wire:0:0",
+            wireFailure,
+            executionStateStore,
+            workDispatcher,
+            deadLetterPublisher).await().atMost(Duration.ofSeconds(3));
+
+        verify(executionStateStore).markTerminalFailure(
+            eq("tenant-a"),
+            eq("exec-iae-wire"),
+            eq(4L),
+            eq(ExecutionStatus.FAILED),
+            eq("exec-iae-wire:0:0"),
+            eq("NonRetryableException"),
+            eq("Enter 1 to 5 public GitHub repository URLs."),
+            eq(1),
+            eq(Optional.empty()),
+            anyLong());
+        verify(executionStateStore, never()).scheduleRetry(
+            anyString(), anyString(), anyLong(), anyInt(), anyLong(), anyString(), anyString(), anyString(), anyLong());
+        verify(workDispatcher, never()).enqueueDelayed(any(), any());
+    }
+
     private void configureRetryDefaults() {
         when(orchestratorConfig.maxRetries()).thenReturn(3);
         when(orchestratorConfig.retryDelay()).thenReturn(Duration.ofSeconds(5));
