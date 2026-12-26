@@ -408,7 +408,7 @@ Resources:
         Variables:
           TPF_AWS_DURABLE_ACTION_FUNCTION: !Ref ActionVersion
           TPF_AWS_DURABLE_PUBLICATION_ID: !Ref PlatformPublication
-          JAVA_TOOL_OPTIONS: !If [IsJava25, '--add-opens java.base/java.lang=ALL-UNNAMED', !Ref 'AWS::NoValue']
+          JAVA_TOOL_OPTIONS: !If [IsJava25, '--add-opens=java.base/java.lang=ALL-UNNAMED', !Ref 'AWS::NoValue']
 
   DurableVersion:
     Type: AWS::Lambda::Version
@@ -447,7 +447,7 @@ Resources:
           TPF_AWS_DURABLE_PUBLICATION_ID: !Ref PlatformPublication
           TPF_AWS_DURABLE_FUNCTION: !Ref DurableFunction
           TPF_AWS_DURABLE_QUALIFIER: !GetAtt DurableVersion.Version
-          JAVA_TOOL_OPTIONS: !If [IsJava25, '--add-opens java.base/java.lang=ALL-UNNAMED', !Ref 'AWS::NoValue']
+          JAVA_TOOL_OPTIONS: !If [IsJava25, '--add-opens=java.base/java.lang=ALL-UNNAMED', !Ref 'AWS::NoValue']
 
   IngressVersion:
     Type: AWS::Lambda::Version
@@ -476,7 +476,7 @@ Resources:
       Environment:
         Variables:
           QUARKUS_LAMBDA_HANDLER: aws-durable-action
-          JAVA_TOOL_OPTIONS: !If [IsJava25, '--add-opens java.base/java.lang=ALL-UNNAMED', !Ref 'AWS::NoValue']
+          JAVA_TOOL_OPTIONS: !If [IsJava25, '--add-opens=java.base/java.lang=ALL-UNNAMED', !Ref 'AWS::NoValue']
           TPF_AWS_DURABLE_SHARED_REST_COORDINATION: 'true'
           TPF_AWS_DURABLE_DEPLOYMENT_VALIDATION: validated
           TPF_AWS_DURABLE_REST_SIGNING_REGION: !Ref AWS::Region
@@ -536,7 +536,7 @@ Resources:
       Environment:
         Variables:
           QUARKUS_LAMBDA_HANDLER: aws-durable-work-item
-          JAVA_TOOL_OPTIONS: !If [IsJava25, '--add-opens java.base/java.lang=ALL-UNNAMED', !Ref 'AWS::NoValue']
+          JAVA_TOOL_OPTIONS: !If [IsJava25, '--add-opens=java.base/java.lang=ALL-UNNAMED', !Ref 'AWS::NoValue']
           TPF_AWS_DURABLE_SHARED_REST_COORDINATION: 'true'
           TPF_AWS_DURABLE_DEPLOYMENT_VALIDATION: validated
           TPF_AWS_DURABLE_REST_SIGNING_REGION: !Ref AWS::Region
@@ -601,7 +601,7 @@ Resources:
       Environment:
         Variables:
           QUARKUS_LAMBDA_HANDLER: aws-durable-await-completion
-          JAVA_TOOL_OPTIONS: !If [IsJava25, '--add-opens java.base/java.lang=ALL-UNNAMED', !Ref 'AWS::NoValue']
+          JAVA_TOOL_OPTIONS: !If [IsJava25, '--add-opens=java.base/java.lang=ALL-UNNAMED', !Ref 'AWS::NoValue']
           TPF_AWS_DURABLE_SHARED_REST_COORDINATION: 'true'
           TPF_AWS_DURABLE_DEPLOYMENT_VALIDATION: validated
           TPF_AWS_DURABLE_REST_SIGNING_REGION: !Ref AWS::Region
@@ -661,7 +661,7 @@ Resources:
       Environment:
         Variables:
           QUARKUS_LAMBDA_HANDLER: aws-durable-await-wakeup
-          JAVA_TOOL_OPTIONS: !If [IsJava25, '--add-opens java.base/java.lang=ALL-UNNAMED', !Ref 'AWS::NoValue']
+          JAVA_TOOL_OPTIONS: !If [IsJava25, '--add-opens=java.base/java.lang=ALL-UNNAMED', !Ref 'AWS::NoValue']
           TPF_AWS_DURABLE_SHARED_REST_COORDINATION: 'true'
           TPF_AWS_DURABLE_DEPLOYMENT_VALIDATION: validated
           TPF_AWS_DURABLE_REST_SIGNING_REGION: !Ref AWS::Region
@@ -721,7 +721,7 @@ Resources:
       Environment:
         Variables:
           QUARKUS_LAMBDA_HANDLER: aws-durable-execution-wakeup
-          JAVA_TOOL_OPTIONS: !If [IsJava25, '--add-opens java.base/java.lang=ALL-UNNAMED', !Ref 'AWS::NoValue']
+          JAVA_TOOL_OPTIONS: !If [IsJava25, '--add-opens=java.base/java.lang=ALL-UNNAMED', !Ref 'AWS::NoValue']
           TPF_AWS_DURABLE_SHARED_REST_COORDINATION: 'true'
           TPF_AWS_DURABLE_DEPLOYMENT_VALIDATION: validated
           TPF_AWS_DURABLE_REST_SIGNING_REGION: !Ref AWS::Region
@@ -781,7 +781,7 @@ Resources:
       Environment:
         Variables:
           QUARKUS_LAMBDA_HANDLER: aws-durable-due-work
-          JAVA_TOOL_OPTIONS: !If [IsJava25, '--add-opens java.base/java.lang=ALL-UNNAMED', !Ref 'AWS::NoValue']
+          JAVA_TOOL_OPTIONS: !If [IsJava25, '--add-opens=java.base/java.lang=ALL-UNNAMED', !Ref 'AWS::NoValue']
           TPF_AWS_DURABLE_SHARED_REST_COORDINATION: 'true'
           TPF_AWS_DURABLE_DEPLOYMENT_VALIDATION: validated
           TPF_AWS_DURABLE_REST_SIGNING_REGION: !Ref AWS::Region
@@ -841,7 +841,7 @@ Resources:
       Environment:
         Variables:
           QUARKUS_LAMBDA_HANDLER: aws-durable-reconcile
-          JAVA_TOOL_OPTIONS: !If [IsJava25, '--add-opens java.base/java.lang=ALL-UNNAMED', !Ref 'AWS::NoValue']
+          JAVA_TOOL_OPTIONS: !If [IsJava25, '--add-opens=java.base/java.lang=ALL-UNNAMED', !Ref 'AWS::NoValue']
           TPF_AWS_DURABLE_SHARED_REST_COORDINATION: 'true'
           TPF_AWS_DURABLE_DEPLOYMENT_VALIDATION: validated
           TPF_AWS_DURABLE_REST_SIGNING_REGION: !Ref AWS::Region
@@ -901,7 +901,7 @@ Resources:
       Environment:
         Variables:
           TPF_AWS_DURABLE_REST_LIFECYCLE_ONLY: 'true'
-          JAVA_TOOL_OPTIONS: !If [IsJava25, '--add-opens java.base/java.lang=ALL-UNNAMED', !Ref 'AWS::NoValue']
+          JAVA_TOOL_OPTIONS: !If [IsJava25, '--add-opens=java.base/java.lang=ALL-UNNAMED', !Ref 'AWS::NoValue']
           TPF_AWS_DURABLE_SHARED_REST_COORDINATION: 'true'
           TPF_AWS_DURABLE_DEPLOYMENT_VALIDATION: validated
           TPF_AWS_DURABLE_REST_SIGNING_REGION: !Ref AWS::Region

@@ -227,7 +227,7 @@ class AwsDurableSharedRestDeploymentTest {
                 assertEquals("!If", javaToolOptions.getTag().getValue(), name);
                 var branch = assertInstanceOf(SequenceNode.class, javaToolOptions).getValue();
                 assertEquals("IsJava25", assertInstanceOf(ScalarNode.class, branch.get(0)).getValue(), name);
-                assertEquals("--add-opens java.base/java.lang=ALL-UNNAMED",
+                assertEquals("--add-opens=java.base/java.lang=ALL-UNNAMED",
                     assertInstanceOf(ScalarNode.class, branch.get(1)).getValue(), name);
                 assertEquals("!Ref", branch.get(2).getTag().getValue(), name);
                 assertEquals("AWS::NoValue", assertInstanceOf(ScalarNode.class, branch.get(2)).getValue(), name);

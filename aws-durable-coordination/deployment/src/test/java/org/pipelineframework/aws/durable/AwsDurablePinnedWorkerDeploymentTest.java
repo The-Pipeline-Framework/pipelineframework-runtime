@@ -223,7 +223,7 @@ class AwsDurablePinnedWorkerDeploymentTest {
             assertEquals("!If", javaToolOptions.getTag().getValue());
             var branch = assertInstanceOf(org.yaml.snakeyaml.nodes.SequenceNode.class, javaToolOptions).getValue();
             assertEquals("IsJava25", assertInstanceOf(org.yaml.snakeyaml.nodes.ScalarNode.class, branch.get(0)).getValue());
-            assertEquals("--add-opens java.base/java.lang=ALL-UNNAMED",
+            assertEquals("--add-opens=java.base/java.lang=ALL-UNNAMED",
                 assertInstanceOf(org.yaml.snakeyaml.nodes.ScalarNode.class, branch.get(1)).getValue());
             assertEquals("!Ref", branch.get(2).getTag().getValue());
             assertEquals("AWS::NoValue", assertInstanceOf(org.yaml.snakeyaml.nodes.ScalarNode.class, branch.get(2)).getValue());
