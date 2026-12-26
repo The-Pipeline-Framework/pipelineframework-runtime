@@ -82,6 +82,68 @@ class TransitionFailureEnvelopeTest {
     assertEquals(Optional.of("cmd-finalize-order"), cause.failedCommandId());
   }
 
+  @Test
+  void preservesIllegalArgumentExceptionAsNonRetryableAcrossPortableFailureRoundTrip() {
+    Throwable failure = new IllegalStateException(
+        "outer wrapper",
+        new IllegalArgumentException("Enter 1 to 5 public GitHub repository URLs."));
+
+    TransitionFailureEnvelope envelope = TransitionFailureRuntimeAdapter.from(failure, 3);
+    RuntimeException decoded = TransitionFailureRuntimeAdapter.toException(envelope);
+
+    assertEquals(IllegalArgumentException.class.getName(), envelope.failureClass());
+    assertEquals("Enter 1 to 5 public GitHub repository URLs.", envelope.message());
+    assertEquals(3, envelope.failedStepIndex());
+    NonRetryableException nonRetryable = assertInstanceOf(NonRetryableException.class, decoded);
+    TransitionWorkerFailureException cause = assertInstanceOf(
+        TransitionWorkerFailureException.class, nonRetryable.getCause());
+    assertEquals(3, cause.failedStepIndex());
+  }
+
+  @Test
+  void preservesSuppressedAndCompositeIllegalArgumentExceptionsAsNonRetryable() {
+    IllegalStateException suppressedOuter = new IllegalStateException("outer");
+    suppressedOuter.addSuppressed(new IllegalArgumentException("bad suppressed input"));
+    TransitionFailureEnvelope suppressedEnvelope = TransitionFailureRuntimeAdapter.from(suppressedOuter, 2);
+    assertEquals(IllegalArgumentException.class.getName(), suppressedEnvelope.failureClass());
+    assertEquals("bad suppressed input", suppressedEnvelope.message());
+    assertInstanceOf(NonRetryableException.class, TransitionFailureRuntimeAdapter.toException(suppressedEnvelope));
+
+    io.smallrye.mutiny.CompositeException composite = new io.smallrye.mutiny.CompositeException(
+        new IllegalStateException("primary"),
+        new IllegalArgumentException("bad composite input"));
+    TransitionFailureEnvelope compositeEnvelope = TransitionFailureRuntimeAdapter.from(composite, 5);
+    assertEquals(IllegalArgumentException.class.getName(), compositeEnvelope.failureClass());
+    assertEquals("bad composite input", compositeEnvelope.message());
+    assertInstanceOf(NonRetryableException.class, TransitionFailureRuntimeAdapter.toException(compositeEnvelope));
+  }
+
+  @Test
+  void preservesWorkerOnlyIllegalArgumentSubclassAsNonRetryableWithoutCoordinatorClass() {
+    Throwable workerOnly = new CustomIllegalArgumentException("invalid worker url");
+    TransitionFailureEnvelope envelope = TransitionFailureRuntimeAdapter.from(workerOnly, 7);
+    assertEquals(IllegalArgumentException.class.getName(), envelope.failureClass());
+    assertEquals("invalid worker url", envelope.message());
+
+    ClassLoader original = Thread.currentThread().getContextClassLoader();
+    try {
+      Thread.currentThread().setContextClassLoader(new ClassLoader(null) {});
+      RuntimeException decoded = TransitionFailureRuntimeAdapter.toException(envelope);
+      NonRetryableException nonRetryable = assertInstanceOf(NonRetryableException.class, decoded);
+      TransitionWorkerFailureException cause = assertInstanceOf(
+          TransitionWorkerFailureException.class, nonRetryable.getCause());
+      assertEquals(7, cause.failedStepIndex());
+    } finally {
+      Thread.currentThread().setContextClassLoader(original);
+    }
+  }
+
+  private static final class CustomIllegalArgumentException extends IllegalArgumentException {
+    private CustomIllegalArgumentException(String message) {
+      super(message);
+    }
+  }
+
   private static final class CustomNonRetryableException extends NonRetryableException {
     private CustomNonRetryableException(String message) {
       super(message);

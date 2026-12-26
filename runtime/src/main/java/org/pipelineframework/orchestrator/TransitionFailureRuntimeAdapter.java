@@ -5,6 +5,7 @@ import java.util.IdentityHashMap;
 import java.util.Objects;
 import java.util.Optional;
 import java.util.Set;
+import io.smallrye.mutiny.CompositeException;
 import org.pipelineframework.command.CommandRetryableEffectException;
 import org.pipelineframework.step.NonRetryableException;
 
@@ -16,9 +17,10 @@ final class TransitionFailureRuntimeAdapter {
     static TransitionFailureEnvelope from(Throwable failure, int failedStepIndex) {
         Objects.requireNonNull(failure, "failure");
         Throwable classifiedFailure = findRemoteUnknown(failure)
-            .<Throwable>map(unknown -> unknown).orElseGet(() -> findNonRetryable(failure)
-            .<Throwable>map(nonRetryable -> nonRetryable)
-            .orElse(failure));
+            .<Throwable>map(unknown -> unknown)
+            .or(() -> findNonRetryable(failure).<Throwable>map(nonRetryable -> nonRetryable))
+            .or(() -> findIllegalArgument(failure).<Throwable>map(illegalArgument -> illegalArgument))
+            .orElse(failure);
         Optional<TransitionWorkerFailureException> workerFailure = findWorkerFailure(failure);
         int resolvedStepIndex = failedStepIndex >= 0
             ? failedStepIndex
@@ -26,9 +28,13 @@ final class TransitionFailureRuntimeAdapter {
         Optional<String> resolvedCommandId = CommandRetryableEffectException.find(failure)
             .map(CommandRetryableEffectException::commandId)
             .or(() -> workerFailure.flatMap(TransitionWorkerFailureException::failedCommandId));
+        String failureClass = classifiedFailure instanceof IllegalArgumentException
+            ? IllegalArgumentException.class.getName()
+            : classifiedFailure.getClass().getName();
+        String message = Optional.ofNullable(classifiedFailure.getMessage()).orElse("");
         return new TransitionFailureEnvelope(
-            classifiedFailure.getClass().getName(),
-            Optional.ofNullable(classifiedFailure.getMessage()).orElse(""),
+            failureClass,
+            message,
             resolvedStepIndex,
             resolvedCommandId);
     }
@@ -63,6 +69,42 @@ final class TransitionFailureRuntimeAdapter {
         return Optional.empty();
     }
 
+    private static Optional<IllegalArgumentException> findIllegalArgument(Throwable failure) {
+        return findThrowable(failure, IllegalArgumentException.class);
+    }
+
+    private static <T extends Throwable> Optional<T> findThrowable(Throwable failure, Class<T> targetType) {
+        java.util.ArrayDeque<Throwable> queue = new java.util.ArrayDeque<>();
+        Set<Throwable> seen = Collections.newSetFromMap(new IdentityHashMap<>());
+        queue.add(failure);
+        while (!queue.isEmpty()) {
+            Throwable current = queue.removeFirst();
+            if (!seen.add(current)) {
+                continue;
+            }
+            if (targetType.isInstance(current)) {
+                return Optional.of(targetType.cast(current));
+            }
+            Throwable cause = current.getCause();
+            if (cause != null && cause != current) {
+                queue.add(cause);
+            }
+            for (Throwable suppressed : current.getSuppressed()) {
+                if (suppressed != null && suppressed != current) {
+                    queue.add(suppressed);
+                }
+            }
+            if (current instanceof CompositeException composite) {
+                for (Throwable causeItem : composite.getCauses()) {
+                    if (causeItem != null && causeItem != current) {
+                        queue.add(causeItem);
+                    }
+                }
+            }
+        }
+        return Optional.empty();
+    }
+
     static RuntimeException toException(TransitionFailureEnvelope failure) {
         Objects.requireNonNull(failure, "failure");
         if (RemoteTransitionOutcomeUnknownException.class.getName().equals(failure.failureClass())) {
@@ -92,7 +134,8 @@ final class TransitionFailureRuntimeAdapter {
     }
 
     private static boolean isNonRetryableFailureClass(String failureClass) {
-        if (NonRetryableException.class.getName().equals(failureClass)) {
+        if (NonRetryableException.class.getName().equals(failureClass)
+            || IllegalArgumentException.class.getName().equals(failureClass)) {
             return true;
         }
         try {
@@ -101,7 +144,8 @@ final class TransitionFailureRuntimeAdapter {
                 ? TransitionFailureRuntimeAdapter.class.getClassLoader()
                 : contextLoader;
             Class<?> failureType = Class.forName(failureClass, false, loader);
-            return NonRetryableException.class.isAssignableFrom(failureType);
+            return NonRetryableException.class.isAssignableFrom(failureType)
+                || IllegalArgumentException.class.isAssignableFrom(failureType);
         } catch (ClassNotFoundException | LinkageError ignored) {
             return false;
         }
