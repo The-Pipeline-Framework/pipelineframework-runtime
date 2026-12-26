@@ -1064,9 +1064,11 @@ class AwsDurableDeploymentConfigSourceFactoryTest {
             return validParameterResponse(req);
         });
 
-        // No persistence.default -> quarkus.datasource.* must NOT be auto-hydrated
-        assertThat(config.getOptionalValue("quarkus.datasource.jdbc.url", String.class)).isEmpty();
-        assertThat(config.getOptionalValue("quarkus.datasource.reactive.url", String.class)).isEmpty();
+        // Sole writable Postgres binding (persistence_runtime) auto-hydrates quarkus.datasource.* regardless of bindingId
+        assertThat(config.getValue("quarkus.datasource.jdbc.url", String.class))
+            .isEqualTo("jdbc:postgresql://[2001:db8::1]:5432/appdb?sslmode=require");
+        assertThat(config.getValue("quarkus.datasource.reactive.url", String.class))
+            .isEqualTo("postgresql://[2001:db8::1]:5432/appdb?sslmode=require");
         // BYOD IPv6 postgres decoded cleanly with literal '+' and '%2F' -> '/'
         assertThat(config.getValue("tpf.dependency.bindings.customer.db.jdbc-url", String.class))
             .isEqualTo("jdbc:postgresql://[2001:db8::1]:5432/appdb?sslmode=require");
@@ -2413,6 +2415,91 @@ class AwsDurableDeploymentConfigSourceFactoryTest {
         unvalidated.put("tpf.aws.query-signing.parameter-arn", querySigningArn);
         unvalidated.put("tpf.aws.query-signing.parameter-version", "4");
         assertNoProviderRead(unvalidated);
+    }
+
+    @Test
+    void pinnedWorkerHydratesDefaultDatasourceForSoleWritablePostgresBindingRegardlessOfBindingId() {
+        String appRwArn = "arn:aws:ssm:us-east-2:123456789012:parameter/tpf/deps/stack-a/env-a/orders-db/app_rw/v1";
+        String auditRwArn = "arn:aws:ssm:us-east-2:123456789012:parameter/tpf/deps/stack-a/env-a/audit-db/persistence_runtime/v1";
+        String roArn = "arn:aws:ssm:us-east-2:123456789012:parameter/tpf/deps/stack-a/env-a/analytics-db/app_query_ro/v1";
+
+        // 1. Sole app_rw binding (custom bindingId) + separate app_query_ro -> hydrates app_rw
+        String rwPlusRo = "["
+            + "{\"bindingId\":\"orders.rw\",\"category\":\"postgres\",\"credentialVersion\":1,\"endpointMode\":\"POOLED\","
+            + "\"maxPoolSizePerWorker\":2,\"principalRole\":\"app_rw\",\"slotName\":\"orders-db\","
+            + "\"ssmParameterArn\":\"" + appRwArn + "\",\"ssmParameterVersion\":\"1\",\"tier\":\"MANAGED\"},"
+            + "{\"bindingId\":\"analytics.ro\",\"category\":\"postgres\",\"credentialVersion\":1,\"endpointMode\":\"POOLED\","
+            + "\"maxPoolSizePerWorker\":3,\"principalRole\":\"app_query_ro\",\"slotName\":\"analytics-db\","
+            + "\"ssmParameterArn\":\"" + roArn + "\",\"ssmParameterVersion\":\"1\",\"tier\":\"MANAGED\"}"
+            + "]";
+        var rwPlusRoValues = pinnedParameterWorkerValues();
+        rwPlusRoValues.put("tpf.dependency.bindings.json", rwPlusRo);
+        rwPlusRoValues.put("tpf.dependency.bindings.digest",
+            AwsDurableDeploymentConfigSourceFactory.sha256Digest(rwPlusRo.getBytes(StandardCharsets.UTF_8)));
+        var rwPlusRoConfig = buildSsm(rwPlusRoValues, new ArrayList<>(), new ArrayList<>(), req -> {
+            if (req.name().equals(appRwArn + ":1")) {
+                return parameterResponse(appRwArn, 1L, ParameterType.SECURE_STRING,
+                    "{\"connectionUri\":\"postgresql://rw_user:rw_pass@orders.example.internal:5432/ordersdb\"}");
+            }
+            if (req.name().equals(roArn + ":1")) {
+                return parameterResponse(roArn, 1L, ParameterType.SECURE_STRING,
+                    "{\"connectionUri\":\"postgresql://ro_user:ro_pass@analytics.example.internal:5432/analyticsdb\"}");
+            }
+            return validParameterResponse(req);
+        });
+        assertThat(rwPlusRoConfig.getValue("quarkus.datasource.reactive.url", String.class))
+            .isEqualTo("postgresql://orders.example.internal:5432/ordersdb");
+        assertThat(rwPlusRoConfig.getValue("quarkus.datasource.jdbc.url", String.class))
+            .isEqualTo("jdbc:postgresql://orders.example.internal:5432/ordersdb");
+        assertThat(rwPlusRoConfig.getValue("quarkus.datasource.username", String.class)).isEqualTo("rw_user");
+        assertThat(rwPlusRoConfig.getValue("quarkus.datasource.password", String.class)).isEqualTo("rw_pass");
+        assertThat(rwPlusRoConfig.getValue("quarkus.datasource.reactive.max-size", Integer.class)).isEqualTo(2);
+
+        // 2. Two writable bindings without persistence.default -> ambiguous, must NOT hydrate
+        String ambiguousRw = "["
+            + "{\"bindingId\":\"orders.rw\",\"category\":\"postgres\",\"credentialVersion\":1,\"endpointMode\":\"POOLED\","
+            + "\"maxPoolSizePerWorker\":2,\"principalRole\":\"app_rw\",\"slotName\":\"orders-db\","
+            + "\"ssmParameterArn\":\"" + appRwArn + "\",\"ssmParameterVersion\":\"1\",\"tier\":\"MANAGED\"},"
+            + "{\"bindingId\":\"audit.rw\",\"category\":\"postgres\",\"credentialVersion\":1,\"endpointMode\":\"POOLED\","
+            + "\"maxPoolSizePerWorker\":2,\"principalRole\":\"persistence_runtime\",\"slotName\":\"audit-db\","
+            + "\"ssmParameterArn\":\"" + auditRwArn + "\",\"ssmParameterVersion\":\"1\",\"tier\":\"MANAGED\"}"
+            + "]";
+        var ambiguousValues = pinnedParameterWorkerValues();
+        ambiguousValues.put("tpf.dependency.bindings.json", ambiguousRw);
+        ambiguousValues.put("tpf.dependency.bindings.digest",
+            AwsDurableDeploymentConfigSourceFactory.sha256Digest(ambiguousRw.getBytes(StandardCharsets.UTF_8)));
+        var ambiguousConfig = buildSsm(ambiguousValues, new ArrayList<>(), new ArrayList<>(), req -> {
+            if (req.name().equals(appRwArn + ":1")) {
+                return parameterResponse(appRwArn, 1L, ParameterType.SECURE_STRING,
+                    "{\"connectionUri\":\"postgresql://rw_user:rw_pass@orders.example.internal:5432/ordersdb\"}");
+            }
+            if (req.name().equals(auditRwArn + ":1")) {
+                return parameterResponse(auditRwArn, 1L, ParameterType.SECURE_STRING,
+                    "{\"connectionUri\":\"postgresql://aud_user:aud_pass@audit.example.internal:5432/auditdb\"}");
+            }
+            return validParameterResponse(req);
+        });
+        assertThat(ambiguousConfig.getOptionalValue("quarkus.datasource.reactive.url", String.class)).isEmpty();
+        assertThat(ambiguousConfig.getOptionalValue("quarkus.datasource.jdbc.url", String.class)).isEmpty();
+
+        // 3. Read-only-only binding on non-read-only worker -> must NOT hydrate
+        String roOnly = "["
+            + "{\"bindingId\":\"analytics.ro\",\"category\":\"postgres\",\"credentialVersion\":1,\"endpointMode\":\"POOLED\","
+            + "\"maxPoolSizePerWorker\":3,\"principalRole\":\"app_query_ro\",\"slotName\":\"analytics-db\","
+            + "\"ssmParameterArn\":\"" + roArn + "\",\"ssmParameterVersion\":\"1\",\"tier\":\"MANAGED\"}"
+            + "]";
+        var roOnlyValues = pinnedParameterWorkerValues();
+        roOnlyValues.put("tpf.dependency.bindings.json", roOnly);
+        roOnlyValues.put("tpf.dependency.bindings.digest",
+            AwsDurableDeploymentConfigSourceFactory.sha256Digest(roOnly.getBytes(StandardCharsets.UTF_8)));
+        var roOnlyConfig = buildSsm(roOnlyValues, new ArrayList<>(), new ArrayList<>(), req -> {
+            if (req.name().equals(roArn + ":1")) {
+                return parameterResponse(roArn, 1L, ParameterType.SECURE_STRING,
+                    "{\"connectionUri\":\"postgresql://ro_user:ro_pass@analytics.example.internal:5432/analyticsdb\"}");
+            }
+            return validParameterResponse(req);
+        });
+        assertThat(roOnlyConfig.getOptionalValue("quarkus.datasource.reactive.url", String.class)).isEmpty();
     }
 
     private static String singleBindingEntry(String bindingId, String arn, int credVersion, int maxPool) {
