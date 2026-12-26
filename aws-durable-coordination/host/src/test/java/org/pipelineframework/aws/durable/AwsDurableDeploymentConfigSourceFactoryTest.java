@@ -2351,6 +2351,70 @@ class AwsDurableDeploymentConfigSourceFactoryTest {
         assertThat(config.getConfigValue("pipeline.host.read-only").getConfigSourceOrdinal()).isEqualTo(500);
     }
 
+    @Test
+    void deploymentFactoryDelegatesQuerySigningWithoutDuplicateSsmCallsAndRejectsOutsideReadOnly() {
+        String querySigningArn = "arn:aws:ssm:us-east-2:123456789012:parameter/tpf/query-signing/example/v1";
+        var values = new HashMap<String, String>();
+        values.put("pipeline.host.read-only", "true");
+        values.put("tpf.aws.query-signing.parameter-arn", querySigningArn);
+        values.put("tpf.aws.query-signing.parameter-version", "4");
+
+        // Direct test delegation (spiManaged=false) resolves once
+        var delegatedCalls = new ArrayList<GetParameterRequest>();
+        var delegatedConfig = buildSsm(values, new ArrayList<>(), delegatedCalls, req -> {
+            assertThat(req.name()).isEqualTo(querySigningArn + ":4");
+            return parameterResponse(querySigningArn, 4L, ParameterType.SECURE_STRING, SECRET);
+        });
+        assertThat(delegatedCalls).hasSize(1);
+        assertThat(delegatedConfig.getValue("tpf.aws.read-query.signing-key", String.class)).isEqualTo(SECRET);
+        assertThat(delegatedConfig.getValue("pipeline.host.read-query.guard-enabled", String.class)).isEqualTo("true");
+
+        // Coexistence with both SPI factories on classpath performs exactly ONE SSM read (no duplicate)
+        var combinedCalls = new ArrayList<GetParameterRequest>();
+        var combinedConfig = new SmallRyeConfigBuilder()
+            .withMapping(PipelineOrchestratorConfig.class)
+            .withSources(new PropertiesConfigSource(values, "deployment", 300))
+            .withSources(new AwsDurablePinnedWorkerConfigSourceFactory(
+                req -> { throw new AssertionError("Secrets Manager must not be read"); },
+                req -> {
+                    combinedCalls.add(req);
+                    return parameterResponse(querySigningArn, 4L, ParameterType.SECURE_STRING, SECRET);
+                }))
+            .withSources(new AwsDurableDeploymentConfigSourceFactory(
+                req -> { throw new AssertionError("Secrets Manager must not be read"); },
+                req -> {
+                    combinedCalls.add(req);
+                    throw new AssertionError("spiManaged deployment factory must not duplicate SSM read");
+                },
+                true))
+            .build();
+        assertThat(combinedCalls).hasSize(1);
+        assertThat(combinedConfig.getValue("tpf.aws.read-query.signing-key", String.class)).isEqualTo(SECRET);
+        assertThat(combinedConfig.getValue("pipeline.host.read-query.guard-enabled", String.class)).isEqualTo("true");
+
+        // Reject query-signing SSM parameters in coordinator, shared-rest, and unvalidated modes before any AWS call
+        var coordinator = validConfiguration();
+        coordinator.put("tpf.aws.query-signing.parameter-arn", querySigningArn);
+        coordinator.put("tpf.aws.query-signing.parameter-version", "4");
+        assertNoProviderRead(coordinator);
+
+        var sharedRest = validConfiguration();
+        sharedRest.put("tpf.aws.durable.shared-rest-coordination", "true");
+        sharedRest.put("tpf.aws.durable.rest-signing-region", "us-east-1");
+        sharedRest.put("pipeline.orchestrator.control-plane.enabled", "true");
+        sharedRest.put("pipeline.orchestrator.control-plane.require-remote-worker", "true");
+        sharedRest.put("pipeline.orchestrator.control-plane.payload-materialization", "SERIALIZED");
+        sharedRest.put("pipeline.orchestrator.worker.targeting-mode", "registered-rest");
+        sharedRest.put("tpf.aws.query-signing.parameter-arn", querySigningArn);
+        sharedRest.put("tpf.aws.query-signing.parameter-version", "4");
+        assertNoProviderRead(sharedRest);
+
+        var unvalidated = new HashMap<String, String>();
+        unvalidated.put("tpf.aws.query-signing.parameter-arn", querySigningArn);
+        unvalidated.put("tpf.aws.query-signing.parameter-version", "4");
+        assertNoProviderRead(unvalidated);
+    }
+
     private static String singleBindingEntry(String bindingId, String arn, int credVersion, int maxPool) {
         return "{\"bindingId\":\"" + bindingId + "\",\"category\":\"postgres\",\"credentialVersion\":" + credVersion
             + ",\"endpointMode\":\"POOLED\",\"maxPoolSizePerWorker\":" + maxPool

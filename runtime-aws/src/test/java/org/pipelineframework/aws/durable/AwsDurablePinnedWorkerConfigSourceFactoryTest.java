@@ -37,6 +37,8 @@ class AwsDurablePinnedWorkerConfigSourceFactoryTest {
         "arn:aws:ssm:us-east-2:123456789012:parameter/tpf/app-config/example/env1/v1";
     private static final String APP_SECRETS_ARN =
         "arn:aws:ssm:us-east-2:123456789012:parameter/tpf/app-secrets/example/env1/v1";
+    private static final String QUERY_SIGNING_ARN =
+        "arn:aws:ssm:us-east-2:123456789012:parameter/tpf/query-signing/example/env1/v1";
 
     @Test
     void serviceLoaderDiscoversWorkerFactoryFromRuntimeAwsWithoutCoordinatorClasses() {
@@ -227,6 +229,150 @@ class AwsDurablePinnedWorkerConfigSourceFactoryTest {
         assertEquals("0.0.0.0", config.getValue("quarkus.http.host", String.class));
         assertEquals("25", config.getValue("app.page.size", String.class));
         assertTrue(config.getOptionalValue("tpf.aws.durable.worker-signing-key", String.class).isEmpty());
+        assertTrue(config.getOptionalValue("pipeline.host.read-query.guard-enabled", String.class).isEmpty());
+        assertTrue(config.getOptionalValue("tpf.aws.read-query.signing-key", String.class).isEmpty());
+    }
+
+    @Test
+    void readOnlyHostResolvesVersionPinnedQuerySigningSsmAtOrdinal500AndPreservesExpressions() {
+        String exprSafeSecret = "query-key-${SENTINEL_MUST_NOT_EXPAND}-0123456789";
+        var env = new HashMap<String, String>();
+        env.put("PIPELINE_HOST_READ_ONLY", "true");
+        env.put("PIPELINE_HOST_READ_QUERY_GUARD_ENABLED", "false");
+        env.put("TPF_AWS_READ_QUERY_SIGNING_KEY", "lower-ordinal-key-must-be-overridden-0123456789");
+        env.put("TPF_AWS_QUERY_SIGNING_PARAMETER_ARN", QUERY_SIGNING_ARN);
+        env.put("TPF_AWS_QUERY_SIGNING_PARAMETER_VERSION", "3");
+        env.put("SENTINEL_MUST_NOT_EXPAND", "EXPANDED_BUG");
+
+        var ssmCalls = new ArrayList<GetParameterRequest>();
+        SmallRyeConfig config = new SmallRyeConfigBuilder()
+            .addDefaultInterceptors()
+            .withMapping(PipelineOrchestratorConfig.class)
+            .withSources(new EnvConfigSource(env, 300))
+            .withSources(new AwsDurablePinnedWorkerConfigSourceFactory(
+                req -> { throw new AssertionError("SecretsManager must not be called"); },
+                req -> {
+                    ssmCalls.add(req);
+                    assertEquals(QUERY_SIGNING_ARN + ":3", req.name());
+                    assertTrue(Boolean.TRUE.equals(req.withDecryption()));
+                    return paramResponse(QUERY_SIGNING_ARN, 3L, ParameterType.SECURE_STRING, exprSafeSecret);
+                }))
+            .build();
+
+        assertEquals(1, ssmCalls.size());
+        assertEquals("true", config.getValue("pipeline.host.read-only", String.class));
+        assertEquals("true", config.getValue("pipeline.host.read-query.guard-enabled", String.class));
+        assertEquals(500, config.getConfigValue("pipeline.host.read-query.guard-enabled").getConfigSourceOrdinal());
+        assertEquals(exprSafeSecret, config.getValue("tpf.aws.read-query.signing-key", String.class));
+        assertEquals(500, config.getConfigValue("tpf.aws.read-query.signing-key").getConfigSourceOrdinal());
+        assertTrue(config.getOptionalValue("quarkus.http.host", String.class).isEmpty(),
+            "Query-signing opt-in alone must not override listener host outside Lambda");
+        for (var source : config.getConfigSources()) {
+            assertFalse(source.toString().contains(exprSafeSecret), "ConfigSource.toString() must not leak secret");
+        }
+    }
+
+    @Test
+    void readOnlyHostValidatesQuerySigningSsmParametersFailClosedAndProtectsReservedAppKeys() {
+        // Partial pair (ARN without version, version without ARN) -> IllegalArgumentException, zero SSM calls
+        for (Map<String, String> invalidEnv : List.of(
+            Map.of("PIPELINE_HOST_READ_ONLY", "true", "TPF_AWS_QUERY_SIGNING_PARAMETER_ARN", QUERY_SIGNING_ARN),
+            Map.of("PIPELINE_HOST_READ_ONLY", "true", "TPF_AWS_QUERY_SIGNING_PARAMETER_VERSION", "3"),
+            Map.of("PIPELINE_HOST_READ_ONLY", "true",
+                "TPF_AWS_QUERY_SIGNING_PARAMETER_ARN", "not-an-arn",
+                "TPF_AWS_QUERY_SIGNING_PARAMETER_VERSION", "3"),
+            Map.of("PIPELINE_HOST_READ_ONLY", "true",
+                "TPF_AWS_QUERY_SIGNING_PARAMETER_ARN", QUERY_SIGNING_ARN + "/../other",
+                "TPF_AWS_QUERY_SIGNING_PARAMETER_VERSION", "3"),
+            Map.of("PIPELINE_HOST_READ_ONLY", "true",
+                "TPF_AWS_QUERY_SIGNING_PARAMETER_ARN", QUERY_SIGNING_ARN,
+                "TPF_AWS_QUERY_SIGNING_PARAMETER_VERSION", "0"),
+            Map.of("PIPELINE_HOST_READ_ONLY", "true",
+                "TPF_AWS_QUERY_SIGNING_PARAMETER_ARN", QUERY_SIGNING_ARN,
+                "TPF_AWS_QUERY_SIGNING_PARAMETER_VERSION", "3",
+                "TPF_AWS_DURABLE_APP_SECRETS_PARAMETER_ARN", QUERY_SIGNING_ARN,
+                "TPF_AWS_DURABLE_APP_SECRETS_PARAMETER_VERSION", "1"),
+            Map.of("TPF_AWS_QUERY_SIGNING_PARAMETER_ARN", QUERY_SIGNING_ARN,
+                "TPF_AWS_QUERY_SIGNING_PARAMETER_VERSION", "3"))) {
+            var ssmCalls = new ArrayList<GetParameterRequest>();
+            assertThrows(IllegalArgumentException.class, () ->
+                new SmallRyeConfigBuilder()
+                    .withSources(new EnvConfigSource(invalidEnv, 300))
+                    .withSources(new AwsDurablePinnedWorkerConfigSourceFactory(
+                        req -> { throw new AssertionError("No SecretsManager call expected"); },
+                        req -> { ssmCalls.add(req); throw new AssertionError("No SSM call expected"); }))
+                    .build(),
+                "Expected fail-closed rejection for " + invalidEnv);
+            assertTrue(ssmCalls.isEmpty(), "Must fail closed before SSM call for " + invalidEnv);
+        }
+
+        // Reject query-signing SSM parameters in pinned-rest-worker mode before any AWS call
+        var pinnedWithQuery = pinnedWorkerEnv();
+        pinnedWithQuery.put("TPF_AWS_QUERY_SIGNING_PARAMETER_ARN", QUERY_SIGNING_ARN);
+        pinnedWithQuery.put("TPF_AWS_QUERY_SIGNING_PARAMETER_VERSION", "3");
+        var pinnedSsmCalls = new ArrayList<GetParameterRequest>();
+        assertThrows(IllegalArgumentException.class, () ->
+            new SmallRyeConfigBuilder()
+                .withSources(new EnvConfigSource(pinnedWithQuery, 300))
+                .withSources(new AwsDurablePinnedWorkerConfigSourceFactory(
+                    req -> { throw new AssertionError("No SecretsManager call expected"); },
+                    req -> { pinnedSsmCalls.add(req); throw new AssertionError("No SSM call expected"); }))
+                .build());
+        assertTrue(pinnedSsmCalls.isEmpty());
+
+        // Reject invalid SSM responses (wrong type, wrong version, wrong ARN, bad secret length/chars, provider error)
+        var validEnv = Map.of(
+            "PIPELINE_HOST_READ_ONLY", "true",
+            "TPF_AWS_QUERY_SIGNING_PARAMETER_ARN", QUERY_SIGNING_ARN,
+            "TPF_AWS_QUERY_SIGNING_PARAMETER_VERSION", "3");
+        for (GetParameterResponse badResp : List.of(
+            paramResponse(QUERY_SIGNING_ARN, 3L, ParameterType.STRING, SIGNING_KEY),
+            paramResponse(QUERY_SIGNING_ARN, 4L, ParameterType.SECURE_STRING, SIGNING_KEY),
+            paramResponse(APP_SECRETS_ARN, 3L, ParameterType.SECURE_STRING, SIGNING_KEY),
+            paramResponse(QUERY_SIGNING_ARN, 3L, ParameterType.SECURE_STRING, "too-short-key"),
+            paramResponse(QUERY_SIGNING_ARN, 3L, ParameterType.SECURE_STRING, "a".repeat(257)),
+            paramResponse(QUERY_SIGNING_ARN, 3L, ParameterType.SECURE_STRING, "a".repeat(32) + " secret-marker"))) {
+            IllegalStateException failure = assertThrows(IllegalStateException.class, () ->
+                new SmallRyeConfigBuilder()
+                    .withSources(new EnvConfigSource(validEnv, 300))
+                    .withSources(new AwsDurablePinnedWorkerConfigSourceFactory(
+                        req -> { throw new AssertionError("No SecretsManager call expected"); },
+                        req -> badResp))
+                    .build());
+            assertFalse(failure.getMessage().contains(SIGNING_KEY));
+            assertFalse(failure.getMessage().contains("secret-marker"));
+        }
+
+        // Provider exception never leaks provider message or cause
+        IllegalStateException providerFailure = assertThrows(IllegalStateException.class, () ->
+            new SmallRyeConfigBuilder()
+                .withSources(new EnvConfigSource(validEnv, 300))
+                .withSources(new AwsDurablePinnedWorkerConfigSourceFactory(
+                    req -> { throw new AssertionError("No SecretsManager call expected"); },
+                    req -> { throw new RuntimeException("AccessDenied: secret-leak-999"); }))
+                .build());
+        assertEquals("Pinned query signing key could not be loaded", providerFailure.getMessage());
+        assertFalse(providerFailure.getMessage().contains("secret-leak-999"));
+        assertNull(providerFailure.getCause());
+
+        // RESERVED_APP_PREFIXES blocks query-signing, read-query, and pipeline.host keys in app-config & app-secrets
+        for (String reserved : List.of(
+            "tpf.aws.query-signing.parameter-arn",
+            "tpf.aws.query-signing.parameter-version",
+            "TPF_AWS_QUERY_SIGNING_PARAMETER_ARN",
+            "tpf.aws.read-query.signing-key",
+            "TPF_AWS_READ_QUERY_SIGNING_KEY",
+            "pipeline.host.read-query.guard-enabled",
+            "PIPELINE_HOST_READ_QUERY_GUARD_ENABLED")) {
+            assertTrue(AwsDurablePinnedWorkerConfigSourceFactory.isReservedAppKey(reserved),
+                "Must reserve app key: " + reserved);
+            assertThrows(IllegalStateException.class, () ->
+                AwsDurablePinnedWorkerConfigSourceFactory.parseAppParameterBundle(
+                    "{\"" + reserved + "\":\"false\"}", "app-config"));
+            assertThrows(IllegalStateException.class, () ->
+                AwsDurablePinnedWorkerConfigSourceFactory.parseAppParameterBundle(
+                    "{\"" + reserved + "\":\"injected\"}", "app-secrets"));
+        }
     }
 
     private static Map<String, String> pinnedWorkerEnv() {

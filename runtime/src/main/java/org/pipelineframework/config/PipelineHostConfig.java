@@ -37,4 +37,36 @@ public interface PipelineHostConfig {
     @WithName("read-only")
     @WithDefault("false")
     boolean readOnly();
+
+    /**
+     * Request-guard configuration for read-only query endpoints.
+     *
+     * @return read-query host configuration
+     */
+    @WithName("read-query")
+    ReadQueryConfig readQuery();
+
+    /**
+     * Configuration for request authentication on read-only query hosts.
+     */
+    interface ReadQueryConfig {
+
+        /**
+         * Enables authenticated read-query request verification on read-only hosts.
+         *
+         * @return {@code true} when read-query request verification is active
+         */
+        @WithName("guard-enabled")
+        @WithDefault("false")
+        boolean guardEnabled();
+
+        /**
+         * Maximum allowed clock skew in seconds for signed read-query request timestamps.
+         *
+         * @return maximum clock skew in seconds
+         */
+        @WithName("max-clock-skew-seconds")
+        @WithDefault("300")
+        long maxClockSkewSeconds();
+    }
 }

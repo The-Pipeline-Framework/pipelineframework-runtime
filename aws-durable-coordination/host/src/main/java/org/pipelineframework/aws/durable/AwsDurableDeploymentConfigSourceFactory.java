@@ -38,6 +38,10 @@ public final class AwsDurableDeploymentConfigSourceFactory implements ConfigSour
         AwsDurablePinnedWorkerConfigSourceFactory.DEPENDENCY_BINDINGS_JSON_PROPERTY;
     private static final String DEPENDENCY_BINDINGS_DIGEST_PROPERTY =
         AwsDurablePinnedWorkerConfigSourceFactory.DEPENDENCY_BINDINGS_DIGEST_PROPERTY;
+    private static final String QUERY_SIGNING_PARAMETER_ARN_PROPERTY =
+        AwsDurablePinnedWorkerConfigSourceFactory.QUERY_SIGNING_PARAMETER_ARN_PROPERTY;
+    private static final String QUERY_SIGNING_PARAMETER_VERSION_PROPERTY =
+        AwsDurablePinnedWorkerConfigSourceFactory.QUERY_SIGNING_PARAMETER_VERSION_PROPERTY;
     private static final int PINNED_SOURCE_ORDINAL = AwsDurablePinnedWorkerConfigSourceFactory.PINNED_SOURCE_ORDINAL;
 
     private final Function<GetSecretValueRequest, GetSecretValueResponse> secrets;
@@ -118,6 +122,7 @@ public final class AwsDurableDeploymentConfigSourceFactory implements ConfigSour
                 PREFIX + "resume-token-parameter-version", PREFIX + "worker-parameter-version",
                 PREFIX + "app-config-parameter-arn", PREFIX + "app-config-parameter-version",
                 PREFIX + "app-secrets-parameter-arn", PREFIX + "app-secrets-parameter-version",
+                QUERY_SIGNING_PARAMETER_ARN_PROPERTY, QUERY_SIGNING_PARAMETER_VERSION_PROPERTY,
                 DEPENDENCY_BINDINGS_JSON_PROPERTY, DEPENDENCY_BINDINGS_DIGEST_PROPERTY,
                 PREFIX + "resume-token-secret-arn", PREFIX + "worker-secret-arn",
                 PREFIX + "resume-token-secret-version", PREFIX + "worker-secret-version",
@@ -213,6 +218,7 @@ public final class AwsDurableDeploymentConfigSourceFactory implements ConfigSour
         }
         rejectConfigured(context, "app-config-parameter-arn", "app-config-parameter-version",
             "app-secrets-parameter-arn", "app-secrets-parameter-version");
+        rejectQuerySigningParameters(context);
         rejectDependencyBindings(context);
         var commandSettings = AwsDurablePinnedWorkerConfigSourceFactory.storeSettings(
             originalContext, "command-effect-table", "pipeline.command.effect-store");
@@ -273,6 +279,8 @@ public final class AwsDurableDeploymentConfigSourceFactory implements ConfigSour
             "worker.sqs.request-queue-url", "releases.storage.s3.bucket")) {
             rejectTransitionWorkerSetting(context, ORCHESTRATOR + suffix);
         }
+        rejectTransitionWorkerSetting(context, QUERY_SIGNING_PARAMETER_ARN_PROPERTY);
+        rejectTransitionWorkerSetting(context, QUERY_SIGNING_PARAMETER_VERSION_PROPERTY);
         rejectTransitionWorkerSetting(context, DEPENDENCY_BINDINGS_JSON_PROPERTY);
         rejectTransitionWorkerSetting(context, DEPENDENCY_BINDINGS_DIGEST_PROPERTY);
         if (value(context, AwsDurablePinnedWorkerConfigSourceFactory.READ_ONLY_HOST_PROPERTY)
@@ -300,6 +308,7 @@ public final class AwsDurableDeploymentConfigSourceFactory implements ConfigSour
             "worker-secret-arn", "worker-secret-version", "worker-parameter-arn", "worker-parameter-version",
             "app-config-parameter-arn", "app-config-parameter-version",
             "app-secrets-parameter-arn", "app-secrets-parameter-version");
+        rejectQuerySigningParameters(context);
         rejectDependencyBindings(context);
         var resolved = new java.util.HashMap<>(settings);
         resolved.putAll(coordinatorCommandEffectTableSettings(context));
@@ -428,6 +437,14 @@ public final class AwsDurableDeploymentConfigSourceFactory implements ConfigSour
             if (value(context, PREFIX + suffix).isPresent()) {
                 throw new IllegalArgumentException("Mixed AWS Durable signing sources are not allowed");
             }
+        }
+    }
+
+    private void rejectQuerySigningParameters(ConfigSourceContext context) {
+        if (value(context, QUERY_SIGNING_PARAMETER_ARN_PROPERTY).filter(v -> !v.isBlank()).isPresent()
+            || value(context, QUERY_SIGNING_PARAMETER_VERSION_PROPERTY).filter(v -> !v.isBlank()).isPresent()) {
+            throw new IllegalArgumentException(
+                "AWS query signing parameters are permitted only in read-only host mode");
         }
     }
 

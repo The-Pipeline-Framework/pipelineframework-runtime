@@ -18,6 +18,7 @@ import io.smallrye.config.ConfigSourceContext;
 import io.smallrye.config.ConfigSourceFactory;
 import io.smallrye.config.ConfigValue;
 import org.eclipse.microprofile.config.spi.ConfigSource;
+import org.pipelineframework.runtime.aws.query.ReadQueryRequestSignatureVerifier;
 import software.amazon.awssdk.http.urlconnection.UrlConnectionHttpClient;
 import software.amazon.awssdk.services.secretsmanager.SecretsManagerClient;
 import software.amazon.awssdk.services.secretsmanager.model.GetSecretValueRequest;
@@ -46,6 +47,10 @@ public final class AwsDurablePinnedWorkerConfigSourceFactory implements ConfigSo
     static final String PREFIX = "tpf.aws.durable.";
     static final String ORCHESTRATOR = "pipeline.orchestrator.";
     public static final String READ_ONLY_HOST_PROPERTY = "pipeline.host.read-only";
+    public static final String READ_QUERY_GUARD_ENABLED_PROPERTY = "pipeline.host.read-query.guard-enabled";
+    public static final String QUERY_SIGNING_PARAMETER_ARN_PROPERTY = "tpf.aws.query-signing.parameter-arn";
+    public static final String QUERY_SIGNING_PARAMETER_VERSION_PROPERTY = "tpf.aws.query-signing.parameter-version";
+    public static final String READ_QUERY_SIGNING_KEY_PROPERTY = "tpf.aws.read-query.signing-key";
     static final String DEPENDENCY_BINDINGS_JSON_PROPERTY = "tpf.dependency.bindings.json";
     static final String DEPENDENCY_BINDINGS_DIGEST_PROPERTY = "tpf.dependency.bindings.digest";
     static final String DEPENDENCY_PREFIX = "tpf.dependency.";
@@ -87,7 +92,8 @@ public final class AwsDurablePinnedWorkerConfigSourceFactory implements ConfigSo
         java.util.regex.Pattern.compile("(?i)\\b(Bearer|Basic)\\s+[A-Za-z0-9._~+/=-]{4,}"),
         java.util.regex.Pattern.compile("\\b(napi_|tpf_tok_|sk_live_|sk_test_|whsec_|ghp_|github_pat_|xox[baprs]-|AIza)"));
     private static final Set<String> RESERVED_APP_PREFIXES = Set.of(
-        "pipeline.host.", "pipeline.orchestrator.", "tpf.aws.durable.", "tpf.dependency.",
+        "pipeline.host.", "pipeline.orchestrator.", "tpf.aws.durable.", "tpf.aws.query.signing.",
+        "tpf.aws.read.query.", "tpf.dependency.",
         "quarkus.lambda.", "quarkus.http.", "aws.", "lambda.", "java.", "jdk.");
 
     private final Function<GetSecretValueRequest, GetSecretValueResponse> secrets;
@@ -137,6 +143,10 @@ public final class AwsDurablePinnedWorkerConfigSourceFactory implements ConfigSo
         if (value(originalContext, PREFIX + "deployment-validation").isPresent()) {
             // Handled by coordinator-side AwsDurableDeploymentConfigSourceFactory.
             return List.of();
+        }
+        if (hasAnyQuerySigningParameter(originalContext)) {
+            throw new IllegalArgumentException(
+                "AWS query signing parameters require pipeline.host.read-only=true");
         }
         if (hasAnyBoundWorkerAppParameter(originalContext)) {
             throw new IllegalArgumentException(
@@ -199,10 +209,21 @@ public final class AwsDurablePinnedWorkerConfigSourceFactory implements ConfigSo
             }
         }
         // Validate optional SSM parameters and dependency bindings before performing any AWS call.
+        PinnedParameter querySigningParameter = optionalQuerySigningParameter(context);
         PinnedParameter appConfigParameter = optionalParameterRequest(context, "app-config", false);
         PinnedParameter appSecretsParameter = optionalParameterRequest(context, "app-secrets", true);
         List<ParsedDependencyBinding> dependencyBindings = optionalDependencyBindings(
-            context, null, appConfigParameter, appSecretsParameter);
+            context, querySigningParameter, appConfigParameter, appSecretsParameter);
+        if (querySigningParameter != null) {
+            if (appConfigParameter != null && querySigningParameter.arn().equals(appConfigParameter.arn())) {
+                throw new IllegalArgumentException(
+                    "App config parameter must be distinct from query signing parameter");
+            }
+            if (appSecretsParameter != null && querySigningParameter.arn().equals(appSecretsParameter.arn())) {
+                throw new IllegalArgumentException(
+                    "App secrets parameter must be distinct from query signing parameter");
+            }
+        }
         if (appConfigParameter != null && appSecretsParameter != null
             && appConfigParameter.arn().equals(appSecretsParameter.arn())) {
             throw new IllegalArgumentException("App config and app secrets parameters must be distinct");
@@ -211,6 +232,11 @@ public final class AwsDurablePinnedWorkerConfigSourceFactory implements ConfigSo
         defaults.put(READ_ONLY_HOST_PROPERTY, "true");
         defaults.put(ORCHESTRATOR + "process-loops-disabled", "true");
         defaults.put(ORCHESTRATOR + "worker.rest.server-enabled", "false");
+        if (querySigningParameter != null) {
+            String querySigningKey = resolveQuerySigningParameter(querySigningParameter);
+            defaults.put(READ_QUERY_SIGNING_KEY_PROPERTY, escapeConfigExpression(querySigningKey));
+            defaults.put(READ_QUERY_GUARD_ENABLED_PROPERTY, "true");
+        }
         if (value(context, PREFIX + "pinned-rest-worker").filter(v -> !v.isBlank()).isPresent()
             || appConfigParameter != null
             || appSecretsParameter != null
@@ -302,6 +328,17 @@ public final class AwsDurablePinnedWorkerConfigSourceFactory implements ConfigSo
         };
     }
 
+    private static boolean hasAnyQuerySigningParameter(ConfigSourceContext context) {
+        for (String property : List.of(
+            QUERY_SIGNING_PARAMETER_ARN_PROPERTY,
+            QUERY_SIGNING_PARAMETER_VERSION_PROPERTY)) {
+            if (value(context, property).filter(v -> !v.isBlank()).isPresent()) {
+                return true;
+            }
+        }
+        return false;
+    }
+
     private static boolean hasAnyBoundWorkerAppParameter(ConfigSourceContext context) {
         for (String property : List.of(
             PREFIX + "app-config-parameter-arn",
@@ -330,6 +367,11 @@ public final class AwsDurablePinnedWorkerConfigSourceFactory implements ConfigSo
             "pipeline.orchestrator.worker.sqs.shared-secret", "pipeline.orchestrator.worker.sqs.shared-secret-ref",
             "pipeline.orchestrator.releases.storage.s3.bucket")) {
             if (value(context, property).isPresent()) {
+                throw new IllegalArgumentException("Pinned worker must not also configure " + property);
+            }
+        }
+        for (String property : List.of(QUERY_SIGNING_PARAMETER_ARN_PROPERTY, QUERY_SIGNING_PARAMETER_VERSION_PROPERTY)) {
+            if (value(context, property).filter(v -> !v.isBlank()).isPresent()) {
                 throw new IllegalArgumentException("Pinned worker must not also configure " + property);
             }
         }
@@ -1511,6 +1553,47 @@ public final class AwsDurablePinnedWorkerConfigSourceFactory implements ConfigSo
     static PinnedParameter parameterRequest(ConfigSourceContext context, String purpose) {
         return parameterRequest(required(context, PREFIX + purpose + "-parameter-arn"),
             required(context, PREFIX + purpose + "-parameter-version"), purpose, true);
+    }
+
+    private PinnedParameter optionalQuerySigningParameter(ConfigSourceContext context) {
+        Optional<String> arn = value(context, QUERY_SIGNING_PARAMETER_ARN_PROPERTY).filter(v -> !v.isBlank());
+        Optional<String> version = value(context, QUERY_SIGNING_PARAMETER_VERSION_PROPERTY).filter(v -> !v.isBlank());
+        if (arn.isEmpty() && version.isEmpty()) {
+            return null;
+        }
+        if (arn.isEmpty() || version.isEmpty()) {
+            throw new IllegalArgumentException(
+                "Both SSM parameter ARN and exact numeric version are required for query-signing");
+        }
+        String trimmedArn = arn.get().trim();
+        if (trimmedArn.contains("..")) {
+            throw new IllegalArgumentException("Invalid SSM parameter ARN for query-signing");
+        }
+        return parameterRequest(trimmedArn, version.get().trim(), "query-signing", true);
+    }
+
+    private String resolveQuerySigningParameter(PinnedParameter request) {
+        final GetParameterResponse response;
+        try {
+            response = parameters.apply(request.read());
+        } catch (RuntimeException failure) {
+            // AWS exceptions may include request context or response bodies; never attach them.
+            throw new IllegalStateException("Pinned query signing key could not be loaded");
+        }
+        return verifiedQuerySigningParameter(request, response);
+    }
+
+    public static String verifiedQuerySigningParameter(PinnedParameter request, GetParameterResponse response) {
+        var parameter = response == null ? null : response.parameter();
+        if (parameter == null || !request.arn().equals(parameter.arn())
+            || !matchesParameterName(request.name(), parameter.name()) || parameter.version() == null
+            || request.version() != parameter.version().longValue()
+            || parameter.type() != ParameterType.SECURE_STRING || parameter.value() == null) {
+            throw new IllegalStateException(
+                "Pinned SSM query signing key response has invalid identity, version, or type");
+        }
+        ReadQueryRequestSignatureVerifier.validateSecretBytes(parameter.value());
+        return parameter.value();
     }
 
     private PinnedParameter optionalParameterRequest(ConfigSourceContext context, String purpose, boolean decrypt) {
