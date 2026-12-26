@@ -1,0 +1,268 @@
+/*
+ * Copyright (c) 2023-2026 Mariano Barcia
+ *
+ * Licensed under the Apache License, Version 2.0 (the "License");
+ * you may not use this file except in compliance with the License.
+ * You may obtain a copy of the License at
+ *
+ *     http://www.apache.org/licenses/LICENSE-2.0
+ *
+ * Unless required by applicable law or agreed to in writing, software
+ * distributed under the License is distributed on an "AS IS" BASIS,
+ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+ * See the License for the specific language governing permissions and
+ * limitations under the License.
+ */
+
+package org.pipelineframework.runtime.aws.query;
+
+import java.io.ByteArrayInputStream;
+import java.io.IOException;
+import java.io.InputStream;
+import java.net.URI;
+import java.nio.charset.StandardCharsets;
+import java.time.Clock;
+import java.time.Instant;
+import java.time.ZoneOffset;
+import java.util.ArrayList;
+import java.util.List;
+import java.util.Map;
+import java.util.logging.Handler;
+import java.util.logging.LogRecord;
+import java.util.logging.Logger;
+import jakarta.ws.rs.container.ContainerRequestContext;
+import jakarta.ws.rs.core.HttpHeaders;
+import jakarta.ws.rs.core.MultivaluedHashMap;
+import jakarta.ws.rs.core.MultivaluedMap;
+import jakarta.ws.rs.core.Response;
+import jakarta.ws.rs.core.UriInfo;
+
+import io.smallrye.config.PropertiesConfigSource;
+import io.smallrye.config.SmallRyeConfig;
+import io.smallrye.config.SmallRyeConfigBuilder;
+import org.junit.jupiter.api.Test;
+import org.mockito.ArgumentCaptor;
+
+import static org.junit.jupiter.api.Assertions.assertArrayEquals;
+import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertFalse;
+import static org.junit.jupiter.api.Assertions.assertTrue;
+import static org.mockito.ArgumentMatchers.any;
+import static org.mockito.Mockito.mock;
+import static org.mockito.Mockito.never;
+import static org.mockito.Mockito.verify;
+import static org.mockito.Mockito.when;
+
+class AwsReadQueryRequestGuardFilterTest {
+    private static final String SECRET = "guard-filter-unit-test-secret-0123456789abcdef";
+    private static final Instant FIXED_NOW = Instant.parse("2026-12-25T20:00:00Z");
+    private static final Clock FIXED_CLOCK = Clock.fixed(FIXED_NOW, ZoneOffset.UTC);
+    private static final String NOW_TS = Long.toString(FIXED_NOW.getEpochSecond());
+    private static final String PLATFORM_ID = "platform-unit-1";
+
+    @Test
+    void activationMatrixRequiresBothReadOnlyAndGuardEnabled() {
+        assertFalse(filterWith(Map.of()).isActive());
+        assertFalse(filterWith(Map.of(
+            AwsReadQueryRequestGuardFilter.READ_ONLY_PROPERTY, "false",
+            AwsReadQueryRequestGuardFilter.GUARD_ENABLED_PROPERTY, "true")).isActive());
+        assertFalse(filterWith(Map.of(
+            AwsReadQueryRequestGuardFilter.READ_ONLY_PROPERTY, "true")).isActive());
+        assertFalse(filterWith(Map.of(
+            AwsReadQueryRequestGuardFilter.READ_ONLY_PROPERTY, "true",
+            AwsReadQueryRequestGuardFilter.GUARD_ENABLED_PROPERTY, "false")).isActive());
+        assertTrue(filterWith(Map.of(
+            AwsReadQueryRequestGuardFilter.READ_ONLY_PROPERTY, "true",
+            AwsReadQueryRequestGuardFilter.GUARD_ENABLED_PROPERTY, "true")).isActive());
+        // Unrecognized non-blank token fails closed (active)
+        assertTrue(filterWith(Map.of(
+            AwsReadQueryRequestGuardFilter.READ_ONLY_PROPERTY, "true",
+            AwsReadQueryRequestGuardFilter.GUARD_ENABLED_PROPERTY, "yes")).isActive());
+
+        // Inactive filter is a clean no-op even for unsigned non-query requests
+        var inactive = filterWith(Map.of(AwsReadQueryRequestGuardFilter.READ_ONLY_PROPERTY, "true"));
+        var ctx = mockRequest("POST", "/health", new MultivaluedHashMap<>(), new byte[0]);
+        inactive.filter(ctx);
+        verify(ctx, never()).abortWith(any());
+    }
+
+    @Test
+    void allowsValidSignedRequestAndReplaysExactBodyBytesUpTo16Kb() throws IOException {
+        var filter = activeFilter(SECRET);
+        byte[] exactMax = ("{\"pad\":\"" + "a".repeat(ReadQueryRequestSignatureVerifier.MAX_REQUEST_BODY_BYTES - 10) + "\"}")
+            .getBytes(StandardCharsets.UTF_8);
+        assertEquals(ReadQueryRequestSignatureVerifier.MAX_REQUEST_BODY_BYTES, exactMax.length);
+
+        var headers = signedHeaders(SECRET, "POST", "/app/queries/search-items", "search-items", NOW_TS, exactMax);
+        headers.putSingle(HttpHeaders.CONTENT_LENGTH, Integer.toString(exactMax.length));
+        var ctx = mockRequest("POST", "/app/queries/search-items", headers, exactMax);
+
+        filter.filter(ctx);
+
+        verify(ctx, never()).abortWith(any());
+        var streamCaptor = ArgumentCaptor.forClass(InputStream.class);
+        verify(ctx).setEntityStream(streamCaptor.capture());
+        assertArrayEquals(exactMax, streamCaptor.getValue().readAllBytes());
+    }
+
+    @Test
+    void rejectsNonQueryPathsWith404AndOversizedBodiesWith413() {
+        var filter = activeFilter(SECRET);
+
+        for (String path : List.of("/health", "/app/queries", "/app/queries/", "/app/other", "/app/queries/../secret")) {
+            var ctx = mockRequest("GET", path, new MultivaluedHashMap<>(), new byte[0]);
+            filter.filter(ctx);
+            Response aborted = captureAbort(ctx);
+            assertEquals(404, aborted.getStatus());
+            assertEquals("no-store", aborted.getHeaderString(HttpHeaders.CACHE_CONTROL));
+            assertEquals("nosniff", aborted.getHeaderString("X-Content-Type-Options"));
+        }
+
+        // Declared Content-Length > 16 KB fails before reading stream
+        var declaredHeaders = new MultivaluedHashMap<String, String>();
+        declaredHeaders.putSingle(HttpHeaders.CONTENT_LENGTH,
+            Integer.toString(ReadQueryRequestSignatureVerifier.MAX_REQUEST_BODY_BYTES + 1));
+        var declaredCtx = mockRequest("POST", "/app/queries/search-items", declaredHeaders, new byte[0]);
+        filter.filter(declaredCtx);
+        Response declaredAbort = captureAbort(declaredCtx);
+        assertEquals(413, declaredAbort.getStatus());
+        assertEquals("no-store", declaredAbort.getHeaderString(HttpHeaders.CACHE_CONTROL));
+
+        // Undeclared / chunked stream > 16 KB fails during bounded read
+        byte[] oversized = new byte[ReadQueryRequestSignatureVerifier.MAX_REQUEST_BODY_BYTES + 1];
+        var streamHeaders = signedHeaders(SECRET, "POST", "/app/queries/search-items", "search-items", NOW_TS, oversized);
+        var streamCtx = mockRequest("POST", "/app/queries/search-items", streamHeaders, oversized);
+        filter.filter(streamCtx);
+        Response streamAbort = captureAbort(streamCtx);
+        assertEquals(413, streamAbort.getStatus());
+        assertEquals("no-store", streamAbort.getHeaderString(HttpHeaders.CACHE_CONTROL));
+    }
+
+    @Test
+    void failsClosed401WithoutLeakingSecretOrMacOnMissingKeyInvalidKeyDuplicateHeadersOrReadError() {
+        Logger logger = Logger.getLogger(AwsReadQueryRequestGuardFilter.class.getName());
+        var logs = new ArrayList<String>();
+        Handler handler = new Handler() {
+            @Override public void publish(LogRecord record) {
+                logs.add(record.getMessage() == null ? "" : record.getMessage());
+            }
+            @Override public void flush() {}
+            @Override public void close() {}
+        };
+        logger.addHandler(handler);
+        try {
+            byte[] body = "{\"id\":\"1\"}".getBytes(StandardCharsets.UTF_8);
+            var validHeaders = signedHeaders(SECRET, "POST", "/app/queries/search-items", "search-items", NOW_TS, body);
+            String sig = validHeaders.getFirst(ReadQueryRequestSignatureVerifier.SIGNATURE_HEADER);
+
+            // Missing signing key when guard forced on
+            var missingKeyFilter = filterWith(Map.of(
+                AwsReadQueryRequestGuardFilter.READ_ONLY_PROPERTY, "true",
+                AwsReadQueryRequestGuardFilter.GUARD_ENABLED_PROPERTY, "true"));
+            var missingCtx = mockRequest("POST", "/app/queries/search-items", validHeaders, body);
+            missingKeyFilter.filter(missingCtx);
+            Response missingResp = captureAbort(missingCtx);
+            assertEquals(401, missingResp.getStatus());
+            assertEquals("no-store", missingResp.getHeaderString(HttpHeaders.CACHE_CONTROL));
+            assertFalse(String.valueOf(missingResp.getEntity()).contains(SECRET));
+            assertFalse(String.valueOf(missingResp.getEntity()).contains(sig));
+
+            // Invalid signing key (< 32 bytes)
+            var invalidKeyFilter = activeFilter("short-key");
+            var invalidKeyCtx = mockRequest("POST", "/app/queries/search-items", validHeaders, body);
+            invalidKeyFilter.filter(invalidKeyCtx);
+            assertEquals(401, captureAbort(invalidKeyCtx).getStatus());
+
+            // Duplicate signature header
+            var dupHeaders = new MultivaluedHashMap<String, String>(validHeaders);
+            dupHeaders.add(ReadQueryRequestSignatureVerifier.SIGNATURE_HEADER, "v1=" + "0".repeat(64));
+            var dupCtx = mockRequest("POST", "/app/queries/search-items", dupHeaders, body);
+            activeFilter(SECRET).filter(dupCtx);
+            assertEquals(401, captureAbort(dupCtx).getStatus());
+
+            // Stream IOException -> 401
+            var failingStream = new InputStream() {
+                @Override public int read() throws IOException {
+                    throw new IOException("simulated read failure");
+                }
+            };
+            var ioCtx = mockRequestWithStream("POST", "/app/queries/search-items", validHeaders, failingStream);
+            activeFilter(SECRET).filter(ioCtx);
+            assertEquals(401, captureAbort(ioCtx).getStatus());
+
+            // Custom tighter clock skew (10s): -11s rejected, -10s accepted
+            var tightFilter = filterWith(Map.of(
+                AwsReadQueryRequestGuardFilter.READ_ONLY_PROPERTY, "true",
+                AwsReadQueryRequestGuardFilter.GUARD_ENABLED_PROPERTY, "true",
+                AwsReadQueryRequestGuardFilter.SIGNING_KEY_PROPERTY, SECRET,
+                AwsReadQueryRequestGuardFilter.MAX_CLOCK_SKEW_SECONDS_PROPERTY, "10"));
+            String ts11 = Long.toString(FIXED_NOW.getEpochSecond() - 11);
+            var h11 = signedHeaders(SECRET, "POST", "/app/queries/search-items", "search-items", ts11, body);
+            var ctx11 = mockRequest("POST", "/app/queries/search-items", h11, body);
+            tightFilter.filter(ctx11);
+            assertEquals(401, captureAbort(ctx11).getStatus());
+
+            String ts10 = Long.toString(FIXED_NOW.getEpochSecond() - 10);
+            var h10 = signedHeaders(SECRET, "POST", "/app/queries/search-items", "search-items", ts10, body);
+            var ctx10 = mockRequest("POST", "/app/queries/search-items", h10, body);
+            tightFilter.filter(ctx10);
+            verify(ctx10, never()).abortWith(any());
+
+            for (String log : logs) {
+                assertFalse(log.contains(SECRET));
+                assertFalse(log.contains("short-key"));
+                assertFalse(log.contains(sig));
+            }
+        } finally {
+            logger.removeHandler(handler);
+        }
+    }
+
+    private static AwsReadQueryRequestGuardFilter activeFilter(String secret) {
+        return filterWith(Map.of(
+            AwsReadQueryRequestGuardFilter.READ_ONLY_PROPERTY, "true",
+            AwsReadQueryRequestGuardFilter.GUARD_ENABLED_PROPERTY, "true",
+            AwsReadQueryRequestGuardFilter.SIGNING_KEY_PROPERTY, secret));
+    }
+
+    private static AwsReadQueryRequestGuardFilter filterWith(Map<String, String> props) {
+        SmallRyeConfig config = new SmallRyeConfigBuilder()
+            .withSources(new PropertiesConfigSource(props, "test", 300))
+            .build();
+        return new AwsReadQueryRequestGuardFilter(config, FIXED_CLOCK);
+    }
+
+    private static MultivaluedMap<String, String> signedHeaders(
+        String secret, String method, String path, String queryId, String timestamp, byte[] body) {
+        var headers = new MultivaluedHashMap<String, String>();
+        headers.putSingle(ReadQueryRequestSignatureVerifier.PLATFORM_ID_HEADER, PLATFORM_ID);
+        headers.putSingle(ReadQueryRequestSignatureVerifier.TIMESTAMP_HEADER, timestamp);
+        headers.putSingle(ReadQueryRequestSignatureVerifier.QUERY_ID_HEADER, queryId);
+        headers.putSingle(ReadQueryRequestSignatureVerifier.SIGNATURE_HEADER,
+            ReadQueryRequestSignatureVerifier.sign(secret, method, path, queryId, PLATFORM_ID, timestamp, body));
+        return headers;
+    }
+
+    private static ContainerRequestContext mockRequest(
+        String method, String rawPath, MultivaluedMap<String, String> headers, byte[] body) {
+        return mockRequestWithStream(method, rawPath, headers, new ByteArrayInputStream(body));
+    }
+
+    private static ContainerRequestContext mockRequestWithStream(
+        String method, String rawPath, MultivaluedMap<String, String> headers, InputStream stream) {
+        var ctx = mock(ContainerRequestContext.class);
+        var uriInfo = mock(UriInfo.class);
+        when(ctx.getMethod()).thenReturn(method);
+        when(ctx.getUriInfo()).thenReturn(uriInfo);
+        when(uriInfo.getRequestUri()).thenReturn(URI.create("https://localhost" + rawPath));
+        when(ctx.getHeaders()).thenReturn(headers);
+        when(ctx.getEntityStream()).thenReturn(stream);
+        return ctx;
+    }
+
+    private static Response captureAbort(ContainerRequestContext ctx) {
+        var captor = ArgumentCaptor.forClass(Response.class);
+        verify(ctx).abortWith(captor.capture());
+        return captor.getValue();
+    }
+}

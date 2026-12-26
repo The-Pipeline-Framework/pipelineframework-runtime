@@ -67,6 +67,8 @@ new ZipFile(zipFile).withCloseable { zip ->
     def foundConfigFactorySpi = false
     def foundBoundedStreamHandler = false
     def foundEndpointFilter = false
+    def foundReadQueryGuardFilter = false
+    def foundReadQueryVerifier = false
     def foundRequestSigner = false
     def foundCoordinatorClass = false
     def foundJdbcDriverSpi = false
@@ -74,6 +76,8 @@ new ZipFile(zipFile).withCloseable { zip ->
         if (name == 'org/pipelineframework/aws/durable/AwsDurablePinnedWorkerConfigSourceFactory.class') foundConfigFactoryClass = true
         if (name == 'org/pipelineframework/aws/durable/AwsDurableBoundedWorkerStreamHandler.class') foundBoundedStreamHandler = true
         if (name == 'org/pipelineframework/aws/durable/AwsDurableRestEndpointFilter.class') foundEndpointFilter = true
+        if (name == 'org/pipelineframework/runtime/aws/query/AwsReadQueryRequestGuardFilter.class') foundReadQueryGuardFilter = true
+        if (name == 'org/pipelineframework/runtime/aws/query/ReadQueryRequestSignatureVerifier.class') foundReadQueryVerifier = true
         if (name == 'org/pipelineframework/aws/durable/AwsDurableRestRequestSigner.class') foundRequestSigner = true
         if (name == 'org/pipelineframework/aws/durable/AwsDurableCoordinatorHandler.class') foundCoordinatorClass = true
         if (name == 'META-INF/services/java.sql.Driver') foundJdbcDriverSpi = true
@@ -104,6 +108,8 @@ new ZipFile(zipFile).withCloseable { zip ->
     assert foundConfigFactorySpi : 'Missing META-INF/services/io.smallrye.config.ConfigSourceFactory for AwsDurablePinnedWorkerConfigSourceFactory'
     assert foundBoundedStreamHandler : 'Missing AwsDurableBoundedWorkerStreamHandler.class in standard worker function.zip'
     assert foundEndpointFilter : 'Missing AwsDurableRestEndpointFilter.class in standard worker function.zip'
+    assert foundReadQueryGuardFilter : 'Missing AwsReadQueryRequestGuardFilter.class in standard worker function.zip'
+    assert foundReadQueryVerifier : 'Missing ReadQueryRequestSignatureVerifier.class in standard worker function.zip'
     assert foundRequestSigner : 'Missing AwsDurableRestRequestSigner.class in standard worker function.zip'
     assert !foundCoordinatorClass : 'Worker function.zip must not contain coordinator AwsDurableCoordinatorHandler'
     assert !foundJdbcDriverSpi : 'Worker function.zip must contain zero JDBC driver SPIs'
