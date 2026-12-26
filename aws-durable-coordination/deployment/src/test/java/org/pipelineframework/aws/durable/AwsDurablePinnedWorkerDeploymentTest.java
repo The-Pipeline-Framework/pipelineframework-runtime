@@ -209,6 +209,27 @@ class AwsDurablePinnedWorkerDeploymentTest {
         return evalBool(expr, paramValues, conditions);
     }
 
+    @Test
+    void workerOpensJavaLangOnlyOnJava25() throws Exception {
+        try (var input = getClass().getResourceAsStream("/aws-durable-pinned-worker.yaml")) {
+            assertNotNull(input);
+            var root = new org.yaml.snakeyaml.Yaml().compose(
+                new java.io.InputStreamReader(input, java.nio.charset.StandardCharsets.UTF_8));
+            var conditions = assertInstanceOf(org.yaml.snakeyaml.nodes.MappingNode.class, navigate(root, "Conditions"));
+            assertTrue(evalCondition("IsJava25", java.util.Map.of("WorkerRuntime", "java25"), conditions));
+            assertFalse(evalCondition("IsJava25", java.util.Map.of("WorkerRuntime", "java21"), conditions));
+            var javaToolOptions = navigate(root, "Resources", "WorkerFunction", "Properties", "Environment", "Variables",
+                "JAVA_TOOL_OPTIONS");
+            assertEquals("!If", javaToolOptions.getTag().getValue());
+            var branch = assertInstanceOf(org.yaml.snakeyaml.nodes.SequenceNode.class, javaToolOptions).getValue();
+            assertEquals("IsJava25", assertInstanceOf(org.yaml.snakeyaml.nodes.ScalarNode.class, branch.get(0)).getValue());
+            assertEquals("--add-opens=java.base/java.lang=ALL-UNNAMED",
+                assertInstanceOf(org.yaml.snakeyaml.nodes.ScalarNode.class, branch.get(1)).getValue());
+            assertEquals("!Ref", branch.get(2).getTag().getValue());
+            assertEquals("AWS::NoValue", assertInstanceOf(org.yaml.snakeyaml.nodes.ScalarNode.class, branch.get(2)).getValue());
+        }
+    }
+
     private static boolean evalBool(
         org.yaml.snakeyaml.nodes.Node node,
         java.util.Map<String, String> paramValues,
