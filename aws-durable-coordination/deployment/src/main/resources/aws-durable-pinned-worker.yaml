@@ -78,6 +78,7 @@ Rules:
                   - !Not [!Equals [!Ref DependencyManagedPolicyArnsCsv, '']]
         AssertDescription: Supply DependencyBindingsJson, DependencyBindingsDigest, and at least one of DependencyParameterArnsCsv or DependencyManagedPolicyArnsCsv together, or omit all four
 Conditions:
+  IsJava25: !Equals [!Ref WorkerRuntime, java25]
   WorkerUsesParameter: !Not [!Equals [!Ref WorkerParameterArn, '']]
   HasAppConfigParameter: !Not [!Equals [!Ref AppConfigParameterArn, '']]
   HasAppSecretsParameter: !Not [!Equals [!Ref AppSecretsParameterArn, '']]
@@ -194,6 +195,7 @@ Resources:
           TPF_DEPENDENCY_BINDINGS_JSON: !If [HasDependencyBindings, !Ref DependencyBindingsJson, !Ref 'AWS::NoValue']
           TPF_DEPENDENCY_BINDINGS_DIGEST: !If [HasDependencyBindings, !Ref DependencyBindingsDigest, !Ref 'AWS::NoValue']
           TPF_WORKER_MAX_LOG_BYTES_PER_INVOKE: !Sub '${WorkerMaxLogBytesPerInvoke}'
+          JAVA_TOOL_OPTIONS: !If [IsJava25, '--add-opens java.base/java.lang=ALL-UNNAMED', !Ref 'AWS::NoValue']
   WorkerVersion:
     Type: AWS::Lambda::Version
     DeletionPolicy: Retain

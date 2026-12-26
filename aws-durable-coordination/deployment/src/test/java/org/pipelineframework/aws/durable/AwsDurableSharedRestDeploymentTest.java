@@ -204,6 +204,38 @@ class AwsDurableSharedRestDeploymentTest {
             "Pinned customer worker template must remain completely free of DynamoDB IAM");
     }
 
+    @Test
+    void everyLambdaFunctionOpensJavaLangOnlyOnJava25() throws Exception {
+        try (var input = getClass().getResourceAsStream("/aws-durable-shared-rest.yaml")) {
+            assertNotNull(input);
+            var root = new Yaml().compose(new InputStreamReader(input, StandardCharsets.UTF_8));
+            var isJava25 = navigate(root, "Conditions", "IsJava25");
+            assertEquals("!Equals", isJava25.getTag().getValue());
+            var eqArgs = assertInstanceOf(SequenceNode.class, isJava25).getValue();
+            assertEquals("LambdaRuntime", assertInstanceOf(ScalarNode.class, eqArgs.get(0)).getValue());
+            assertEquals("java25", assertInstanceOf(ScalarNode.class, eqArgs.get(1)).getValue());
+
+            var resources = assertInstanceOf(MappingNode.class, navigate(root, "Resources"));
+            int functionCount = 0;
+            for (var entry : resources.getValue()) {
+                if (!(entry.getValueNode() instanceof MappingNode resource)) continue;
+                var type = findValue(resource, "Type");
+                if (!(type instanceof ScalarNode s && "AWS::Lambda::Function".equals(s.getValue()))) continue;
+                functionCount++;
+                String name = assertInstanceOf(ScalarNode.class, entry.getKeyNode()).getValue();
+                var javaToolOptions = navigate(resource, "Properties", "Environment", "Variables", "JAVA_TOOL_OPTIONS");
+                assertEquals("!If", javaToolOptions.getTag().getValue(), name);
+                var branch = assertInstanceOf(SequenceNode.class, javaToolOptions).getValue();
+                assertEquals("IsJava25", assertInstanceOf(ScalarNode.class, branch.get(0)).getValue(), name);
+                assertEquals("--add-opens java.base/java.lang=ALL-UNNAMED",
+                    assertInstanceOf(ScalarNode.class, branch.get(1)).getValue(), name);
+                assertEquals("!Ref", branch.get(2).getTag().getValue(), name);
+                assertEquals("AWS::NoValue", assertInstanceOf(ScalarNode.class, branch.get(2)).getValue(), name);
+            }
+            assertEquals(10, functionCount);
+        }
+    }
+
     private static Node navigate(Node node, String... path) {
         Node current = node;
         for (String key : path) {
