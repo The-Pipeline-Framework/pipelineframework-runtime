@@ -265,7 +265,8 @@ class AwsDurablePinnedWorkerConfigSourceFactoryTest {
         assertEquals(500, config.getConfigValue("pipeline.host.read-query.guard-enabled").getConfigSourceOrdinal());
         assertEquals(exprSafeSecret, config.getValue("tpf.aws.read-query.signing-key", String.class));
         assertEquals(500, config.getConfigValue("tpf.aws.read-query.signing-key").getConfigSourceOrdinal());
-        assertEquals("0.0.0.0", config.getValue("quarkus.http.host", String.class));
+        assertTrue(config.getOptionalValue("quarkus.http.host", String.class).isEmpty(),
+            "Query-signing opt-in alone must not override listener host outside Lambda");
         for (var source : config.getConfigSources()) {
             assertFalse(source.toString().contains(exprSafeSecret), "ConfigSource.toString() must not leak secret");
         }

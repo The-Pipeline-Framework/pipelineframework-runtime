@@ -61,6 +61,7 @@ class AwsReadQueryRequestGuardActiveHttpTest {
     private static final String PLATFORM_ID = "platform-region-1";
     private static final String SECRET = ReadQueryGuardHttpFixture.QUERY_SIGNING_SECRET;
 
+    private static final String STUB_MARKER_PROPERTY = "tpf.test.read-query-guard.ssm-stub-endpoint";
     private static final String ORIGINAL_SSM_ENDPOINT = System.getProperty("aws.endpointUrlSsm");
     private static final String ORIGINAL_REGION = System.getProperty("aws.region");
     private static final String ORIGINAL_ACCESS_KEY = System.getProperty("aws.accessKeyId");
@@ -84,10 +85,12 @@ class AwsReadQueryRequestGuardActiveHttpTest {
     PipelineHostConfig hostConfig;
 
     private static ReadQueryGuardHttpFixture.LoopbackSsmStub startSsmStub() {
-        if (ORIGINAL_SSM_ENDPOINT != null) {
+        String existingMarker = System.getProperty(STUB_MARKER_PROPERTY);
+        if (existingMarker != null && existingMarker.equals(ORIGINAL_SSM_ENDPOINT)) {
             return null;
         }
         var stub = ReadQueryGuardHttpFixture.LoopbackSsmStub.start();
+        System.setProperty(STUB_MARKER_PROPERTY, stub.endpointUrl());
         System.setProperty("aws.endpointUrlSsm", stub.endpointUrl());
         System.setProperty("aws.region", "us-east-1");
         System.setProperty("aws.accessKeyId", "test-access-key");
@@ -99,6 +102,7 @@ class AwsReadQueryRequestGuardActiveHttpTest {
     static void tearDownSsmStub() {
         if (SSM_STUB != null) {
             SSM_STUB.close();
+            System.clearProperty(STUB_MARKER_PROPERTY);
             restoreProperty("aws.endpointUrlSsm", ORIGINAL_SSM_ENDPOINT);
             restoreProperty("aws.region", ORIGINAL_REGION);
             restoreProperty("aws.accessKeyId", ORIGINAL_ACCESS_KEY);

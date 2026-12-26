@@ -238,7 +238,6 @@ public final class AwsDurablePinnedWorkerConfigSourceFactory implements ConfigSo
             defaults.put(READ_QUERY_GUARD_ENABLED_PROPERTY, "true");
         }
         if (value(context, PREFIX + "pinned-rest-worker").filter(v -> !v.isBlank()).isPresent()
-            || querySigningParameter != null
             || appConfigParameter != null
             || appSecretsParameter != null
             || !dependencyBindings.isEmpty()
