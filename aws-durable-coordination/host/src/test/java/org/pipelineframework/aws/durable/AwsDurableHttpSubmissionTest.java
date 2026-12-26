@@ -161,8 +161,41 @@ class AwsDurableHttpSubmissionTest {
         verifyNoInteractions(fixture.submission.lambda);
     }
 
+    @Test
+    void deactivatedActiveHeadFailsNewSubmissionClosedWhileRetainingPinnedEvidenceAndReplay() {
+        var fixture = new Fixture();
+        var realRegistry = new org.pipelineframework.orchestrator.release.InMemoryPipelineReleaseRegistry();
+        var registered = fixture.release.withStatus(PipelineReleaseStatus.REGISTERED, 1);
+        realRegistry.register(registered).await().atMost(TEST_TIMEOUT);
+        realRegistry.registerEntryBinding(fixture.binding).await().atMost(TEST_TIMEOUT);
+        var initialNone = realRegistry.currentActivationObservation("tenant", "pipeline").await().atMost(TEST_TIMEOUT);
+        realRegistry.activateOnceIfCurrent(
+            new org.pipelineframework.orchestrator.release.ActivationOperationCommand("act-1", registered, 1000),
+            initialNone).await().atMost(TEST_TIMEOUT);
+        var activeHead = realRegistry.currentActivationObservation("tenant", "pipeline").await().atMost(TEST_TIMEOUT);
+        realRegistry.deactivateOnceIfCurrent(
+            new org.pipelineframework.orchestrator.release.DeactivationOperationCommand("deact-1", "tenant", "pipeline", 2000),
+            activeHead).await().atMost(TEST_TIMEOUT);
+        fixture.submission.releases = realRegistry;
+
+        when(fixture.read()).thenReturn(Uni.createFrom().item(Optional.empty()));
+        assertThatThrownBy(() -> fixture.submit("input"))
+            .isInstanceOf(IllegalStateException.class)
+            .hasMessageContaining("An active AWS Durable Release is required");
+        verifyNoInteractions(fixture.submission.lambda);
+
+        // Already-admitted execution client replay and pinned entry binding remain intact for draining.
+        when(fixture.read()).thenReturn(Uni.createFrom().item(Optional.of(fixture.admission("input"))));
+        assertThat(fixture.submit("input").duplicate()).isTrue();
+        assertThat(realRegistry.get("tenant", "pipeline", "release").await().atMost(TEST_TIMEOUT)).isPresent();
+        assertThat(realRegistry.getEntryBinding("tenant", "pipeline", "contract-release", "release", "coordinator")
+            .await().atMost(TEST_TIMEOUT)).contains(fixture.binding);
+    }
+
     private static final class Fixture {
         final AwsDurableHttpSubmission submission = new AwsDurableHttpSubmission();
+        final PipelineReleaseRecord release;
+        final PipelineReleaseEntryBinding binding;
 
         Fixture() {
             this(AwsDurableRetainedReleaseRoutingIT.codeDigest("release"));
@@ -198,9 +231,11 @@ class AwsDurableHttpSubmissionTest {
                 "archive", List.of(artifact), deployment);
             var release = new PipelineReleaseRecord("tenant", "pipeline", "contract-release", "release", PipelineReleaseStatus.ACTIVE,
                 descriptor, "archive", digest, artifact.uri(), 0, "", contract, 1, 1, 1);
+            this.release = release;
             when(submission.releases.active("tenant", "pipeline")).thenReturn(Uni.createFrom().item(Optional.of(release)));
             var binding = new PipelineReleaseEntryBinding("tenant", "pipeline", "contract-release", "release",
                 "coordinator", "archive", digest, "aws-lambda", FAMILY + ":7", codeDigest, "deployment");
+            this.binding = binding;
             when(submission.releases.getEntryBinding("tenant", "pipeline", "contract-release", "release", "coordinator"))
                 .thenReturn(Uni.createFrom().item(Optional.of(binding)));
             when(submission.lambda.getFunctionConfiguration(any(GetFunctionConfigurationRequest.class)))

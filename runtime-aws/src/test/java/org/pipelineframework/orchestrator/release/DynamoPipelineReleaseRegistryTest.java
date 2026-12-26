@@ -249,7 +249,77 @@ class DynamoPipelineReleaseRegistryTest {
 
         assertFalse(content.contains("UpdateItemRequest"), "Dynamo release registry must not use UpdateItemRequest");
         assertFalse(content.contains(".updateItem("), "Dynamo release registry must not call updateItem");
+        assertFalse(content.contains("DeleteItemRequest"), "Dynamo release registry must not use DeleteItemRequest");
+        assertFalse(content.contains(".deleteItem("), "Dynamo release registry must not call deleteItem");
         assertFalse(content.contains("return null"), "Dynamo release registry must not return null");
+    }
+
+    @Test
+    void dynamoDeactivationRetriesProviderContentionAndExhaustsWithoutInferringEffect() {
+        for (String reason : List.of("TransactionConflict", "ThrottlingError", "Persistent")) {
+            DynamoDbClient client = mock(DynamoDbClient.class);
+            PipelineReleaseRecord record = releaseRecord();
+            var registry = new DynamoPipelineReleaseRegistry(client, dynamoConfig());
+            Map<String, AttributeValue> activeHead = Map.of(
+                "registry_key", avS(record.tenantId() + "#" + record.pipelineId()),
+                "registry_sort", avS("activation-head:v1"),
+                "record_type", avS("ACTIVATION_HEAD_V1"),
+                "tenant_id", avS(record.tenantId()),
+                "pipeline_id", avS(record.pipelineId()),
+                "release_version", avS(record.releaseVersion()),
+                "activation_id", avS("act-1"),
+                "activation_sequence", avN(1L),
+                "activated_at_epoch_ms", avN(2000L));
+            Map<String, AttributeValue> orderedEvent = Map.of(
+                "registry_key", avS(record.tenantId() + "#" + record.pipelineId()),
+                "registry_sort", avS("activation-v2:0000000000000000001"),
+                "record_type", avS("ACTIVATION"),
+                "tenant_id", avS(record.tenantId()),
+                "pipeline_id", avS(record.pipelineId()),
+                "release_version", avS(record.releaseVersion()),
+                "activation_id", avS("act-1"),
+                "activation_sequence", avN(1L),
+                "activated_at_epoch_ms", avN(2000L));
+            when(client.getItem(any(GetItemRequest.class))).thenAnswer(invocation -> {
+                GetItemRequest request = invocation.getArgument(0);
+                String sort = request.key().get("registry_sort").s();
+                if ("activation-head:v1".equals(sort)) {
+                    return GetItemResponse.builder().item(activeHead).build();
+                }
+                if ("activation-v2:0000000000000000001".equals(sort)) {
+                    return GetItemResponse.builder().item(orderedEvent).build();
+                }
+                if (sort.startsWith("release:")) {
+                    return GetItemResponse.builder().item(dynamoReleaseItem(record)).build();
+                }
+                return GetItemResponse.builder().item(Map.of()).build();
+            });
+            when(client.query(any(QueryRequest.class))).thenReturn(QueryResponse.builder().items(List.of()).build());
+            var failure = software.amazon.awssdk.services.dynamodb.model.TransactionCanceledException.builder()
+                .cancellationReasons(
+                    software.amazon.awssdk.services.dynamodb.model.CancellationReason.builder().code("None").build(),
+                    software.amazon.awssdk.services.dynamodb.model.CancellationReason.builder()
+                        .code(reason.equals("Persistent") ? "TransactionConflict" : reason).build())
+                .build();
+            var expected = new CurrentActivationObservation(1, record.tenantId(), record.pipelineId(),
+                CurrentActivationObservation.State.IDENTIFIED, java.util.Optional.of(new CurrentActivationEvent(
+                    "act-1", record.contractVersion(), record.releaseVersion(),
+                    PipelineReleaseEvidence.from(record), 2000L)));
+            var command = new DeactivationOperationCommand("deact-1", record.tenantId(), record.pipelineId(), 3000L);
+            if (reason.equals("Persistent")) {
+                when(client.transactWriteItems(any(TransactWriteItemsRequest.class))).thenThrow(failure);
+                var exhausted = assertThrows(IllegalStateException.class,
+                    () -> registry.deactivateOnceIfCurrent(command, expected).await().indefinitely());
+                assertEquals("Activation head remained contended; no effect inferred", exhausted.getMessage());
+                verify(client, times(32)).transactWriteItems(any(TransactWriteItemsRequest.class));
+            } else {
+                when(client.transactWriteItems(any(TransactWriteItemsRequest.class))).thenThrow(failure)
+                    .thenReturn(TransactWriteItemsResponse.builder().build());
+                var receipt = registry.deactivateOnceIfCurrent(command, expected).await().indefinitely();
+                assertEquals("act-1", receipt.deactivatedActivationId());
+                verify(client, times(2)).transactWriteItems(any(TransactWriteItemsRequest.class));
+            }
+        }
     }
 
     private PipelineReleaseRecord releaseRecord() {

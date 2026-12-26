@@ -50,6 +50,18 @@ public interface PipelineReleaseRegistry {
         return Uni.createFrom().failure(new UnsupportedOperationException("Activation operations are unsupported"));
     }
 
+    /** Atomically clears only the observed active head to NONE; replay returns its receipt without deactivating again. */
+    default Uni<DeactivationOperationReceipt> deactivateOnceIfCurrent(
+        DeactivationOperationCommand command, CurrentActivationObservation expected) {
+        return Uni.createFrom().failure(new UnsupportedOperationException("Conditional deactivation is unsupported"));
+    }
+
+    /** Strong read-only historical inquiry; unknown never authorizes a deactivation. */
+    default Uni<Optional<DeactivationOperationReceipt>> getDeactivationOperation(
+        String tenantId, String pipelineId, String operationKey) {
+        return Uni.createFrom().failure(new UnsupportedOperationException("Deactivation operations are unsupported"));
+    }
+
     Uni<PipelineReleaseRecord> register(PipelineReleaseRecord record);
 
     Uni<List<PipelineReleaseRecord>> list(String tenantId, String pipelineId);

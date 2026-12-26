@@ -21,7 +21,8 @@ public class InMemoryPipelineReleaseRegistry implements PipelineReleaseRegistry 
     private final Map<List<String>, PipelineReleaseEntryBinding> entryBindings = new HashMap<>();
     private final Map<List<String>, String> activationPreconditions = new HashMap<>();
     private final Map<List<String>, ActivationOperationReceipt> activationOperations = new HashMap<>();
-    private final Map<List<String>, List<MemoryActivationEvent>> activationEvents = new HashMap<>();
+    private final Map<List<String>, DeactivationOperationReceipt> deactivationOperations = new HashMap<>();
+    private final Map<List<String>, List<MemoryHeadEvent>> activationEvents = new HashMap<>();
 
     @Override
     public Uni<PipelineReleaseEntryBinding> registerEntryBinding(PipelineReleaseEntryBinding binding) {
@@ -63,7 +64,11 @@ public class InMemoryPipelineReleaseRegistry implements PipelineReleaseRegistry 
                     return new CurrentActivationObservation(1, tenant, pipeline, legacyActive
                         ? CurrentActivationObservation.State.LEGACY_UNKNOWN : CurrentActivationObservation.State.NONE, Optional.empty());
                 }
-                var event = events.getLast();
+                var last = events.getLast();
+                if (last instanceof MemoryHeadEvent.Deactivated) {
+                    return new CurrentActivationObservation(1, tenant, pipeline, CurrentActivationObservation.State.NONE, Optional.empty());
+                }
+                var event = (MemoryHeadEvent.Activated) last;
                 var release = releasesByKey.get(key(tenant, pipeline, event.releaseVersion()));
                 if (release == null) throw new IllegalStateException("Current activation lacks immutable registered Release");
                 return new CurrentActivationObservation(1, tenant, pipeline, CurrentActivationObservation.State.IDENTIFIED,
@@ -99,6 +104,92 @@ public class InMemoryPipelineReleaseRegistry implements PipelineReleaseRegistry 
         return Uni.createFrom().deferred(() -> activateOnce(command, ActivationPrecondition.from(command, expected)));
     }
 
+    @Override
+    public Uni<Optional<DeactivationOperationReceipt>> getDeactivationOperation(
+        String tenantId, String pipelineId, String operationKey) {
+        return Uni.createFrom().item(() -> {
+            if (tenantId == null || tenantId.isBlank()) {
+                throw new IllegalArgumentException("tenantId must not be blank");
+            }
+            if (pipelineId == null || pipelineId.isBlank()) {
+                throw new IllegalArgumentException("pipelineId must not be blank");
+            }
+            if (operationKey == null || operationKey.isBlank()) {
+                throw new IllegalArgumentException("operationKey must not be blank");
+            }
+            synchronized (lock) {
+                return Optional.ofNullable(deactivationOperations.get(List.of(tenantId, pipelineId, operationKey)));
+            }
+        });
+    }
+
+    @Override
+    public Uni<DeactivationOperationReceipt> deactivateOnceIfCurrent(
+        DeactivationOperationCommand command, CurrentActivationObservation expected) {
+        return Uni.createFrom().deferred(() -> {
+            CurrentActivationEvent expectedEvent = ActivationPrecondition.forDeactivation(command, expected);
+            return Uni.createFrom().item(() -> {
+                synchronized (lock) {
+                    List<String> operation = List.of(command.tenantId(), command.pipelineId(), command.operationKey());
+                    DeactivationOperationReceipt existing = deactivationOperations.get(operation);
+                    if (existing != null) {
+                        existing.requireIntent(command, expectedEvent);
+                        return existing;
+                    }
+                    List<String> scope = List.of(command.tenantId(), command.pipelineId());
+                    var events = activationEvents.getOrDefault(scope, List.of());
+                    boolean legacyUnknown = events.isEmpty() && releasesByKey.values().stream().anyMatch(record ->
+                        command.tenantId().equals(record.tenantId()) && command.pipelineId().equals(record.pipelineId())
+                            && record.status() == PipelineReleaseStatus.ACTIVE);
+                    String currentId = currentActivationId(events);
+                    ActivationPrecondition.requireMatch(expectedEvent.activationId(), currentId, legacyUnknown);
+                    var activeEvent = (MemoryHeadEvent.Activated) events.getLast();
+                    if (!activeEvent.releaseVersion().equals(expectedEvent.releaseVersion())
+                        || activeEvent.activatedAtEpochMs() != expectedEvent.activatedAtEpochMs()) {
+                        throw new IllegalStateException("Expected activation metadata does not match the current activation head");
+                    }
+                    PipelineReleaseRecord registered = releasesByKey.get(key(
+                        command.tenantId(), command.pipelineId(), expectedEvent.releaseVersion()));
+                    if (registered == null) {
+                        throw new IllegalStateException("Current activation lacks immutable registered Release");
+                    }
+                    if (!registered.contractVersion().equals(expectedEvent.contractVersion())
+                        || !PipelineReleaseEvidence.from(registered).equals(expectedEvent.immutableReleaseIdentity())) {
+                        throw new IllegalStateException("Expected activation Release evidence does not match the registered Release");
+                    }
+                    DeactivationOperationReceipt receipt = new DeactivationOperationReceipt(
+                        1,
+                        command.operationKey(),
+                        java.util.UUID.randomUUID().toString(),
+                        command.tenantId(),
+                        command.pipelineId(),
+                        expectedEvent.activationId(),
+                        registered.contractVersion(),
+                        registered.releaseVersion(),
+                        PipelineReleaseEvidence.from(registered),
+                        command.deactivatedAtEpochMs());
+                    releasesByKey.replaceAll((key, record) -> {
+                        if (record.tenantId().equals(command.tenantId())
+                            && record.pipelineId().equals(command.pipelineId())
+                            && record.status() == PipelineReleaseStatus.ACTIVE) {
+                            return record.withStatus(PipelineReleaseStatus.REGISTERED, command.deactivatedAtEpochMs());
+                        }
+                        return record;
+                    });
+                    List<MemoryHeadEvent> updated = new java.util.ArrayList<>(events);
+                    updated.add(new MemoryHeadEvent.Deactivated(
+                        receipt.deactivationId(),
+                        receipt.deactivatedActivationId(),
+                        receipt.deactivatedReleaseVersion(),
+                        receipt.deactivatedAtEpochMs()));
+                    activationEvents.put(scope, List.copyOf(updated));
+                    deactivationOperations.put(operation, receipt);
+                    return receipt;
+                }
+            });
+        });
+    }
+
     private Uni<ActivationOperationReceipt> activateOnce(ActivationOperationCommand command, String expected) {
         return Uni.createFrom().item(() -> {
             synchronized (lock) {
@@ -120,7 +211,7 @@ public class InMemoryPipelineReleaseRegistry implements PipelineReleaseRegistry 
                 boolean legacyUnknown = expected != null && events.isEmpty() && releasesByKey.values().stream().anyMatch(record ->
                     release.tenantId().equals(record.tenantId()) && release.pipelineId().equals(record.pipelineId())
                         && record.status() == PipelineReleaseStatus.ACTIVE);
-                ActivationPrecondition.requireMatch(expected, events.isEmpty() ? "" : events.getLast().activationId(), legacyUnknown);
+                ActivationPrecondition.requireMatch(expected, currentActivationId(events), legacyUnknown);
                 ActivationOperationReceipt receipt = new ActivationOperationReceipt(1, command.operationKey(),
                     java.util.UUID.randomUUID().toString(), release.tenantId(), release.pipelineId(),
                     release.contractVersion(), release.releaseVersion(), PipelineReleaseEvidence.from(registered), command.activatedAtEpochMs());
@@ -218,13 +309,27 @@ public class InMemoryPipelineReleaseRegistry implements PipelineReleaseRegistry 
                     return record;
                 });
                 List<String> scope = List.of(tenantId, pipelineId);
-                List<MemoryActivationEvent> events = new java.util.ArrayList<>(activationEvents.getOrDefault(scope, List.of()));
-                events.add(new MemoryActivationEvent(activationId, releaseVersion, nowEpochMs));
+                List<MemoryHeadEvent> events = new java.util.ArrayList<>(activationEvents.getOrDefault(scope, List.of()));
+                events.add(new MemoryHeadEvent.Activated(activationId, releaseVersion, nowEpochMs));
                 activationEvents.put(scope, List.copyOf(events));
                 return Optional.of(releasesByKey.get(selectedKey));
     }
 
-    private record MemoryActivationEvent(String activationId, String releaseVersion, long activatedAtEpochMs) { }
+    private static String currentActivationId(List<MemoryHeadEvent> events) {
+        if (events.isEmpty()) {
+            return "";
+        }
+        return events.getLast() instanceof MemoryHeadEvent.Activated active ? active.activationId() : "";
+    }
+
+    private sealed interface MemoryHeadEvent permits MemoryHeadEvent.Activated, MemoryHeadEvent.Deactivated {
+        record Activated(String activationId, String releaseVersion, long activatedAtEpochMs) implements MemoryHeadEvent { }
+        record Deactivated(
+            String deactivationId,
+            String deactivatedActivationId,
+            String releaseVersion,
+            long deactivatedAtEpochMs) implements MemoryHeadEvent { }
+    }
 
     private static String key(String tenantId, String pipelineId, String releaseVersion) {
         return tenantId + "\u001f" + pipelineId + "\u001f" + releaseVersion;

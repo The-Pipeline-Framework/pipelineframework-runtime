@@ -20,6 +20,22 @@ final class ActivationPrecondition {
         };
     }
 
+    static CurrentActivationEvent forDeactivation(
+        DeactivationOperationCommand command,
+        CurrentActivationObservation observation) {
+        Objects.requireNonNull(command, "command");
+        Objects.requireNonNull(observation, "expected current activation");
+        if (!command.tenantId().equals(observation.tenantId())
+            || !command.pipelineId().equals(observation.pipelineId())) {
+            throw new IllegalArgumentException("Deactivation expectation has a different scope");
+        }
+        return switch (observation.state()) {
+            case IDENTIFIED -> observation.identifiedEvent().orElseThrow();
+            case NONE -> throw new IllegalArgumentException("Deactivation requires an identified current activation");
+            case LEGACY_UNKNOWN -> throw new IllegalArgumentException("Unknown activation cannot authorize a conditional change");
+        };
+    }
+
     static boolean matches(String expected, String actual, boolean legacyUnknown) {
         return expected == null || (!legacyUnknown && expected.equals(actual));
     }
