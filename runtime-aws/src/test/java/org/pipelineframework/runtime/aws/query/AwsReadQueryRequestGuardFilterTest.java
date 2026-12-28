@@ -294,10 +294,20 @@ class AwsReadQueryRequestGuardFilterTest {
 
     @Test
     void defaultLazySsmClientConfiguresBoundedApiTimeouts() {
-        try (var client = AwsReadQueryRequestGuardFilter.buildDefaultSsmClient()) {
-            var override = client.serviceClientConfiguration().overrideConfiguration();
-            assertEquals(java.util.Optional.of(java.time.Duration.ofSeconds(15)), override.apiCallTimeout());
-            assertEquals(java.util.Optional.of(java.time.Duration.ofSeconds(5)), override.apiCallAttemptTimeout());
+        String previousRegion = System.getProperty("aws.region");
+        try {
+            System.setProperty("aws.region", "us-east-2");
+            try (var client = AwsReadQueryRequestGuardFilter.buildDefaultSsmClient()) {
+                var override = client.serviceClientConfiguration().overrideConfiguration();
+                assertEquals(java.util.Optional.of(java.time.Duration.ofSeconds(15)), override.apiCallTimeout());
+                assertEquals(java.util.Optional.of(java.time.Duration.ofSeconds(5)), override.apiCallAttemptTimeout());
+            }
+        } finally {
+            if (previousRegion == null) {
+                System.clearProperty("aws.region");
+            } else {
+                System.setProperty("aws.region", previousRegion);
+            }
         }
     }
 
