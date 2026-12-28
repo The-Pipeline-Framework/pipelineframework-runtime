@@ -175,7 +175,11 @@ class IndependentConsumerConformanceTest {
             try (exchange) {
                 int bytes = 4 * 1024 * 1024 + 1;
                 exchange.sendResponseHeaders(200, fixedLength ? bytes : 0);
-                if (!fixedLength) exchange.getResponseBody().write(new byte[bytes]);
+                try {
+                    exchange.getResponseBody().write(new byte[bytes]);
+                } catch (IOException ignored) {
+                    // Client cancels the stream once the body limit or Content-Length is rejected.
+                }
             }
         });
         registry.start();

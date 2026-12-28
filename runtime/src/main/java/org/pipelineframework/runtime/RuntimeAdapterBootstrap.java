@@ -265,7 +265,11 @@ public class RuntimeAdapterBootstrap {
             if (stored.isPresent() && type.isInstance(stored.get())) {
                 return type.cast(stored.get());
             }
-            Object value = FALLBACK.get().get(key);
+            java.util.Map<String, Object> fallback = FALLBACK.get();
+            Object value = fallback.get(key);
+            if (fallback.isEmpty()) {
+                FALLBACK.remove();
+            }
             if (value == null || !type.isInstance(value)) {
                 return null;
             }
@@ -282,7 +286,11 @@ public class RuntimeAdapterBootstrap {
                 return;
             }
             if (value == null) {
-                FALLBACK.get().remove(key);
+                java.util.Map<String, Object> fallback = FALLBACK.get();
+                fallback.remove(key);
+                if (fallback.isEmpty()) {
+                    FALLBACK.remove();
+                }
             } else {
                 FALLBACK.get().put(key, value);
                 knownKeys.add(key);
@@ -298,7 +306,11 @@ public class RuntimeAdapterBootstrap {
             if (writeVertxLocal(context, key, null)) {
                 return;
             }
-            FALLBACK.get().remove(key);
+            java.util.Map<String, Object> fallback = FALLBACK.get();
+            fallback.remove(key);
+            if (fallback.isEmpty()) {
+                FALLBACK.remove();
+            }
         }
 
         @Override

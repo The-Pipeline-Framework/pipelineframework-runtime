@@ -21,7 +21,7 @@ Parameters:
   DueWorkMaxConcurrency: {Type: Number, Default: 2, MinValue: 2}
   MaxInFlightTransitionsPerTenant: {Type: Number, Default: 0, MinValue: 0}
   DistributedTransitionAdmission: {Type: String, Default: 'false', AllowedValues: ['true', 'false']}
-  LambdaRuntime: {Type: String, Default: java21, AllowedValues: [java21, java25]}
+  LambdaRuntime: {Type: String, Default: java25, AllowedValues: [java21, java25]}
   LambdaArchitecture: {Type: String, Default: arm64, AllowedValues: [arm64, x86_64]}
   DriverMemorySize: {Type: Number, Default: 1024, MinValue: 128, MaxValue: 10240}
   IngressMemorySize: {Type: Number, Default: 512, MinValue: 128, MaxValue: 10240}

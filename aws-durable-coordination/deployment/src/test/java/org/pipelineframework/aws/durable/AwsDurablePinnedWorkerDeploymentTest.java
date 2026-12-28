@@ -100,7 +100,7 @@ class AwsDurablePinnedWorkerDeploymentTest {
             assertEquals(30, params.required("LogRetentionDays").required("Default").asInt());
             assertEquals(65536, params.required("WorkerMaxLogBytesPerInvoke").required("Default").asInt());
             assertEquals("arm64", params.required("WorkerArchitecture").required("Default").asText());
-            assertEquals("java21", params.required("WorkerRuntime").required("Default").asText());
+            assertEquals("java25", params.required("WorkerRuntime").required("Default").asText());
 
             var rules = template.required("Rules");
             assertTrue(rules.has("CompleteAppConfigSource"));
