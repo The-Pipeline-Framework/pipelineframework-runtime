@@ -230,6 +230,50 @@ class AwsDurablePinnedWorkerDeploymentTest {
         }
     }
 
+    @Test
+    void workerEnablesSnapStartOnPublishedVersionsForManagedJavaRuntimesWithoutNewParameters() throws Exception {
+        try (var input = getClass().getResourceAsStream("/aws-durable-pinned-worker.yaml")) {
+            assertNotNull(input);
+            var root = new org.yaml.snakeyaml.Yaml().compose(
+                new java.io.InputStreamReader(input, java.nio.charset.StandardCharsets.UTF_8));
+            var parameters = assertInstanceOf(org.yaml.snakeyaml.nodes.MappingNode.class, navigate(root, "Parameters"));
+            assertFalse(parameters.getValue().stream().anyMatch(pair ->
+                pair.getKeyNode() instanceof org.yaml.snakeyaml.nodes.ScalarNode scalar
+                    && scalar.getValue().toLowerCase(java.util.Locale.ROOT).contains("snapstart")),
+                "Must not add new SnapStart CloudFormation Parameters");
+            assertEquals(32, parameters.getValue().size());
+
+            var conditions = assertInstanceOf(org.yaml.snakeyaml.nodes.MappingNode.class, navigate(root, "Conditions"));
+            assertTrue(evalCondition("IsJavaSnapStartRuntime", java.util.Map.of("WorkerRuntime", "java21"), conditions));
+            assertTrue(evalCondition("IsJavaSnapStartRuntime", java.util.Map.of("WorkerRuntime", "java25"), conditions));
+            assertFalse(evalCondition("IsJavaSnapStartRuntime", java.util.Map.of("WorkerRuntime", "provided.al2023"), conditions));
+
+            var snapStart = navigate(root, "Resources", "WorkerFunction", "Properties", "SnapStart");
+            assertEquals("!If", snapStart.getTag().getValue());
+            var branch = assertInstanceOf(org.yaml.snakeyaml.nodes.SequenceNode.class, snapStart).getValue();
+            assertEquals("IsJavaSnapStartRuntime",
+                assertInstanceOf(org.yaml.snakeyaml.nodes.ScalarNode.class, branch.get(0)).getValue());
+            var enabled = assertInstanceOf(org.yaml.snakeyaml.nodes.MappingNode.class, branch.get(1));
+            assertEquals("PublishedVersions",
+                assertInstanceOf(org.yaml.snakeyaml.nodes.ScalarNode.class, findValue(enabled, "ApplyOn")).getValue());
+            assertEquals("!Ref", branch.get(2).getTag().getValue());
+            assertEquals("AWS::NoValue",
+                assertInstanceOf(org.yaml.snakeyaml.nodes.ScalarNode.class, branch.get(2)).getValue());
+
+            // Confirm alias, Function URL, and async invoke config all target published versions (never $LATEST).
+            var aliasVersion = navigate(root, "Resources", "WorkerAlias", "Properties", "FunctionVersion");
+            assertEquals("!GetAtt", aliasVersion.getTag().getValue());
+            assertEquals("WorkerVersion.Version",
+                assertInstanceOf(org.yaml.snakeyaml.nodes.ScalarNode.class, aliasVersion).getValue());
+            assertEquals("release",
+                assertInstanceOf(org.yaml.snakeyaml.nodes.ScalarNode.class,
+                    navigate(root, "Resources", "WorkerUrl", "Properties", "Qualifier")).getValue());
+            assertEquals("release",
+                assertInstanceOf(org.yaml.snakeyaml.nodes.ScalarNode.class,
+                    navigate(root, "Resources", "WorkerAsyncInvokeConfig", "Properties", "Qualifier")).getValue());
+        }
+    }
+
     private static boolean evalBool(
         org.yaml.snakeyaml.nodes.Node node,
         java.util.Map<String, String> paramValues,

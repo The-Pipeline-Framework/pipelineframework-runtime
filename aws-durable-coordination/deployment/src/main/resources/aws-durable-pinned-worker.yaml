@@ -79,6 +79,9 @@ Rules:
         AssertDescription: Supply DependencyBindingsJson, DependencyBindingsDigest, and at least one of DependencyParameterArnsCsv or DependencyManagedPolicyArnsCsv together, or omit all four
 Conditions:
   IsJava25: !Equals [!Ref WorkerRuntime, java25]
+  IsJavaSnapStartRuntime: !Or
+    - !Equals [!Ref WorkerRuntime, java21]
+    - !Equals [!Ref WorkerRuntime, java25]
   WorkerUsesParameter: !Not [!Equals [!Ref WorkerParameterArn, '']]
   HasAppConfigParameter: !Not [!Equals [!Ref AppConfigParameterArn, '']]
   HasAppSecretsParameter: !Not [!Equals [!Ref AppSecretsParameterArn, '']]
@@ -157,6 +160,10 @@ Resources:
     Properties:
       FunctionName: !Sub '${AWS::StackName}-worker'
       Runtime: !Ref WorkerRuntime
+      SnapStart: !If
+        - IsJavaSnapStartRuntime
+        - ApplyOn: PublishedVersions
+        - !Ref 'AWS::NoValue'
       Architectures: [!Ref WorkerArchitecture]
       Handler: org.pipelineframework.aws.durable.AwsDurableBoundedWorkerStreamHandler::handleRequest
       Role: !GetAtt WorkerRole.Arn
