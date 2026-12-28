@@ -23,11 +23,13 @@ import java.io.InputStream;
 import java.lang.reflect.Method;
 import java.net.URI;
 import java.time.Clock;
+import java.util.Arrays;
 import java.util.List;
 import java.util.Objects;
 import java.util.Optional;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
+import java.util.function.Function;
 import java.util.logging.Level;
 import java.util.logging.Logger;
 import jakarta.annotation.Priority;
@@ -44,6 +46,11 @@ import jakarta.ws.rs.core.UriInfo;
 import jakarta.ws.rs.ext.Provider;
 
 import org.eclipse.microprofile.config.Config;
+import org.pipelineframework.aws.durable.AwsDurablePinnedWorkerConfigSourceFactory;
+import software.amazon.awssdk.http.urlconnection.UrlConnectionHttpClient;
+import software.amazon.awssdk.services.ssm.SsmClient;
+import software.amazon.awssdk.services.ssm.model.GetParameterRequest;
+import software.amazon.awssdk.services.ssm.model.GetParameterResponse;
 
 /**
  * JAX-RS {@link ContainerRequestFilter} enforcing {@code v1-query} HMAC-SHA256 request
@@ -80,6 +87,8 @@ public class AwsReadQueryRequestGuardFilter implements ContainerRequestFilter {
     public static final String GUARD_ENABLED_ENV = "PIPELINE_HOST_READ_QUERY_GUARD_ENABLED";
     public static final String SIGNING_KEY_PROPERTY = "tpf.aws.read-query.signing-key";
     public static final String SIGNING_KEY_ENV = "TPF_AWS_READ_QUERY_SIGNING_KEY";
+    public static final String QUERY_SIGNING_PARAMETER_ARN_ENV = "TPF_AWS_QUERY_SIGNING_PARAMETER_ARN";
+    public static final String QUERY_SIGNING_PARAMETER_VERSION_ENV = "TPF_AWS_QUERY_SIGNING_PARAMETER_VERSION";
     public static final String MAX_CLOCK_SKEW_SECONDS_PROPERTY = "pipeline.host.read-query.max-clock-skew-seconds";
     public static final String MAX_CLOCK_SKEW_SECONDS_ENV = "PIPELINE_HOST_READ_QUERY_MAX_CLOCK_SKEW_SECONDS";
 
@@ -87,10 +96,15 @@ public class AwsReadQueryRequestGuardFilter implements ContainerRequestFilter {
     private static final String CONTENT_TYPE_OPTIONS_HEADER = "X-Content-Type-Options";
     private static final String CONTENT_TYPE_OPTIONS_NOSNIFF = "nosniff";
 
+    private static final Object LAZY_SSM_LOCK = new Object();
+    private static volatile CachedSigningKey cachedSsmKey;
+    private static volatile SsmClient lazySsmClient;
+
     @Inject
     Config config;
 
     private volatile Clock clock = Clock.systemUTC();
+    private volatile Function<GetParameterRequest, GetParameterResponse> ssmParameterLoader;
 
     public AwsReadQueryRequestGuardFilter() {
     }
@@ -98,6 +112,47 @@ public class AwsReadQueryRequestGuardFilter implements ContainerRequestFilter {
     public AwsReadQueryRequestGuardFilter(Config config, Clock clock) {
         this.config = Objects.requireNonNull(config, "config");
         this.clock = Objects.requireNonNull(clock, "clock");
+    }
+
+    AwsReadQueryRequestGuardFilter(
+        Config config,
+        Clock clock,
+        Function<GetParameterRequest, GetParameterResponse> ssmParameterLoader
+    ) {
+        this(config, clock);
+        this.ssmParameterLoader = Objects.requireNonNull(ssmParameterLoader, "ssmParameterLoader");
+    }
+
+    /**
+     * Clears and zeroes any lazily cached SSM query-signing secret bytes and closes any
+     * lazily initialized SSM client so neither secret material nor client sockets/credentials
+     * survive a Lambda SnapStart checkpoint or persist across restore.
+     */
+    public static void clearCachedSecrets() {
+        synchronized (LAZY_SSM_LOCK) {
+            CachedSigningKey existing = cachedSsmKey;
+            cachedSsmKey = null;
+            if (existing != null) {
+                Arrays.fill(existing.secretBytes(), (byte) 0);
+            }
+            SsmClient client = lazySsmClient;
+            lazySsmClient = null;
+            if (client != null) {
+                try {
+                    client.close();
+                } catch (RuntimeException ignored) {
+                    // Best-effort cleanup across checkpoint/restore boundary.
+                }
+            }
+        }
+    }
+
+    static boolean hasCachedSecretForTest() {
+        return cachedSsmKey != null;
+    }
+
+    static boolean hasLazySsmClientForTest() {
+        return lazySsmClient != null;
     }
 
     public void useClock(Clock clock) {
@@ -199,22 +254,26 @@ public class AwsReadQueryRequestGuardFilter implements ContainerRequestFilter {
             return;
         }
 
-        Optional<String> rawSecret = readConfigString(SIGNING_KEY_PROPERTY, SIGNING_KEY_ENV);
-        if (rawSecret.isEmpty()) {
-            LOG.log(Level.WARNING, "Rejecting read-query request because query signing key is not configured");
-            requestContext.abortWith(errorResponse(
-                Response.Status.UNAUTHORIZED, "{\"error\":\"UNAUTHORIZED\"}"));
-            return;
-        }
-
         final byte[] secretBytes;
-        try {
-            secretBytes = ReadQueryRequestSignatureVerifier.validateSecretBytes(rawSecret.get());
-        } catch (IllegalStateException invalidSecret) {
-            LOG.log(Level.WARNING, "Rejecting read-query request because query signing key is invalid");
-            requestContext.abortWith(errorResponse(
-                Response.Status.UNAUTHORIZED, "{\"error\":\"UNAUTHORIZED\"}"));
-            return;
+        Optional<String> rawSecret = readConfigString(SIGNING_KEY_PROPERTY, SIGNING_KEY_ENV);
+        if (rawSecret.isPresent()) {
+            try {
+                secretBytes = ReadQueryRequestSignatureVerifier.validateSecretBytes(rawSecret.get());
+            } catch (IllegalStateException invalidSecret) {
+                LOG.log(Level.WARNING, "Rejecting read-query request because query signing key is invalid");
+                requestContext.abortWith(errorResponse(
+                    Response.Status.UNAUTHORIZED, "{\"error\":\"UNAUTHORIZED\"}"));
+                return;
+            }
+        } else {
+            Optional<byte[]> lazySecret = resolveLazySsmSecretBytes();
+            if (lazySecret.isEmpty()) {
+                LOG.log(Level.WARNING, "Rejecting read-query request because query signing key is not configured");
+                requestContext.abortWith(errorResponse(
+                    Response.Status.UNAUTHORIZED, "{\"error\":\"UNAUTHORIZED\"}"));
+                return;
+            }
+            secretBytes = lazySecret.get();
         }
 
         boolean verified = ReadQueryRequestSignatureVerifier.verify(
@@ -235,6 +294,61 @@ public class AwsReadQueryRequestGuardFilter implements ContainerRequestFilter {
         }
 
         requestContext.setEntityStream(new ByteArrayInputStream(rawBody));
+    }
+
+    private Optional<byte[]> resolveLazySsmSecretBytes() {
+        Optional<String> arn = readConfigString(
+            AwsDurablePinnedWorkerConfigSourceFactory.QUERY_SIGNING_PARAMETER_ARN_PROPERTY,
+            QUERY_SIGNING_PARAMETER_ARN_ENV);
+        Optional<String> version = readConfigString(
+            AwsDurablePinnedWorkerConfigSourceFactory.QUERY_SIGNING_PARAMETER_VERSION_PROPERTY,
+            QUERY_SIGNING_PARAMETER_VERSION_ENV);
+        if (arn.isEmpty() || version.isEmpty()) {
+            return Optional.empty();
+        }
+        String cacheId = arn.get().trim() + ":" + version.get().trim();
+        CachedSigningKey current = cachedSsmKey;
+        if (current != null && cacheId.equals(current.cacheId())) {
+            return Optional.of(current.secretBytes().clone());
+        }
+        synchronized (LAZY_SSM_LOCK) {
+            current = cachedSsmKey;
+            if (current != null && cacheId.equals(current.cacheId())) {
+                return Optional.of(current.secretBytes().clone());
+            }
+            try {
+                var request = AwsDurablePinnedWorkerConfigSourceFactory.parameterRequest(
+                    arn.get().trim(), version.get().trim(), "query-signing", true);
+                Function<GetParameterRequest, GetParameterResponse> loader = ssmParameterLoader;
+                if (loader == null) {
+                    SsmClient client = lazySsmClient;
+                    if (client == null) {
+                        client = SsmClient.builder()
+                            .httpClientBuilder(UrlConnectionHttpClient.builder())
+                            .build();
+                        lazySsmClient = client;
+                    }
+                    loader = client::getParameter;
+                }
+                GetParameterResponse response = loader.apply(request.read());
+                String validated = AwsDurablePinnedWorkerConfigSourceFactory.verifiedQuerySigningParameter(
+                    request, response);
+                byte[] secretBytes = ReadQueryRequestSignatureVerifier.validateSecretBytes(validated);
+                CachedSigningKey previous = cachedSsmKey;
+                cachedSsmKey = new CachedSigningKey(cacheId, secretBytes);
+                if (previous != null) {
+                    Arrays.fill(previous.secretBytes(), (byte) 0);
+                }
+                return Optional.of(secretBytes.clone());
+            } catch (RuntimeException failure) {
+                LOG.log(Level.WARNING, "Rejecting read-query request because pinned query signing key could not be loaded ({0})",
+                    failure.getClass().getSimpleName());
+                return Optional.empty();
+            }
+        }
+    }
+
+    private record CachedSigningKey(String cacheId, byte[] secretBytes) {
     }
 
     static String extractRawPath(UriInfo uriInfo) {

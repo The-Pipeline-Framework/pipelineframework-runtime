@@ -218,6 +218,80 @@ class AwsReadQueryRequestGuardFilterTest {
         }
     }
 
+    @Test
+    void snapStartDeferredSsmResolutionCachesPostRestoreAndClearsOnCheckpoint() {
+        String arn = "arn:aws:ssm:us-east-2:123456789012:parameter/tpf/query-signing/r4/env_prod/v1";
+        String version = "3";
+        var ssmCalls = new java.util.concurrent.atomic.AtomicInteger();
+        var props = Map.of(
+            AwsReadQueryRequestGuardFilter.READ_ONLY_PROPERTY, "true",
+            AwsReadQueryRequestGuardFilter.GUARD_ENABLED_PROPERTY, "true",
+            org.pipelineframework.aws.durable.AwsDurablePinnedWorkerConfigSourceFactory.QUERY_SIGNING_PARAMETER_ARN_PROPERTY, arn,
+            org.pipelineframework.aws.durable.AwsDurablePinnedWorkerConfigSourceFactory.QUERY_SIGNING_PARAMETER_VERSION_PROPERTY, version);
+        SmallRyeConfig config = new SmallRyeConfigBuilder()
+            .withSources(new PropertiesConfigSource(props, "test", 300))
+            .build();
+        AwsReadQueryRequestGuardFilter.clearCachedSecrets();
+        var filter = new AwsReadQueryRequestGuardFilter(config, FIXED_CLOCK, request -> {
+            ssmCalls.incrementAndGet();
+            return software.amazon.awssdk.services.ssm.model.GetParameterResponse.builder()
+                .parameter(software.amazon.awssdk.services.ssm.model.Parameter.builder()
+                    .arn(arn)
+                    .name("/tpf/query-signing/r4/env_prod/v1")
+                    .version(3L)
+                    .type(software.amazon.awssdk.services.ssm.model.ParameterType.SECURE_STRING)
+                    .value(SECRET)
+                    .build())
+                .build();
+        });
+
+        try {
+            // Before first request: zero SSM reads and zero cached secret bytes.
+            assertEquals(0, ssmCalls.get());
+            assertFalse(AwsReadQueryRequestGuardFilter.hasCachedSecretForTest());
+
+            byte[] body = "{\"q\":\"ok\"}".getBytes(StandardCharsets.UTF_8);
+            String ts = Long.toString(FIXED_NOW.getEpochSecond());
+            var headers = signedHeaders(SECRET, "POST", "/app/queries/search-items", "search-items", ts, body);
+
+            // First post-restore verified call resolves SSM once and caches it.
+            var ctx1 = mockRequest("POST", "/app/queries/search-items", headers, body);
+            filter.filter(ctx1);
+            verify(ctx1, never()).abortWith(any());
+            assertEquals(1, ssmCalls.get());
+            assertTrue(AwsReadQueryRequestGuardFilter.hasCachedSecretForTest());
+
+            // Second warm call reuses cached secret without calling SSM again.
+            var ctx2 = mockRequest("POST", "/app/queries/search-items", headers, body);
+            filter.filter(ctx2);
+            verify(ctx2, never()).abortWith(any());
+            assertEquals(1, ssmCalls.get());
+
+            // Checkpoint / restore clears cached bytes and forces a fresh lazy SSM load.
+            AwsReadQueryRequestGuardFilter.clearCachedSecrets();
+            assertFalse(AwsReadQueryRequestGuardFilter.hasCachedSecretForTest());
+            assertFalse(AwsReadQueryRequestGuardFilter.hasLazySsmClientForTest());
+
+            var ctx3 = mockRequest("POST", "/app/queries/search-items", headers, body);
+            filter.filter(ctx3);
+            verify(ctx3, never()).abortWith(any());
+            assertEquals(2, ssmCalls.get());
+
+            // Failing SSM loader fails closed 401 with Cache-Control: no-store.
+            AwsReadQueryRequestGuardFilter.clearCachedSecrets();
+            var failingFilter = new AwsReadQueryRequestGuardFilter(config, FIXED_CLOCK, request -> {
+                throw new IllegalStateException("ssm unavailable");
+            });
+            var ctx4 = mockRequest("POST", "/app/queries/search-items", headers, body);
+            failingFilter.filter(ctx4);
+            Response aborted = captureAbort(ctx4);
+            assertEquals(401, aborted.getStatus());
+            assertEquals("no-store", aborted.getHeaderString(HttpHeaders.CACHE_CONTROL));
+        } finally {
+            AwsReadQueryRequestGuardFilter.clearCachedSecrets();
+        }
+    }
+
     private static AwsReadQueryRequestGuardFilter activeFilter(String secret) {
         return filterWith(Map.of(
             AwsReadQueryRequestGuardFilter.READ_ONLY_PROPERTY, "true",

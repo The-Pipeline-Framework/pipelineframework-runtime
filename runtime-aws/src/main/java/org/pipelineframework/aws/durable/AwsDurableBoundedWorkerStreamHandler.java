@@ -4,6 +4,7 @@ import java.io.IOException;
 import java.io.InputStream;
 import java.io.OutputStream;
 import java.io.PrintStream;
+import java.lang.reflect.Proxy;
 import java.nio.charset.StandardCharsets;
 import java.util.Objects;
 import java.util.concurrent.atomic.AtomicBoolean;
@@ -12,6 +13,7 @@ import java.util.concurrent.atomic.AtomicReference;
 import java.util.logging.Filter;
 import java.util.logging.Formatter;
 import java.util.logging.Handler;
+import java.util.logging.Level;
 import java.util.logging.LogManager;
 import java.util.logging.LogRecord;
 import java.util.logging.Logger;
@@ -55,6 +57,17 @@ public final class AwsDurableBoundedWorkerStreamHandler {
 
     public static final String QUARKUS_STREAM_HANDLER_CLASS =
         "io.quarkus.amazon.lambda.runtime.QuarkusStreamHandler";
+    public static final String READ_ONLY_HOST_PROPERTY = "pipeline.host.read-only";
+    public static final String READ_ONLY_HOST_ENV = "PIPELINE_HOST_READ_ONLY";
+    private static final String QUARKUS_RUNTIME_CLASS = "io.quarkus.runtime.Quarkus";
+    private static final String NETTY_SSL_CONTEXT_BUILDER_CLASS = "io.netty.handler.ssl.SslContextBuilder";
+    private static final String READ_QUERY_GUARD_FILTER_CLASS =
+        "org.pipelineframework.runtime.aws.query.AwsReadQueryRequestGuardFilter";
+    private static final String CRAC_CORE_CLASS = "org.crac.Core";
+    private static final String CRAC_RESOURCE_CLASS = "org.crac.Resource";
+    private static final Logger HANDLER_LOG = Logger.getLogger(AwsDurableBoundedWorkerStreamHandler.class.getName());
+    private static final AtomicBoolean READ_ONLY_PRIMED = new AtomicBoolean(false);
+    private static final AtomicBoolean CRAC_REGISTERED = new AtomicBoolean(false);
 
     public AwsDurableBoundedWorkerStreamHandler() {
         this(resolveMaxLogBytesFromEnv());
@@ -68,13 +81,149 @@ public final class AwsDurableBoundedWorkerStreamHandler {
         if (maxLogBytesPerInvoke > 0L) {
             ensureGlobalInterceptionInstalled();
         }
+        final RequestStreamHandler handler;
         try {
             Class<?> handlerClass = Class.forName(QUARKUS_STREAM_HANDLER_CLASS);
-            return (RequestStreamHandler) handlerClass.getDeclaredConstructor().newInstance();
+            handler = (RequestStreamHandler) handlerClass.getDeclaredConstructor().newInstance();
         } catch (ReflectiveOperationException failure) {
             throw new IllegalStateException(
                 "Unable to instantiate " + QUARKUS_STREAM_HANDLER_CLASS + " on worker classpath", failure);
         }
+        if (isReadOnlyHost()) {
+            primeReadOnlyHostForSnapStart();
+            registerCracResourceIfAvailable();
+        }
+        return handler;
+    }
+
+    static boolean isReadOnlyHost() {
+        String prop = System.getProperty(READ_ONLY_HOST_PROPERTY);
+        if (prop != null && !prop.isBlank()) {
+            return Boolean.parseBoolean(prop.trim());
+        }
+        String env = System.getenv(READ_ONLY_HOST_ENV);
+        return env != null && Boolean.parseBoolean(env.trim());
+    }
+
+    /**
+     * Primes Quarkus startup (CDI, Vert.x event loop, JAX-RS router, Jackson mappers, and
+     * {@code AwsReadQueryRequestGuardFilter} wiring) plus Netty/JDK TLS {@code SslContext}
+     * classes during Lambda INIT / before SnapStart checkpoint so the first post-restore
+     * request avoids the ~2.3s deferred {@code Quarkus.manualStart()} penalty.
+     *
+     * <p>Clears any cached SSM query-signing secret bytes before returning so no secrets or
+     * live client sockets enter the snapshot. Safe to invoke repeatedly.
+     */
+    static void primeReadOnlyHostForSnapStart() {
+        if (READ_ONLY_PRIMED.compareAndSet(false, true)) {
+            startQuarkusIfPresent();
+            primeNettySslContextIfPresent();
+        }
+        clearCachedQuerySigningSecretsIfPresent();
+    }
+
+    static void primeReadOnlyHostForSnapStart(
+        AtomicBoolean primedFlag,
+        Runnable quarkusStarter,
+        Runnable sslPrimer,
+        Runnable secretClearer
+    ) {
+        if (primedFlag.compareAndSet(false, true)) {
+            quarkusStarter.run();
+            sslPrimer.run();
+        }
+        secretClearer.run();
+    }
+
+    static void resetPrimingFlagForTest() {
+        READ_ONLY_PRIMED.set(false);
+    }
+
+    private static void startQuarkusIfPresent() {
+        try {
+            Class<?> quarkusClass = Class.forName(QUARKUS_RUNTIME_CLASS);
+            quarkusClass.getMethod("manualStart").invoke(null);
+        } catch (ClassNotFoundException | NoSuchMethodException ignored) {
+            // Non-Quarkus test classpath.
+        } catch (ReflectiveOperationException failure) {
+            throw new IllegalStateException(
+                "Failed to prime Quarkus.manualStart() for read-only SnapStart host", failure);
+        }
+    }
+
+    private static void primeNettySslContextIfPresent() {
+        try {
+            Class<?> builderClass = Class.forName(NETTY_SSL_CONTEXT_BUILDER_CLASS);
+            Object builder = builderClass.getMethod("forClient").invoke(null);
+            builderClass.getMethod("build").invoke(builder);
+        } catch (ClassNotFoundException | NoSuchMethodException | NoClassDefFoundError ignored) {
+            // Netty TLS classes are optional on minimal test classpaths.
+        } catch (ReflectiveOperationException failure) {
+            HANDLER_LOG.log(Level.WARNING, "Netty SslContext SnapStart priming skipped", failure);
+        }
+    }
+
+    private static void clearCachedQuerySigningSecretsIfPresent() {
+        try {
+            Class<?> filterClass = Class.forName(READ_QUERY_GUARD_FILTER_CLASS);
+            filterClass.getMethod("clearCachedSecrets").invoke(null);
+        } catch (ClassNotFoundException | NoSuchMethodException | NoClassDefFoundError ignored) {
+            // Filter not on classpath.
+        } catch (ReflectiveOperationException failure) {
+            HANDLER_LOG.log(Level.WARNING, "Unable to clear cached query-signing secrets across checkpoint", failure);
+        }
+    }
+
+    private static void registerCracResourceIfAvailable() {
+        if (!CRAC_REGISTERED.compareAndSet(false, true)) {
+            return;
+        }
+        try {
+            Class<?> cracCoreClass = Class.forName(CRAC_CORE_CLASS);
+            Class<?> cracResourceClass = Class.forName(CRAC_RESOURCE_CLASS);
+            Object resource = createCracResourceProxy(
+                cracResourceClass,
+                AwsDurableBoundedWorkerStreamHandler::primeReadOnlyHostForSnapStart,
+                AwsDurableBoundedWorkerStreamHandler::clearCachedQuerySigningSecretsIfPresent);
+            Object globalContext = cracCoreClass.getMethod("getGlobalContext").invoke(null);
+            globalContext.getClass().getMethod("register", cracResourceClass).invoke(globalContext, resource);
+        } catch (ClassNotFoundException | NoSuchMethodException | NoClassDefFoundError ignored) {
+            CRAC_REGISTERED.set(false);
+        } catch (ReflectiveOperationException failure) {
+            CRAC_REGISTERED.set(false);
+            HANDLER_LOG.log(Level.WARNING, "Unable to register SnapStart CRaC lifecycle resource", failure);
+        }
+    }
+
+    static Object createCracResourceProxy(
+        Class<?> cracResourceClass,
+        Runnable beforeCheckpointAction,
+        Runnable afterRestoreAction
+    ) {
+        return Proxy.newProxyInstance(
+            cracResourceClass.getClassLoader(),
+            new Class<?>[] { cracResourceClass },
+            (proxy, method, args) -> {
+                String name = method.getName();
+                if ("beforeCheckpoint".equals(name)) {
+                    beforeCheckpointAction.run();
+                    return null;
+                }
+                if ("afterRestore".equals(name)) {
+                    afterRestoreAction.run();
+                    return null;
+                }
+                if ("toString".equals(name)) {
+                    return "AwsDurableReadOnlySnapStartResource";
+                }
+                if ("hashCode".equals(name)) {
+                    return System.identityHashCode(proxy);
+                }
+                if ("equals".equals(name)) {
+                    return proxy == args[0];
+                }
+                return null;
+            });
     }
 
     AwsDurableBoundedWorkerStreamHandler(

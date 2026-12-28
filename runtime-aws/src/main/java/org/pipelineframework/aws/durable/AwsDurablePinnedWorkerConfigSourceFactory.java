@@ -51,6 +51,8 @@ public final class AwsDurablePinnedWorkerConfigSourceFactory implements ConfigSo
     public static final String QUERY_SIGNING_PARAMETER_ARN_PROPERTY = "tpf.aws.query-signing.parameter-arn";
     public static final String QUERY_SIGNING_PARAMETER_VERSION_PROPERTY = "tpf.aws.query-signing.parameter-version";
     public static final String READ_QUERY_SIGNING_KEY_PROPERTY = "tpf.aws.read-query.signing-key";
+    public static final String SNAPSTART_INIT_TYPE_ENV = "AWS_LAMBDA_INITIALIZATION_TYPE";
+    public static final String SNAPSTART_INIT_TYPE_VALUE = "snap-start";
     static final String DEPENDENCY_BINDINGS_JSON_PROPERTY = "tpf.dependency.bindings.json";
     static final String DEPENDENCY_BINDINGS_DIGEST_PROPERTY = "tpf.dependency.bindings.digest";
     static final String DEPENDENCY_PREFIX = "tpf.dependency.";
@@ -233,9 +235,17 @@ public final class AwsDurablePinnedWorkerConfigSourceFactory implements ConfigSo
         defaults.put(ORCHESTRATOR + "process-loops-disabled", "true");
         defaults.put(ORCHESTRATOR + "worker.rest.server-enabled", "false");
         if (querySigningParameter != null) {
-            String querySigningKey = resolveQuerySigningParameter(querySigningParameter);
-            defaults.put(READ_QUERY_SIGNING_KEY_PROPERTY, escapeConfigExpression(querySigningKey));
             defaults.put(READ_QUERY_GUARD_ENABLED_PROPERTY, "true");
+            if (isSnapStartInit(context)) {
+                // Under AWS Lambda SnapStart, never bake SSM query-signing secret bytes into the
+                // snapshot heap. Expose only the validated (arn, version) coordinates so
+                // AwsReadQueryRequestGuardFilter resolves the SECURE_STRING lazily post-restore.
+                defaults.put(QUERY_SIGNING_PARAMETER_ARN_PROPERTY, querySigningParameter.arn());
+                defaults.put(QUERY_SIGNING_PARAMETER_VERSION_PROPERTY, Long.toString(querySigningParameter.version()));
+            } else {
+                String querySigningKey = resolveQuerySigningParameter(querySigningParameter);
+                defaults.put(READ_QUERY_SIGNING_KEY_PROPERTY, escapeConfigExpression(querySigningKey));
+            }
         }
         if (value(context, PREFIX + "pinned-rest-worker").filter(v -> !v.isBlank()).isPresent()
             || appConfigParameter != null
@@ -1569,6 +1579,14 @@ public final class AwsDurablePinnedWorkerConfigSourceFactory implements ConfigSo
     static PinnedParameter parameterRequest(ConfigSourceContext context, String purpose) {
         return parameterRequest(required(context, PREFIX + purpose + "-parameter-arn"),
             required(context, PREFIX + purpose + "-parameter-version"), purpose, true);
+    }
+
+    static boolean isSnapStartInit(ConfigSourceContext context) {
+        return value(context, SNAPSTART_INIT_TYPE_ENV)
+            .or(() -> Optional.ofNullable(System.getenv(SNAPSTART_INIT_TYPE_ENV)))
+            .map(String::trim)
+            .filter(v -> SNAPSTART_INIT_TYPE_VALUE.equalsIgnoreCase(v))
+            .isPresent();
     }
 
     private PinnedParameter optionalQuerySigningParameter(ConfigSourceContext context) {
