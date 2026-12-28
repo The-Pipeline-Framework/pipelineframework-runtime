@@ -292,6 +292,15 @@ class AwsReadQueryRequestGuardFilterTest {
         }
     }
 
+    @Test
+    void defaultLazySsmClientConfiguresBoundedApiTimeouts() {
+        try (var client = AwsReadQueryRequestGuardFilter.buildDefaultSsmClient()) {
+            var override = client.serviceClientConfiguration().overrideConfiguration();
+            assertEquals(java.util.Optional.of(java.time.Duration.ofSeconds(15)), override.apiCallTimeout());
+            assertEquals(java.util.Optional.of(java.time.Duration.ofSeconds(5)), override.apiCallAttemptTimeout());
+        }
+    }
+
     private static AwsReadQueryRequestGuardFilter activeFilter(String secret) {
         return filterWith(Map.of(
             AwsReadQueryRequestGuardFilter.READ_ONLY_PROPERTY, "true",

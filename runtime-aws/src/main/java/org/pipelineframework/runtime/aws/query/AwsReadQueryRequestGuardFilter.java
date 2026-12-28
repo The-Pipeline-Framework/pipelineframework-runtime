@@ -23,6 +23,7 @@ import java.io.InputStream;
 import java.lang.reflect.Method;
 import java.net.URI;
 import java.time.Clock;
+import java.time.Duration;
 import java.util.Arrays;
 import java.util.List;
 import java.util.Objects;
@@ -323,9 +324,7 @@ public class AwsReadQueryRequestGuardFilter implements ContainerRequestFilter {
                 if (loader == null) {
                     SsmClient client = lazySsmClient;
                     if (client == null) {
-                        client = SsmClient.builder()
-                            .httpClientBuilder(UrlConnectionHttpClient.builder())
-                            .build();
+                        client = buildDefaultSsmClient();
                         lazySsmClient = client;
                     }
                     loader = client::getParameter;
@@ -346,6 +345,15 @@ public class AwsReadQueryRequestGuardFilter implements ContainerRequestFilter {
                 return Optional.empty();
             }
         }
+    }
+
+    static SsmClient buildDefaultSsmClient() {
+        return SsmClient.builder()
+            .httpClientBuilder(UrlConnectionHttpClient.builder())
+            .overrideConfiguration(cfg -> cfg
+                .apiCallTimeout(Duration.ofSeconds(15))
+                .apiCallAttemptTimeout(Duration.ofSeconds(5)))
+            .build();
     }
 
     private record CachedSigningKey(String cacheId, byte[] secretBytes) {
