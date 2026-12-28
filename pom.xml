@@ -85,7 +85,8 @@
         <skipUnitTests>false</skipUnitTests>
         <argLine />
         <surefireArgLine />
-        <jacoco.version>0.8.12</jacoco.version>
+        <lombok.version>1.18.48</lombok.version>
+        <jacoco.version>0.8.14</jacoco.version>
     </properties>
 
     <modules>
@@ -156,12 +157,11 @@
                         <source>21</source>
                         <target>21</target>
                         <release>21</release>
-                        <enablePreview>true</enablePreview>
                         <annotationProcessorPaths>
                             <path>
                                 <groupId>org.projectlombok</groupId>
                                 <artifactId>lombok</artifactId>
-                                <version>1.18.36</version>
+                                <version>${lombok.version}</version>
                             </path>
                             <path>
                                 <groupId>org.mapstruct</groupId>
@@ -181,7 +181,6 @@
                     <artifactId>quarkus-maven-plugin</artifactId>
                     <version>${quarkus.platform.version}</version>
                     <extensions>true</extensions>
-                    <configuration><jvmArgs>--enable-preview</jvmArgs></configuration>
                     <executions>
                         <execution>
                             <goals>
@@ -217,7 +216,7 @@
                         <systemPropertyVariables>
                             <java.util.logging.manager>org.jboss.logmanager.LogManager</java.util.logging.manager>
                         </systemPropertyVariables>
-                        <argLine>@{argLine} ${surefireArgLine} -javaagent:${settings.localRepository}/org/mockito/mockito-core/${mockito.version}/mockito-core-${mockito.version}.jar --enable-preview -XX:+EnableDynamicAgentLoading</argLine>
+                        <argLine>@{argLine} ${surefireArgLine} -javaagent:${settings.localRepository}/org/mockito/mockito-core/${mockito.version}/mockito-core-${mockito.version}.jar -XX:+EnableDynamicAgentLoading</argLine>
                     </configuration>
                 </plugin>
                 <plugin>

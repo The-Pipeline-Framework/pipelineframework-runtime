@@ -203,7 +203,8 @@ class PipelineStepProcessorTest {
         PipelineStepProcessor localProcessor = new PipelineStepProcessor();
         localProcessor.init(processingEnv);
 
-        assertEquals(SourceVersion.RELEASE_21, localProcessor.getSupportedSourceVersion());
+        assertEquals(SourceVersion.latestSupported(), localProcessor.getSupportedSourceVersion());
+        assertTrue(localProcessor.getSupportedSourceVersion().compareTo(SourceVersion.RELEASE_21) >= 0);
     }
 
     @Test

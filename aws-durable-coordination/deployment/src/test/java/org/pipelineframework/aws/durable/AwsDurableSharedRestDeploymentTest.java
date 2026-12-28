@@ -107,7 +107,7 @@ class AwsDurableSharedRestDeploymentTest {
         assertEquals(65536, params.required("MaxTransitionPayloadBytes").required("Default").asInt());
         assertEquals("SYNC_REST", params.required("WorkerDispatchMode").required("Default").asText());
         assertEquals("arm64", params.required("LambdaArchitecture").required("Default").asText());
-        assertEquals("java21", params.required("LambdaRuntime").required("Default").asText());
+        assertEquals("java25", params.required("LambdaRuntime").required("Default").asText());
         assertTrue(params.has("TenantUsageTable"));
 
         try (var input = getClass().getResourceAsStream("/aws-durable-shared-rest.yaml")) {

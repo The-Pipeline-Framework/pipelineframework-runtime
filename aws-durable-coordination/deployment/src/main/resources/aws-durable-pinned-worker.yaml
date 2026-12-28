@@ -27,7 +27,7 @@ Parameters:
   DependencyBindingsDigest: {Type: String, Default: ''}
   DependencyParameterArnsCsv: {Type: String, Default: ''}
   DependencyManagedPolicyArnsCsv: {Type: String, Default: ''}
-  WorkerRuntime: {Type: String, Default: java21, AllowedValues: [java21, java25]}
+  WorkerRuntime: {Type: String, Default: java25, AllowedValues: [java21, java25]}
   WorkerArchitecture: {Type: String, Default: arm64, AllowedValues: [arm64, x86_64]}
   WorkerMemorySize: {Type: Number, Default: 1024, MinValue: 128, MaxValue: 10240}
   WorkerTimeoutSeconds: {Type: Number, Default: 300, MinValue: 5, MaxValue: 900}
