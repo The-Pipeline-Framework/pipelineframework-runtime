@@ -384,6 +384,13 @@ class AwsReadQueryRequestGuardFilterTest {
             assertFalse(coldMessage.contains(arn));
             assertFalse(coldMessage.contains(headers.getFirst(ReadQueryRequestSignatureVerifier.SIGNATURE_HEADER)));
 
+            // Verify numeric fields are pre-formatted as ungrouped strings (no locale commas at >= 1,000 ms).
+            for (int i = 2; i <= 7; i++) {
+                assertTrue(coldRecord.getParameters()[i] instanceof String,
+                    "Timing parameter index " + i + " must be a String to avoid MessageFormat grouping commas");
+                assertFalse(((String) coldRecord.getParameters()[i]).contains(","));
+            }
+
             // Warm request logs only at FINE.
             var ctx2 = mockRequest("POST", "/app/queries/search-items", headers, body);
             filter.filter(ctx2);

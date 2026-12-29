@@ -261,12 +261,12 @@ public class AwsReadQueryRequestGuardFilter implements ContainerRequestFilter, C
                 new Object[] {
                     timing.firstAfterReset(),
                     timing.coldSsm(),
-                    ssmClientInitMs,
-                    ssmGetParameterMs,
-                    guardMs,
-                    handlerMs,
-                    totalMs,
-                    status
+                    Long.toString(ssmClientInitMs),
+                    Long.toString(ssmGetParameterMs),
+                    Long.toString(guardMs),
+                    Long.toString(handlerMs),
+                    Long.toString(totalMs),
+                    Integer.toString(status)
                 });
         }
     }
@@ -390,8 +390,12 @@ public class AwsReadQueryRequestGuardFilter implements ContainerRequestFilter, C
                     loader = client::getParameter;
                 }
                 long fetchStart = System.nanoTime();
-                GetParameterResponse response = loader.apply(request.read());
-                getParameterNanos = System.nanoTime() - fetchStart;
+                final GetParameterResponse response;
+                try {
+                    response = loader.apply(request.read());
+                } finally {
+                    getParameterNanos = System.nanoTime() - fetchStart;
+                }
                 String validated = AwsDurablePinnedWorkerConfigSourceFactory.verifiedQuerySigningParameter(
                     request, response);
                 byte[] secretBytes = ReadQueryRequestSignatureVerifier.validateSecretBytes(validated);
