@@ -30,6 +30,7 @@ import java.util.Objects;
 import java.util.Optional;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
+import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.function.Function;
 import java.util.logging.Level;
 import java.util.logging.Logger;
@@ -39,6 +40,8 @@ import jakarta.inject.Inject;
 import jakarta.ws.rs.Priorities;
 import jakarta.ws.rs.container.ContainerRequestContext;
 import jakarta.ws.rs.container.ContainerRequestFilter;
+import jakarta.ws.rs.container.ContainerResponseContext;
+import jakarta.ws.rs.container.ContainerResponseFilter;
 import jakarta.ws.rs.container.PreMatching;
 import jakarta.ws.rs.core.HttpHeaders;
 import jakarta.ws.rs.core.MediaType;
@@ -79,8 +82,9 @@ import software.amazon.awssdk.services.ssm.model.GetParameterResponse;
 @PreMatching
 @Priority(Priorities.AUTHENTICATION)
 @ApplicationScoped
-public class AwsReadQueryRequestGuardFilter implements ContainerRequestFilter {
+public class AwsReadQueryRequestGuardFilter implements ContainerRequestFilter, ContainerResponseFilter {
     private static final Logger LOG = Logger.getLogger(AwsReadQueryRequestGuardFilter.class.getName());
+    static final String GUARD_TIMING_PROPERTY = AwsReadQueryRequestGuardFilter.class.getName() + ".timing";
 
     public static final String READ_ONLY_PROPERTY = "pipeline.host.read-only";
     public static final String READ_ONLY_ENV = "PIPELINE_HOST_READ_ONLY";
@@ -98,6 +102,7 @@ public class AwsReadQueryRequestGuardFilter implements ContainerRequestFilter {
     private static final String CONTENT_TYPE_OPTIONS_NOSNIFF = "nosniff";
 
     private static final Object LAZY_SSM_LOCK = new Object();
+    private static final AtomicBoolean FIRST_REQUEST_AFTER_RESET = new AtomicBoolean(true);
     private static volatile CachedSigningKey cachedSsmKey;
     private static volatile SsmClient lazySsmClient;
 
@@ -145,6 +150,7 @@ public class AwsReadQueryRequestGuardFilter implements ContainerRequestFilter {
                     // Best-effort cleanup across checkpoint/restore boundary.
                 }
             }
+            FIRST_REQUEST_AFTER_RESET.set(true);
         }
     }
 
@@ -181,10 +187,13 @@ public class AwsReadQueryRequestGuardFilter implements ContainerRequestFilter {
         if (!isActive()) {
             return;
         }
+        long requestStartNanos = System.nanoTime();
+        boolean firstAfterReset = FIRST_REQUEST_AFTER_RESET.compareAndSet(true, false);
 
         // Fast non-blocking gates (safe on event-loop thread, zero body read).
         String rawPath = extractRawPath(requestContext.getUriInfo());
         if (!ReadQueryRequestSignatureVerifier.isReadQueryPath(rawPath)) {
+            recordTiming(requestContext, requestStartNanos, System.nanoTime(), firstAfterReset, false, 0L, 0L);
             requestContext.abortWith(errorResponse(
                 Response.Status.NOT_FOUND, "{\"error\":\"NOT_FOUND\"}"));
             return;
@@ -192,6 +201,7 @@ public class AwsReadQueryRequestGuardFilter implements ContainerRequestFilter {
 
         Long declaredLength = parseDeclaredContentLength(requestContext);
         if (declaredLength != null && declaredLength > ReadQueryRequestSignatureVerifier.MAX_REQUEST_BODY_BYTES) {
+            recordTiming(requestContext, requestStartNanos, System.nanoTime(), firstAfterReset, false, 0L, 0L);
             requestContext.abortWith(errorResponse(
                 Response.Status.REQUEST_ENTITY_TOO_LARGE, "{\"error\":\"PAYLOAD_TOO_LARGE\"}"));
             return;
@@ -213,6 +223,7 @@ public class AwsReadQueryRequestGuardFilter implements ContainerRequestFilter {
             || !ReadQueryRequestSignatureVerifier.isTimestampWithinSkew(
                 timestamp, nowEpochSeconds, maxClockSkewSeconds)
             || !ReadQueryRequestSignatureVerifier.hasValidSignatureFormat(signature)) {
+            recordTiming(requestContext, requestStartNanos, System.nanoTime(), firstAfterReset, false, 0L, 0L);
             requestContext.abortWith(errorResponse(
                 Response.Status.UNAUTHORIZED, "{\"error\":\"UNAUTHORIZED\"}"));
             return;
@@ -220,13 +231,44 @@ public class AwsReadQueryRequestGuardFilter implements ContainerRequestFilter {
 
         Runnable verifyBodyAndMac = () -> verifyBodyAndSignature(
             requestContext, method, rawPath, queryId, platformId, timestamp, signature,
-            nowEpochSeconds, maxClockSkewSeconds);
+            nowEpochSeconds, maxClockSkewSeconds, requestStartNanos, firstAfterReset);
 
         if (ReactiveOffload.shouldOffload(requestContext)) {
             ReactiveOffload.offload(requestContext, verifyBodyAndMac);
             return;
         }
         verifyBodyAndMac.run();
+    }
+
+    @Override
+    public void filter(ContainerRequestContext requestContext, ContainerResponseContext responseContext) {
+        Object raw = requestContext.getProperty(GUARD_TIMING_PROPERTY);
+        if (!(raw instanceof GuardTiming timing)) {
+            return;
+        }
+        long responseNanos = System.nanoTime();
+        long guardMs = nanosToMillis(timing.guardEndNanos() - timing.requestStartNanos());
+        long handlerMs = nanosToMillis(responseNanos - timing.guardEndNanos());
+        long totalMs = nanosToMillis(responseNanos - timing.requestStartNanos());
+        long ssmClientInitMs = nanosToMillis(timing.ssmClientInitNanos());
+        long ssmGetParameterMs = nanosToMillis(timing.ssmGetParameterNanos());
+        int status = responseContext == null ? -1 : responseContext.getStatus();
+        Level level = (timing.coldSsm() || timing.firstAfterReset()) ? Level.INFO : Level.FINE;
+        if (LOG.isLoggable(level)) {
+            LOG.log(level,
+                "Read-query guard timing: firstAfterReset={0} coldSsm={1} ssmClientInitMs={2} "
+                    + "ssmGetParameterMs={3} guardMs={4} handlerMs={5} totalMs={6} status={7}",
+                new Object[] {
+                    timing.firstAfterReset(),
+                    timing.coldSsm(),
+                    ssmClientInitMs,
+                    ssmGetParameterMs,
+                    guardMs,
+                    handlerMs,
+                    totalMs,
+                    status
+                });
+        }
     }
 
     private void verifyBodyAndSignature(
@@ -238,66 +280,80 @@ public class AwsReadQueryRequestGuardFilter implements ContainerRequestFilter {
         String timestamp,
         String signature,
         long nowEpochSeconds,
-        long maxClockSkewSeconds) {
-        final byte[] rawBody;
+        long maxClockSkewSeconds,
+        long requestStartNanos,
+        boolean firstAfterReset) {
+        boolean coldSsm = false;
+        long ssmClientInitNanos = 0L;
+        long ssmGetParameterNanos = 0L;
         try {
-            rawBody = readBoundedBody(
-                requestContext.getEntityStream(), ReadQueryRequestSignatureVerifier.MAX_REQUEST_BODY_BYTES);
-        } catch (BodyTooLargeException tooLarge) {
-            requestContext.abortWith(errorResponse(
-                Response.Status.REQUEST_ENTITY_TOO_LARGE, "{\"error\":\"PAYLOAD_TOO_LARGE\"}"));
-            return;
-        } catch (IOException readFailure) {
-            LOG.log(Level.WARNING, "Failed reading read-query request body ({0})",
-                readFailure.getClass().getSimpleName());
-            requestContext.abortWith(errorResponse(
-                Response.Status.UNAUTHORIZED, "{\"error\":\"UNAUTHORIZED\"}"));
-            return;
-        }
-
-        final byte[] secretBytes;
-        Optional<String> rawSecret = readConfigString(SIGNING_KEY_PROPERTY, SIGNING_KEY_ENV);
-        if (rawSecret.isPresent()) {
+            final byte[] rawBody;
             try {
-                secretBytes = ReadQueryRequestSignatureVerifier.validateSecretBytes(rawSecret.get());
-            } catch (IllegalStateException invalidSecret) {
-                LOG.log(Level.WARNING, "Rejecting read-query request because query signing key is invalid");
+                rawBody = readBoundedBody(
+                    requestContext.getEntityStream(), ReadQueryRequestSignatureVerifier.MAX_REQUEST_BODY_BYTES);
+            } catch (BodyTooLargeException tooLarge) {
+                requestContext.abortWith(errorResponse(
+                    Response.Status.REQUEST_ENTITY_TOO_LARGE, "{\"error\":\"PAYLOAD_TOO_LARGE\"}"));
+                return;
+            } catch (IOException readFailure) {
+                LOG.log(Level.WARNING, "Failed reading read-query request body ({0})",
+                    readFailure.getClass().getSimpleName());
                 requestContext.abortWith(errorResponse(
                     Response.Status.UNAUTHORIZED, "{\"error\":\"UNAUTHORIZED\"}"));
                 return;
             }
-        } else {
-            Optional<byte[]> lazySecret = resolveLazySsmSecretBytes();
-            if (lazySecret.isEmpty()) {
-                LOG.log(Level.WARNING, "Rejecting read-query request because query signing key is not configured");
+
+            final byte[] secretBytes;
+            Optional<String> rawSecret = readConfigString(SIGNING_KEY_PROPERTY, SIGNING_KEY_ENV);
+            if (rawSecret.isPresent()) {
+                try {
+                    secretBytes = ReadQueryRequestSignatureVerifier.validateSecretBytes(rawSecret.get());
+                } catch (IllegalStateException invalidSecret) {
+                    LOG.log(Level.WARNING, "Rejecting read-query request because query signing key is invalid");
+                    requestContext.abortWith(errorResponse(
+                        Response.Status.UNAUTHORIZED, "{\"error\":\"UNAUTHORIZED\"}"));
+                    return;
+                }
+            } else {
+                SsmResolutionResult resolution = resolveLazySsmSecretBytes();
+                coldSsm = resolution.coldSsm();
+                ssmClientInitNanos = resolution.ssmClientInitNanos();
+                ssmGetParameterNanos = resolution.ssmGetParameterNanos();
+                if (resolution.secretBytes().isEmpty()) {
+                    LOG.log(Level.WARNING, "Rejecting read-query request because query signing key is not configured");
+                    requestContext.abortWith(errorResponse(
+                        Response.Status.UNAUTHORIZED, "{\"error\":\"UNAUTHORIZED\"}"));
+                    return;
+                }
+                secretBytes = resolution.secretBytes().get();
+            }
+
+            boolean verified = ReadQueryRequestSignatureVerifier.verify(
+                secretBytes,
+                method,
+                rawPath,
+                queryId,
+                platformId,
+                timestamp,
+                signature,
+                rawBody,
+                nowEpochSeconds,
+                maxClockSkewSeconds);
+            if (!verified) {
                 requestContext.abortWith(errorResponse(
                     Response.Status.UNAUTHORIZED, "{\"error\":\"UNAUTHORIZED\"}"));
                 return;
             }
-            secretBytes = lazySecret.get();
-        }
 
-        boolean verified = ReadQueryRequestSignatureVerifier.verify(
-            secretBytes,
-            method,
-            rawPath,
-            queryId,
-            platformId,
-            timestamp,
-            signature,
-            rawBody,
-            nowEpochSeconds,
-            maxClockSkewSeconds);
-        if (!verified) {
-            requestContext.abortWith(errorResponse(
-                Response.Status.UNAUTHORIZED, "{\"error\":\"UNAUTHORIZED\"}"));
-            return;
+            requestContext.setEntityStream(new ByteArrayInputStream(rawBody));
+        } finally {
+            recordTiming(
+                requestContext, requestStartNanos, System.nanoTime(), firstAfterReset,
+                coldSsm, ssmClientInitNanos, ssmGetParameterNanos);
         }
-
-        requestContext.setEntityStream(new ByteArrayInputStream(rawBody));
     }
 
-    private Optional<byte[]> resolveLazySsmSecretBytes() {
+    private SsmResolutionResult resolveLazySsmSecretBytes() {
         Optional<String> arn = readConfigString(
             AwsDurablePinnedWorkerConfigSourceFactory.QUERY_SIGNING_PARAMETER_ARN_PROPERTY,
             QUERY_SIGNING_PARAMETER_ARN_ENV);
@@ -305,18 +361,20 @@ public class AwsReadQueryRequestGuardFilter implements ContainerRequestFilter {
             AwsDurablePinnedWorkerConfigSourceFactory.QUERY_SIGNING_PARAMETER_VERSION_PROPERTY,
             QUERY_SIGNING_PARAMETER_VERSION_ENV);
         if (arn.isEmpty() || version.isEmpty()) {
-            return Optional.empty();
+            return new SsmResolutionResult(Optional.empty(), false, 0L, 0L);
         }
         String cacheId = arn.get().trim() + ":" + version.get().trim();
         CachedSigningKey current = cachedSsmKey;
         if (current != null && cacheId.equals(current.cacheId())) {
-            return Optional.of(current.secretBytes().clone());
+            return new SsmResolutionResult(Optional.of(current.secretBytes().clone()), false, 0L, 0L);
         }
         synchronized (LAZY_SSM_LOCK) {
             current = cachedSsmKey;
             if (current != null && cacheId.equals(current.cacheId())) {
-                return Optional.of(current.secretBytes().clone());
+                return new SsmResolutionResult(Optional.of(current.secretBytes().clone()), false, 0L, 0L);
             }
+            long clientInitNanos = 0L;
+            long getParameterNanos = 0L;
             try {
                 var request = AwsDurablePinnedWorkerConfigSourceFactory.parameterRequest(
                     arn.get().trim(), version.get().trim(), "query-signing", true);
@@ -324,12 +382,16 @@ public class AwsReadQueryRequestGuardFilter implements ContainerRequestFilter {
                 if (loader == null) {
                     SsmClient client = lazySsmClient;
                     if (client == null) {
+                        long initStart = System.nanoTime();
                         client = buildDefaultSsmClient();
+                        clientInitNanos = System.nanoTime() - initStart;
                         lazySsmClient = client;
                     }
                     loader = client::getParameter;
                 }
+                long fetchStart = System.nanoTime();
                 GetParameterResponse response = loader.apply(request.read());
+                getParameterNanos = System.nanoTime() - fetchStart;
                 String validated = AwsDurablePinnedWorkerConfigSourceFactory.verifiedQuerySigningParameter(
                     request, response);
                 byte[] secretBytes = ReadQueryRequestSignatureVerifier.validateSecretBytes(validated);
@@ -338,13 +400,53 @@ public class AwsReadQueryRequestGuardFilter implements ContainerRequestFilter {
                 if (previous != null) {
                     Arrays.fill(previous.secretBytes(), (byte) 0);
                 }
-                return Optional.of(secretBytes.clone());
+                return new SsmResolutionResult(
+                    Optional.of(secretBytes.clone()), true, clientInitNanos, getParameterNanos);
             } catch (RuntimeException failure) {
                 LOG.log(Level.WARNING, "Rejecting read-query request because pinned query signing key could not be loaded ({0})",
                     failure.getClass().getSimpleName());
-                return Optional.empty();
+                return new SsmResolutionResult(Optional.empty(), true, clientInitNanos, getParameterNanos);
             }
         }
+    }
+
+    private static void recordTiming(
+        ContainerRequestContext requestContext,
+        long requestStartNanos,
+        long guardEndNanos,
+        boolean firstAfterReset,
+        boolean coldSsm,
+        long ssmClientInitNanos,
+        long ssmGetParameterNanos) {
+        requestContext.setProperty(
+            GUARD_TIMING_PROPERTY,
+            new GuardTiming(
+                requestStartNanos,
+                guardEndNanos,
+                firstAfterReset,
+                coldSsm,
+                ssmClientInitNanos,
+                ssmGetParameterNanos));
+    }
+
+    private static long nanosToMillis(long nanos) {
+        return Math.max(0L, nanos / 1_000_000L);
+    }
+
+    private record SsmResolutionResult(
+        Optional<byte[]> secretBytes,
+        boolean coldSsm,
+        long ssmClientInitNanos,
+        long ssmGetParameterNanos) {
+    }
+
+    private record GuardTiming(
+        long requestStartNanos,
+        long guardEndNanos,
+        boolean firstAfterReset,
+        boolean coldSsm,
+        long ssmClientInitNanos,
+        long ssmGetParameterNanos) {
     }
 
     static SsmClient buildDefaultSsmClient() {
