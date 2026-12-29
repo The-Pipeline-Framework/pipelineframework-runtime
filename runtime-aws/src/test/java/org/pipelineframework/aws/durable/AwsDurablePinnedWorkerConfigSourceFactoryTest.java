@@ -1,7 +1,11 @@
 package org.pipelineframework.aws.durable;
 
 import java.io.ByteArrayInputStream;
+import java.net.URL;
+import java.net.URLClassLoader;
 import java.nio.charset.StandardCharsets;
+import java.nio.file.Files;
+import java.nio.file.Path;
 import java.util.ArrayList;
 import java.util.HashMap;
 import java.util.List;
@@ -18,6 +22,7 @@ import io.smallrye.config.SmallRyeConfigBuilder;
 import org.eclipse.microprofile.config.spi.ConfigSource;
 import org.eclipse.microprofile.config.spi.ConfigSourceProvider;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.api.io.TempDir;
 import org.pipelineframework.orchestrator.PipelineOrchestratorConfig;
 import software.amazon.awssdk.core.ResponseInputStream;
 import software.amazon.awssdk.http.AbortableInputStream;
@@ -563,6 +568,184 @@ class AwsDurablePinnedWorkerConfigSourceFactoryTest {
                 "Expected fail-closed rejection for " + badEnv);
         }
         assertTrue(s3Calls.isEmpty());
+    }
+
+    @Test
+    void s3ManifestProviderHonorsApplicationPropertiesHostModeAndProfileOverrides(@TempDir Path tempDir) throws Exception {
+        String auditArn =
+            "arn:aws:ssm:us-east-2:123456789012:parameter/tpf/deps/tpf-r4-ohio/env_stage/audit-db/app_query_ro/v1";
+        String manifestJson = "[{\"bindingId\":\"query.default\",\"category\":\"postgres\",\"credentialVersion\":1,"
+            + "\"endpointMode\":\"POOLED\",\"maxPoolSizePerWorker\":2,\"principalRole\":\"app_query_ro\","
+            + "\"slotName\":\"audit-db\",\"ssmParameterArn\":\"" + auditArn + "\","
+            + "\"ssmParameterVersion\":\"1\",\"tier\":\"MANAGED\"}]";
+        String manifestDigest = AwsDurablePinnedWorkerConfigSourceFactory.sha256Digest(
+            manifestJson.getBytes(StandardCharsets.UTF_8));
+        String s3Uri = "s3://tpf-releases-us-east-2/tpf/deps/env_stage/ro-bindings.json";
+        String versionId = "ver-ro-1";
+
+        // 1. Base application.properties sets pipeline.host.read-only=true (env does NOT set PIPELINE_HOST_READ_ONLY).
+        Path baseDir = Files.createDirectory(tempDir.resolve("base-ro"));
+        Files.writeString(baseDir.resolve("application.properties"),
+            "pipeline.host.read-only=true\n", StandardCharsets.UTF_8);
+
+        var env = Map.of(
+            "TPF_DEPENDENCY_BINDINGS_S3_URI", s3Uri,
+            "TPF_DEPENDENCY_BINDINGS_S3_VERSION_ID", versionId,
+            "TPF_DEPENDENCY_BINDINGS_DIGEST", manifestDigest);
+        var s3Calls = new ArrayList<GetObjectRequest>();
+        var s3Fetcher = AwsDurablePinnedWorkerConfigSourceFactory.s3ObjectFetcher(req -> {
+            s3Calls.add(req);
+            byte[] bytes = manifestJson.getBytes(StandardCharsets.UTF_8);
+            return new ResponseInputStream<>(
+                GetObjectResponse.builder().versionId(versionId).contentLength((long) bytes.length).build(),
+                AbortableInputStream.create(new ByteArrayInputStream(bytes)));
+        });
+
+        var seenByDownstream = new ArrayList<String>();
+        ConfigSourceFactory downstreamFactory = new ConfigSourceFactory() {
+            @Override public OptionalInt getPriority() { return OptionalInt.of(245); }
+            @Override public Iterable<ConfigSource> getConfigSources(ConfigSourceContext context) {
+                var val = context.getValue("tpf.dependency.bindings.json");
+                if (val != null && val.getValue() != null && !val.getValue().isBlank()) {
+                    seenByDownstream.add(val.getValue());
+                }
+                return List.of();
+            }
+        };
+
+        try (var cl = new URLClassLoader(new URL[] { baseDir.toUri().toURL() }, null)) {
+            var provider = new AwsDurableDependencyBindingsManifestConfigSourceProvider(
+                (prop, envKey) -> env.get(envKey), s3Fetcher);
+            SmallRyeConfig config = new SmallRyeConfigBuilder()
+                .forClassLoader(cl)
+                .withSources(new PropertiesConfigSource(Map.of("pipeline.host.read-only", "true"), "application.properties", 250))
+                .withSources(new EnvConfigSource(env, 300))
+                .withSources(provider)
+                .withSources(new AwsDurablePinnedWorkerConfigSourceFactory(
+                    req -> { throw new AssertionError("SecretsManager must not be called"); },
+                    req -> paramResponse(auditArn, 1L, ParameterType.SECURE_STRING,
+                        "{\"connectionUri\":\"postgresql://u_ro:pw_ro@ep-b-pooler.us-east-2.aws.neon.tech:5432/auditdb?sslmode=require\"}"),
+                    s3Fetcher))
+                .withSources(downstreamFactory)
+                .build();
+
+            assertEquals(1, s3Calls.size(), "Single S3 read must satisfy both provider and factory");
+            assertEquals(List.of(manifestJson), seenByDownstream,
+                "Downstream ConfigSourceFactory must see verified JSON when read-only=true comes from application.properties");
+            assertEquals(manifestJson, config.getValue("tpf.dependency.bindings.json", String.class));
+        }
+
+        // 2. Env var PIPELINE_HOST_READ_ONLY=false overrides application.properties pipeline.host.read-only=true -> 0 S3 calls.
+        var envFalseOverride = new HashMap<>(env);
+        envFalseOverride.put("PIPELINE_HOST_READ_ONLY", "false");
+        s3Calls.clear();
+        try (var cl = new URLClassLoader(new URL[] { baseDir.toUri().toURL() }, null)) {
+            var provider = new AwsDurableDependencyBindingsManifestConfigSourceProvider(
+                (prop, envKey) -> envFalseOverride.get(envKey), s3Fetcher);
+            assertFalse(provider.getConfigSources(cl).iterator().hasNext());
+            assertTrue(s3Calls.isEmpty());
+        }
+
+        // 3. Profile-scoped %prod.pipeline.host.read-only=true and application-<profile>.properties activate only for matching profile.
+        Path profileDir = Files.createDirectory(tempDir.resolve("profile-ro"));
+        Files.writeString(profileDir.resolve("application.properties"),
+            "%dev.pipeline.host.read-only=true\n%prod.pipeline.host.read-only=true\n", StandardCharsets.UTF_8);
+        Files.writeString(profileDir.resolve("application-cloud.properties"),
+            "pipeline.host.read-only=true\n", StandardCharsets.UTF_8);
+
+        try (var cl = new URLClassLoader(new URL[] { profileDir.toUri().toURL() }, null)) {
+            // Default profile ("prod") activates via %prod.pipeline.host.read-only=true
+            s3Calls.clear();
+            var prodProvider = new AwsDurableDependencyBindingsManifestConfigSourceProvider(
+                (prop, envKey) -> env.get(envKey), s3Fetcher);
+            assertTrue(prodProvider.getConfigSources(cl).iterator().hasNext());
+            assertEquals(1, s3Calls.size());
+
+            // Explicit QUARKUS_PROFILE=cloud activates via application-cloud.properties
+            s3Calls.clear();
+            var cloudEnv = new HashMap<>(env);
+            cloudEnv.put("QUARKUS_PROFILE", "cloud");
+            var cloudProvider = new AwsDurableDependencyBindingsManifestConfigSourceProvider(
+                (prop, envKey) -> cloudEnv.get(envKey), s3Fetcher);
+            assertTrue(cloudProvider.getConfigSources(cl).iterator().hasNext());
+            assertEquals(1, s3Calls.size());
+
+            // Explicit QUARKUS_PROFILE=test does NOT activate (neither base nor test profile enables read-only)
+            s3Calls.clear();
+            var testEnv = new HashMap<>(env);
+            testEnv.put("QUARKUS_PROFILE", "test");
+            var testProvider = new AwsDurableDependencyBindingsManifestConfigSourceProvider(
+                (prop, envKey) -> testEnv.get(envKey), s3Fetcher);
+            assertFalse(testProvider.getConfigSources(cl).iterator().hasNext());
+            assertTrue(s3Calls.isEmpty());
+        }
+    }
+
+    @Test
+    void s3ManifestProviderDetectsInlineJsonInApplicationPropertiesBeforeAnyS3Read(@TempDir Path tempDir) throws Exception {
+        String s3Uri = "s3://tpf-releases-us-east-2/tpf/deps/env_stage/bindings.json";
+        String versionId = "ver-1";
+        String digest = "sha256:" + "a".repeat(64);
+        var env = Map.of(
+            "TPF_AWS_DURABLE_PINNED_REST_WORKER", "true",
+            "TPF_DEPENDENCY_BINDINGS_S3_URI", s3Uri,
+            "TPF_DEPENDENCY_BINDINGS_S3_VERSION_ID", versionId,
+            "TPF_DEPENDENCY_BINDINGS_DIGEST", digest);
+
+        var s3Calls = new ArrayList<GetObjectRequest>();
+        var failingS3 = AwsDurablePinnedWorkerConfigSourceFactory.s3ObjectFetcher(req -> {
+            s3Calls.add(req);
+            throw new AssertionError("Must fail closed on mutual exclusion before calling S3");
+        });
+
+        // 1. Base application.properties defines inline tpf.dependency.bindings.json alongside env S3 URI -> fail closed, 0 S3 calls.
+        Path conflictBaseDir = Files.createDirectory(tempDir.resolve("conflict-base"));
+        Files.writeString(conflictBaseDir.resolve("application.properties"),
+            "tpf.dependency.bindings.json=[{}]\n", StandardCharsets.UTF_8);
+        try (var cl = new URLClassLoader(new URL[] { conflictBaseDir.toUri().toURL() }, null)) {
+            var provider = new AwsDurableDependencyBindingsManifestConfigSourceProvider(
+                (prop, envKey) -> env.get(envKey), failingS3);
+            IllegalArgumentException failure = assertThrows(IllegalArgumentException.class,
+                () -> provider.getConfigSources(cl));
+            assertTrue(failure.getMessage().contains("mutually exclusive"));
+            assertTrue(s3Calls.isEmpty());
+        }
+
+        // 2. Active profile application-cloud.properties defines inline tpf.dependency.bindings.json -> fail closed, 0 S3 calls.
+        Path conflictProfileDir = Files.createDirectory(tempDir.resolve("conflict-profile"));
+        Files.writeString(conflictProfileDir.resolve("application.properties"),
+            "%dev.tpf.dependency.bindings.json=[{}]\n", StandardCharsets.UTF_8);
+        Files.writeString(conflictProfileDir.resolve("application-cloud.properties"),
+            "tpf.dependency.bindings.json=[{}]\n", StandardCharsets.UTF_8);
+        try (var cl = new URLClassLoader(new URL[] { conflictProfileDir.toUri().toURL() }, null)) {
+            var cloudEnv = new HashMap<>(env);
+            cloudEnv.put("QUARKUS_PROFILE", "cloud");
+            var cloudProvider = new AwsDurableDependencyBindingsManifestConfigSourceProvider(
+                (prop, envKey) -> cloudEnv.get(envKey), failingS3);
+            IllegalArgumentException failure = assertThrows(IllegalArgumentException.class,
+                () -> cloudProvider.getConfigSources(cl));
+            assertTrue(failure.getMessage().contains("mutually exclusive"));
+            assertTrue(s3Calls.isEmpty());
+
+            // 3. Inactive %dev.tpf.dependency.bindings.json does NOT cause a false conflict under prod profile.
+            String validJson = "[{\"bindingId\":\"persistence.default\"}]";
+            String validDigest = AwsDurablePinnedWorkerConfigSourceFactory.sha256Digest(
+                validJson.getBytes(StandardCharsets.UTF_8));
+            var prodEnv = new HashMap<>(env);
+            prodEnv.put("TPF_DEPENDENCY_BINDINGS_DIGEST", validDigest);
+            var prodS3Calls = new ArrayList<GetObjectRequest>();
+            var prodProvider = new AwsDurableDependencyBindingsManifestConfigSourceProvider(
+                (prop, envKey) -> prodEnv.get(envKey),
+                AwsDurablePinnedWorkerConfigSourceFactory.s3ObjectFetcher(req -> {
+                    prodS3Calls.add(req);
+                    byte[] bytes = validJson.getBytes(StandardCharsets.UTF_8);
+                    return new ResponseInputStream<>(
+                        GetObjectResponse.builder().versionId(versionId).contentLength((long) bytes.length).build(),
+                        AbortableInputStream.create(new ByteArrayInputStream(bytes)));
+                }));
+            assertTrue(prodProvider.getConfigSources(cl).iterator().hasNext());
+            assertEquals(1, prodS3Calls.size());
+        }
     }
 
     private static Map<String, String> pinnedWorkerEnv() {
