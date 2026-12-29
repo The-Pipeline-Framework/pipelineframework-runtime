@@ -6,6 +6,7 @@ import java.util.List;
 import java.util.Map;
 import java.util.Objects;
 import java.util.Optional;
+import java.util.OptionalInt;
 import java.util.Set;
 import java.util.function.Function;
 
@@ -21,8 +22,12 @@ import org.pipelineframework.aws.durable.AwsDurablePinnedWorkerConfigSourceFacto
 import org.pipelineframework.aws.durable.AwsDurablePinnedWorkerConfigSourceFactory.PinnedSecrets;
 import org.pipelineframework.aws.durable.AwsDurablePinnedWorkerConfigSourceFactory.PostgresUriParts;
 import org.pipelineframework.aws.durable.AwsDurablePinnedWorkerConfigSourceFactory.RedisUriParts;
+import org.pipelineframework.aws.durable.AwsDurablePinnedWorkerConfigSourceFactory.S3ManifestLocation;
+import org.pipelineframework.aws.durable.AwsDurablePinnedWorkerConfigSourceFactory.S3ObjectFetcher;
+import software.amazon.awssdk.core.ResponseInputStream;
 import software.amazon.awssdk.services.s3.S3Client;
 import software.amazon.awssdk.services.s3.model.GetObjectRequest;
+import software.amazon.awssdk.services.s3.model.GetObjectResponse;
 import software.amazon.awssdk.services.secretsmanager.SecretsManagerClient;
 import software.amazon.awssdk.services.secretsmanager.model.GetSecretValueRequest;
 import software.amazon.awssdk.services.secretsmanager.model.GetSecretValueResponse;
@@ -36,6 +41,10 @@ public final class AwsDurableDeploymentConfigSourceFactory implements ConfigSour
     private static final String ORCHESTRATOR = "pipeline.orchestrator.";
     private static final String DEPENDENCY_BINDINGS_JSON_PROPERTY =
         AwsDurablePinnedWorkerConfigSourceFactory.DEPENDENCY_BINDINGS_JSON_PROPERTY;
+    private static final String DEPENDENCY_BINDINGS_S3_URI_PROPERTY =
+        AwsDurablePinnedWorkerConfigSourceFactory.DEPENDENCY_BINDINGS_S3_URI_PROPERTY;
+    private static final String DEPENDENCY_BINDINGS_S3_VERSION_ID_PROPERTY =
+        AwsDurablePinnedWorkerConfigSourceFactory.DEPENDENCY_BINDINGS_S3_VERSION_ID_PROPERTY;
     private static final String DEPENDENCY_BINDINGS_DIGEST_PROPERTY =
         AwsDurablePinnedWorkerConfigSourceFactory.DEPENDENCY_BINDINGS_DIGEST_PROPERTY;
     private static final String QUERY_SIGNING_PARAMETER_ARN_PROPERTY =
@@ -46,6 +55,7 @@ public final class AwsDurableDeploymentConfigSourceFactory implements ConfigSour
 
     private final Function<GetSecretValueRequest, GetSecretValueResponse> secrets;
     private final Function<GetParameterRequest, GetParameterResponse> parameters;
+    private final S3ObjectFetcher s3Objects;
     private final boolean spiManaged;
 
     public AwsDurableDeploymentConfigSourceFactory() {
@@ -61,28 +71,58 @@ public final class AwsDurableDeploymentConfigSourceFactory implements ConfigSour
                     .apiCallAttemptTimeout(Duration.ofSeconds(5))).build()) {
                 return client.getParameter(request);
             }
-        }, true);
+        }, AwsDurablePinnedWorkerConfigSourceFactory.defaultS3ObjectFetcher(), true);
     }
 
     AwsDurableDeploymentConfigSourceFactory(Function<GetSecretValueRequest, GetSecretValueResponse> secrets) {
         this(secrets, request -> {
             throw new IllegalStateException("SSM reader was not supplied");
-        }, false);
+        }, unconfiguredS3ObjectFetcher(), false);
     }
 
     AwsDurableDeploymentConfigSourceFactory(
         Function<GetSecretValueRequest, GetSecretValueResponse> secrets,
         Function<GetParameterRequest, GetParameterResponse> parameters) {
-        this(secrets, parameters, false);
+        this(secrets, parameters, unconfiguredS3ObjectFetcher(), false);
     }
 
     AwsDurableDeploymentConfigSourceFactory(
         Function<GetSecretValueRequest, GetSecretValueResponse> secrets,
         Function<GetParameterRequest, GetParameterResponse> parameters,
         boolean spiManaged) {
+        this(secrets, parameters, unconfiguredS3ObjectFetcher(), spiManaged);
+    }
+
+    AwsDurableDeploymentConfigSourceFactory(
+        Function<GetSecretValueRequest, GetSecretValueResponse> secrets,
+        Function<GetParameterRequest, GetParameterResponse> parameters,
+        Function<GetObjectRequest, ResponseInputStream<GetObjectResponse>> s3Objects) {
+        this(secrets, parameters, AwsDurablePinnedWorkerConfigSourceFactory.s3ObjectFetcher(s3Objects), false);
+    }
+
+    AwsDurableDeploymentConfigSourceFactory(
+        Function<GetSecretValueRequest, GetSecretValueResponse> secrets,
+        Function<GetParameterRequest, GetParameterResponse> parameters,
+        S3ObjectFetcher s3Objects,
+        boolean spiManaged) {
         this.secrets = Objects.requireNonNull(secrets);
         this.parameters = Objects.requireNonNull(parameters);
+        this.s3Objects = Objects.requireNonNull(s3Objects);
         this.spiManaged = spiManaged;
+    }
+
+    private static S3ObjectFetcher unconfiguredS3ObjectFetcher() {
+        return new S3ObjectFetcher() {
+            @Override
+            public <T> T fetch(GetObjectRequest request, Function<ResponseInputStream<GetObjectResponse>, T> reader) {
+                throw new IllegalStateException("S3 reader was not supplied");
+            }
+        };
+    }
+
+    @Override
+    public OptionalInt getPriority() {
+        return OptionalInt.of(PINNED_SOURCE_ORDINAL);
     }
 
     @Override
@@ -93,7 +133,7 @@ public final class AwsDurableDeploymentConfigSourceFactory implements ConfigSour
                 // to avoid duplicate SSM reads when both artifacts are on the classpath.
                 return List.of();
             }
-            return new AwsDurablePinnedWorkerConfigSourceFactory(secrets, parameters)
+            return new AwsDurablePinnedWorkerConfigSourceFactory(secrets, parameters, s3Objects)
                 .readOnlyHostSettings(originalContext);
         }
         if (value(originalContext, PREFIX + "transition-worker-only").filter("true"::equals).isPresent()) {
@@ -110,7 +150,7 @@ public final class AwsDurableDeploymentConfigSourceFactory implements ConfigSour
             }
             Map<String, String> settings = AwsDurablePinnedWorkerConfigSourceFactory.deploymentSettings(originalContext);
             ConfigSourceContext context = AwsDurablePinnedWorkerConfigSourceFactory.withDeploymentSettings(originalContext, settings);
-            return new AwsDurablePinnedWorkerConfigSourceFactory(secrets, parameters)
+            return new AwsDurablePinnedWorkerConfigSourceFactory(secrets, parameters, s3Objects)
                 .resolvePinnedWorkerSettings(context, settings);
         }
         Map<String, String> settings = AwsDurablePinnedWorkerConfigSourceFactory.deploymentSettings(originalContext);
@@ -123,7 +163,8 @@ public final class AwsDurableDeploymentConfigSourceFactory implements ConfigSour
                 PREFIX + "app-config-parameter-arn", PREFIX + "app-config-parameter-version",
                 PREFIX + "app-secrets-parameter-arn", PREFIX + "app-secrets-parameter-version",
                 QUERY_SIGNING_PARAMETER_ARN_PROPERTY, QUERY_SIGNING_PARAMETER_VERSION_PROPERTY,
-                DEPENDENCY_BINDINGS_JSON_PROPERTY, DEPENDENCY_BINDINGS_DIGEST_PROPERTY,
+                DEPENDENCY_BINDINGS_JSON_PROPERTY, DEPENDENCY_BINDINGS_S3_URI_PROPERTY,
+                DEPENDENCY_BINDINGS_S3_VERSION_ID_PROPERTY, DEPENDENCY_BINDINGS_DIGEST_PROPERTY,
                 PREFIX + "resume-token-secret-arn", PREFIX + "worker-secret-arn",
                 PREFIX + "resume-token-secret-version", PREFIX + "worker-secret-version",
                 "pipeline.orchestrator.resume-token-secret", "pipeline.orchestrator.worker.sqs.shared-secret",
@@ -282,6 +323,8 @@ public final class AwsDurableDeploymentConfigSourceFactory implements ConfigSour
         rejectTransitionWorkerSetting(context, QUERY_SIGNING_PARAMETER_ARN_PROPERTY);
         rejectTransitionWorkerSetting(context, QUERY_SIGNING_PARAMETER_VERSION_PROPERTY);
         rejectTransitionWorkerSetting(context, DEPENDENCY_BINDINGS_JSON_PROPERTY);
+        rejectTransitionWorkerSetting(context, DEPENDENCY_BINDINGS_S3_URI_PROPERTY);
+        rejectTransitionWorkerSetting(context, DEPENDENCY_BINDINGS_S3_VERSION_ID_PROPERTY);
         rejectTransitionWorkerSetting(context, DEPENDENCY_BINDINGS_DIGEST_PROPERTY);
         if (value(context, AwsDurablePinnedWorkerConfigSourceFactory.READ_ONLY_HOST_PROPERTY)
             .filter(v -> !v.isBlank() && !"false".equalsIgnoreCase(v.trim())).isPresent()) {
@@ -450,6 +493,8 @@ public final class AwsDurableDeploymentConfigSourceFactory implements ConfigSour
 
     private void rejectDependencyBindings(ConfigSourceContext context) {
         if (value(context, DEPENDENCY_BINDINGS_JSON_PROPERTY).filter(v -> !v.isBlank()).isPresent()
+            || value(context, DEPENDENCY_BINDINGS_S3_URI_PROPERTY).filter(v -> !v.isBlank()).isPresent()
+            || value(context, DEPENDENCY_BINDINGS_S3_VERSION_ID_PROPERTY).filter(v -> !v.isBlank()).isPresent()
             || value(context, DEPENDENCY_BINDINGS_DIGEST_PROPERTY).filter(v -> !v.isBlank()).isPresent()) {
             throw new IllegalArgumentException("Dependency bindings are permitted only on pinned REST workers");
         }
@@ -486,6 +531,10 @@ public final class AwsDurableDeploymentConfigSourceFactory implements ConfigSour
 
     static String verifiedParameter(PinnedParameter request, GetParameterResponse response) {
         return AwsDurablePinnedWorkerConfigSourceFactory.verifiedParameter(request, response);
+    }
+
+    static S3ManifestLocation parseDependencyBindingsS3Uri(String rawUri, String rawVersionId) {
+        return AwsDurablePinnedWorkerConfigSourceFactory.parseDependencyBindingsS3Uri(rawUri, rawVersionId);
     }
 
     static List<ParsedDependencyBinding> parseDependencyBindings(

@@ -69,7 +69,7 @@ class AwsDurablePinnedWorkerDeploymentTest {
             assertEquals("HasAppRuntimeParameters", appPolicyBranch.required(0).asText());
             assertEquals("worker-app-runtime-parameters", appPolicyBranch.required(1).path("PolicyName").asText());
             var appStatements = appPolicyBranch.required(1).path("PolicyDocument").required("Statement");
-            assertEquals(3, appStatements.size());
+            assertEquals(4, appStatements.size());
             assertEquals("HasAppConfigParameter", appStatements.get(0).required(0).asText());
             assertCredential(appStatements.get(0).required(1), "ssm:GetParameter", "AppConfigParameterArn");
             assertEquals("HasAppSecretsParameter", appStatements.get(1).required(0).asText());
@@ -77,6 +77,13 @@ class AwsDurablePinnedWorkerDeploymentTest {
             assertEquals("HasDependencyParameters", appStatements.get(2).required(0).asText());
             assertEquals("Allow", appStatements.get(2).required(1).required("Effect").asText());
             assertEquals("ssm:GetParameter", appStatements.get(2).required(1).required("Action").asText());
+            assertEquals("HasDependencyBindingsS3", appStatements.get(3).required(0).asText());
+            assertEquals("Allow", appStatements.get(3).required(1).required("Effect").asText());
+            var s3Actions = new HashSet<String>();
+            appStatements.get(3).required(1).required("Action").forEach(a -> s3Actions.add(a.asText()));
+            assertEquals(Set.of("s3:GetObject", "s3:GetObjectVersion"), s3Actions);
+            assertEquals("arn:${AWS::Partition}:s3:::${DependencyBindingsS3Bucket}/${DependencyBindingsS3Key}",
+                appStatements.get(3).required(1).required("Resource").asText());
             assertEquals("AWS::NoValue", appPolicyBranch.required(2).asText());
 
             var managedPolicyBranch = resources.path("WorkerRole").path("Properties").required("ManagedPolicyArns");
@@ -89,10 +96,18 @@ class AwsDurablePinnedWorkerDeploymentTest {
             assertTrue(envVars.has("TPF_AWS_DURABLE_APP_SECRETS_PARAMETER_ARN"));
             assertTrue(envVars.has("TPF_AWS_DURABLE_APP_SECRETS_PARAMETER_VERSION"));
             assertTrue(envVars.has("TPF_DEPENDENCY_BINDINGS_JSON"));
+            assertTrue(envVars.has("TPF_DEPENDENCY_BINDINGS_S3_URI"));
+            assertTrue(envVars.has("TPF_DEPENDENCY_BINDINGS_S3_VERSION_ID"));
             assertTrue(envVars.has("TPF_DEPENDENCY_BINDINGS_DIGEST"));
             assertTrue(envVars.has("TPF_WORKER_MAX_LOG_BYTES_PER_INVOKE"));
 
             var params = template.required("Parameters");
+            assertTrue(params.has("DependencyBindingsS3Bucket"));
+            assertEquals("", params.required("DependencyBindingsS3Bucket").required("Default").asText());
+            assertTrue(params.has("DependencyBindingsS3Key"));
+            assertEquals("", params.required("DependencyBindingsS3Key").required("Default").asText());
+            assertTrue(params.has("DependencyBindingsS3VersionId"));
+            assertEquals("", params.required("DependencyBindingsS3VersionId").required("Default").asText());
             assertTrue(params.has("DependencyManagedPolicyArnsCsv"));
             assertEquals("", params.required("DependencyManagedPolicyArnsCsv").required("Default").asText());
             assertEquals(1024, params.required("WorkerMemorySize").required("Default").asInt());
@@ -131,31 +146,46 @@ class AwsDurablePinnedWorkerDeploymentTest {
             var splitNode = ((org.yaml.snakeyaml.nodes.SequenceNode) managedPoliciesExpr).getValue().get(1);
             assertEquals("!Split", splitNode.getTag().getValue());
             var jsonEnvExpr = findValue(envVars, "TPF_DEPENDENCY_BINDINGS_JSON");
+            var s3UriEnvExpr = findValue(envVars, "TPF_DEPENDENCY_BINDINGS_S3_URI");
+            var s3VersionEnvExpr = findValue(envVars, "TPF_DEPENDENCY_BINDINGS_S3_VERSION_ID");
             var digestEnvExpr = findValue(envVars, "TPF_DEPENDENCY_BINDINGS_DIGEST");
-            assertEquals("HasDependencyBindings",
+            assertEquals("HasDependencyBindingsInline",
                 ((org.yaml.snakeyaml.nodes.ScalarNode) ((org.yaml.snakeyaml.nodes.SequenceNode) jsonEnvExpr).getValue().getFirst()).getValue());
+            assertEquals("HasDependencyBindingsS3",
+                ((org.yaml.snakeyaml.nodes.ScalarNode) ((org.yaml.snakeyaml.nodes.SequenceNode) s3UriEnvExpr).getValue().getFirst()).getValue());
+            assertEquals("!Sub", ((org.yaml.snakeyaml.nodes.SequenceNode) s3UriEnvExpr).getValue().get(1).getTag().getValue());
+            assertEquals("s3://${DependencyBindingsS3Bucket}/${DependencyBindingsS3Key}",
+                ((org.yaml.snakeyaml.nodes.ScalarNode) ((org.yaml.snakeyaml.nodes.SequenceNode) s3UriEnvExpr).getValue().get(1)).getValue());
+            assertEquals("HasDependencyBindingsS3",
+                ((org.yaml.snakeyaml.nodes.ScalarNode) ((org.yaml.snakeyaml.nodes.SequenceNode) s3VersionEnvExpr).getValue().getFirst()).getValue());
             assertEquals("HasDependencyBindings",
                 ((org.yaml.snakeyaml.nodes.ScalarNode) ((org.yaml.snakeyaml.nodes.SequenceNode) digestEnvExpr).getValue().getFirst()).getValue());
 
             // Dependency-free stack
             var none = params("", "", "", "", "", "");
             assertTrue(evalBool(assertExpr, none, conditions));
+            assertFalse(evalCondition("HasDependencyBindingsInline", none, conditions));
+            assertFalse(evalCondition("HasDependencyBindingsS3", none, conditions));
             assertFalse(evalCondition("HasDependencyBindings", none, conditions));
             assertFalse(evalCondition("HasDependencyParameters", none, conditions));
             assertFalse(evalCondition("HasDependencyManagedPolicies", none, conditions));
             assertFalse(evalCondition("HasAppRuntimeParameters", none, conditions));
 
-            // SSM-only stack
+            // SSM-only stack (inline JSON)
             var ssmOnly = params("[{}]", "sha256:abc", "arn:aws:ssm:us-east-2:123456789012:parameter/tpf/deps/a", "", "", "");
             assertTrue(evalBool(assertExpr, ssmOnly, conditions));
+            assertTrue(evalCondition("HasDependencyBindingsInline", ssmOnly, conditions));
+            assertFalse(evalCondition("HasDependencyBindingsS3", ssmOnly, conditions));
             assertTrue(evalCondition("HasDependencyBindings", ssmOnly, conditions));
             assertTrue(evalCondition("HasDependencyParameters", ssmOnly, conditions));
             assertFalse(evalCondition("HasDependencyManagedPolicies", ssmOnly, conditions));
             assertTrue(evalCondition("HasAppRuntimeParameters", ssmOnly, conditions));
 
-            // IAM_GRANT-only stack (no SSM dependency policy created)
+            // IAM_GRANT-only stack (inline JSON, no SSM dependency policy created)
             var iamOnly = params("[{}]", "sha256:abc", "", "arn:aws:iam::123456789012:policy/tpf/deps/s/e/slot/role", "", "");
             assertTrue(evalBool(assertExpr, iamOnly, conditions));
+            assertTrue(evalCondition("HasDependencyBindingsInline", iamOnly, conditions));
+            assertFalse(evalCondition("HasDependencyBindingsS3", iamOnly, conditions));
             assertTrue(evalCondition("HasDependencyBindings", iamOnly, conditions));
             assertFalse(evalCondition("HasDependencyParameters", iamOnly, conditions));
             assertTrue(evalCondition("HasDependencyManagedPolicies", iamOnly, conditions));
@@ -170,17 +200,41 @@ class AwsDurablePinnedWorkerDeploymentTest {
             assertTrue(evalCondition("HasDependencyManagedPolicies", iamWithAppConfig, conditions));
             assertTrue(evalCondition("HasAppRuntimeParameters", iamWithAppConfig, conditions));
 
-            // Mixed SSM + IAM_GRANT stack
+            // Mixed SSM + IAM_GRANT stack (inline JSON)
             var mixed = params("[{}]", "sha256:abc",
                 "arn:aws:ssm:us-east-2:123456789012:parameter/tpf/deps/a",
                 "arn:aws:iam::123456789012:policy/tpf/deps/s/e/slot/role", "", "");
             assertTrue(evalBool(assertExpr, mixed, conditions));
+            assertTrue(evalCondition("HasDependencyBindingsInline", mixed, conditions));
+            assertFalse(evalCondition("HasDependencyBindingsS3", mixed, conditions));
             assertTrue(evalCondition("HasDependencyBindings", mixed, conditions));
             assertTrue(evalCondition("HasDependencyParameters", mixed, conditions));
             assertTrue(evalCondition("HasDependencyManagedPolicies", mixed, conditions));
             assertTrue(evalCondition("HasAppRuntimeParameters", mixed, conditions));
 
-            // Invalid partial combinations must fail CompleteDependencyBindingsSource
+            // S3 manifest mode: SSM-only stack
+            var s3SsmOnly = paramsS3("tpf-releases-us-east-2", "tpf/deps/env1/bindings.json", "ver-123",
+                "sha256:abc", "arn:aws:ssm:us-east-2:123456789012:parameter/tpf/deps/a", "", "", "");
+            assertTrue(evalBool(assertExpr, s3SsmOnly, conditions));
+            assertFalse(evalCondition("HasDependencyBindingsInline", s3SsmOnly, conditions));
+            assertTrue(evalCondition("HasDependencyBindingsS3", s3SsmOnly, conditions));
+            assertTrue(evalCondition("HasDependencyBindings", s3SsmOnly, conditions));
+            assertTrue(evalCondition("HasDependencyParameters", s3SsmOnly, conditions));
+            assertFalse(evalCondition("HasDependencyManagedPolicies", s3SsmOnly, conditions));
+            assertTrue(evalCondition("HasAppRuntimeParameters", s3SsmOnly, conditions));
+
+            // S3 manifest mode: IAM_GRANT-only stack (still enables HasAppRuntimeParameters for single-object S3 read grant!)
+            var s3IamOnly = paramsS3("tpf-releases-us-east-2", "tpf/deps/env1/bindings.json", "ver-123",
+                "sha256:abc", "", "arn:aws:iam::123456789012:policy/tpf/deps/s/e/slot/role", "", "");
+            assertTrue(evalBool(assertExpr, s3IamOnly, conditions));
+            assertFalse(evalCondition("HasDependencyBindingsInline", s3IamOnly, conditions));
+            assertTrue(evalCondition("HasDependencyBindingsS3", s3IamOnly, conditions));
+            assertTrue(evalCondition("HasDependencyBindings", s3IamOnly, conditions));
+            assertFalse(evalCondition("HasDependencyParameters", s3IamOnly, conditions));
+            assertTrue(evalCondition("HasDependencyManagedPolicies", s3IamOnly, conditions));
+            assertTrue(evalCondition("HasAppRuntimeParameters", s3IamOnly, conditions));
+
+            // Invalid partial & mutually exclusive combinations must fail CompleteDependencyBindingsSource
             assertFalse(evalBool(assertExpr, params("[{}]", "sha256:abc", "", "", "", ""), conditions));
             assertFalse(evalBool(assertExpr, params("", "", "", "arn:aws:iam::123456789012:policy/tpf/deps/s/e/slot/role", "", ""), conditions));
             assertFalse(evalBool(assertExpr, params("", "", "arn:aws:ssm:us-east-2:123456789012:parameter/tpf/deps/a", "", "", ""), conditions));
@@ -188,6 +242,21 @@ class AwsDurablePinnedWorkerDeploymentTest {
             assertFalse(evalBool(assertExpr, params("", "sha256:abc", "arn:aws:ssm:us-east-2:123456789012:parameter/tpf/deps/a", "", "", ""), conditions));
             assertFalse(evalBool(assertExpr, params("", "", "arn:aws:ssm:us-east-2:123456789012:parameter/tpf/deps/a",
                 "arn:aws:iam::123456789012:policy/tpf/deps/s/e/slot/role", "", ""), conditions));
+            // Partial S3 manifest combinations
+            assertFalse(evalBool(assertExpr, paramsS3("tpf-bucket", "", "ver-1", "sha256:abc",
+                "arn:aws:ssm:us-east-2:123456789012:parameter/tpf/deps/a", "", "", ""), conditions));
+            assertFalse(evalBool(assertExpr, paramsS3("tpf-bucket", "k/b.json", "", "sha256:abc",
+                "arn:aws:ssm:us-east-2:123456789012:parameter/tpf/deps/a", "", "", ""), conditions));
+            assertFalse(evalBool(assertExpr, paramsS3("", "k/b.json", "ver-1", "sha256:abc",
+                "arn:aws:ssm:us-east-2:123456789012:parameter/tpf/deps/a", "", "", ""), conditions));
+            assertFalse(evalBool(assertExpr, paramsS3("tpf-bucket", "k/b.json", "ver-1", "",
+                "arn:aws:ssm:us-east-2:123456789012:parameter/tpf/deps/a", "", "", ""), conditions));
+            assertFalse(evalBool(assertExpr, paramsS3("tpf-bucket", "k/b.json", "ver-1", "sha256:abc",
+                "", "", "", ""), conditions));
+            // Mutual exclusion: both inline JSON and S3 manifest supplied
+            var bothInlineAndS3 = new java.util.HashMap<>(s3SsmOnly);
+            bothInlineAndS3.put("DependencyBindingsJson", "[{}]");
+            assertFalse(evalBool(assertExpr, bothInlineAndS3, conditions));
         }
     }
 
@@ -195,6 +264,24 @@ class AwsDurablePinnedWorkerDeploymentTest {
         String json, String digest, String paramCsv, String policyCsv, String appConfigArn, String appSecretsArn) {
         return java.util.Map.of(
             "DependencyBindingsJson", json,
+            "DependencyBindingsS3Bucket", "",
+            "DependencyBindingsS3Key", "",
+            "DependencyBindingsS3VersionId", "",
+            "DependencyBindingsDigest", digest,
+            "DependencyParameterArnsCsv", paramCsv,
+            "DependencyManagedPolicyArnsCsv", policyCsv,
+            "AppConfigParameterArn", appConfigArn,
+            "AppSecretsParameterArn", appSecretsArn);
+    }
+
+    private static java.util.Map<String, String> paramsS3(
+        String bucket, String key, String versionId, String digest,
+        String paramCsv, String policyCsv, String appConfigArn, String appSecretsArn) {
+        return java.util.Map.of(
+            "DependencyBindingsJson", "",
+            "DependencyBindingsS3Bucket", bucket,
+            "DependencyBindingsS3Key", key,
+            "DependencyBindingsS3VersionId", versionId,
             "DependencyBindingsDigest", digest,
             "DependencyParameterArnsCsv", paramCsv,
             "DependencyManagedPolicyArnsCsv", policyCsv,
@@ -241,7 +328,7 @@ class AwsDurablePinnedWorkerDeploymentTest {
                 pair.getKeyNode() instanceof org.yaml.snakeyaml.nodes.ScalarNode scalar
                     && scalar.getValue().toLowerCase(java.util.Locale.ROOT).contains("snapstart")),
                 "Must not add new SnapStart CloudFormation Parameters");
-            assertEquals(32, parameters.getValue().size());
+            assertEquals(35, parameters.getValue().size());
 
             var conditions = assertInstanceOf(org.yaml.snakeyaml.nodes.MappingNode.class, navigate(root, "Conditions"));
             assertTrue(evalCondition("IsJavaSnapStartRuntime", java.util.Map.of("WorkerRuntime", "java21"), conditions));
