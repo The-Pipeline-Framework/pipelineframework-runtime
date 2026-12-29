@@ -24,6 +24,9 @@ Parameters:
   AppSecretsParameterArn: {Type: String, Default: ''}
   AppSecretsParameterVersion: {Type: String, Default: '', AllowedPattern: '^$|^[1-9][0-9]*$'}
   DependencyBindingsJson: {Type: String, Default: ''}
+  DependencyBindingsS3Bucket: {Type: String, Default: ''}
+  DependencyBindingsS3Key: {Type: String, Default: ''}
+  DependencyBindingsS3VersionId: {Type: String, Default: ''}
   DependencyBindingsDigest: {Type: String, Default: ''}
   DependencyParameterArnsCsv: {Type: String, Default: ''}
   DependencyManagedPolicyArnsCsv: {Type: String, Default: ''}
@@ -67,16 +70,31 @@ Rules:
       - Assert: !Or
           - !And
               - !Equals [!Ref DependencyBindingsJson, '']
+              - !Equals [!Ref DependencyBindingsS3Bucket, '']
+              - !Equals [!Ref DependencyBindingsS3Key, '']
+              - !Equals [!Ref DependencyBindingsS3VersionId, '']
               - !Equals [!Ref DependencyBindingsDigest, '']
               - !Equals [!Ref DependencyParameterArnsCsv, '']
               - !Equals [!Ref DependencyManagedPolicyArnsCsv, '']
           - !And
               - !Not [!Equals [!Ref DependencyBindingsJson, '']]
+              - !Equals [!Ref DependencyBindingsS3Bucket, '']
+              - !Equals [!Ref DependencyBindingsS3Key, '']
+              - !Equals [!Ref DependencyBindingsS3VersionId, '']
               - !Not [!Equals [!Ref DependencyBindingsDigest, '']]
               - !Or
                   - !Not [!Equals [!Ref DependencyParameterArnsCsv, '']]
                   - !Not [!Equals [!Ref DependencyManagedPolicyArnsCsv, '']]
-        AssertDescription: Supply DependencyBindingsJson, DependencyBindingsDigest, and at least one of DependencyParameterArnsCsv or DependencyManagedPolicyArnsCsv together, or omit all four
+          - !And
+              - !Equals [!Ref DependencyBindingsJson, '']
+              - !Not [!Equals [!Ref DependencyBindingsS3Bucket, '']]
+              - !Not [!Equals [!Ref DependencyBindingsS3Key, '']]
+              - !Not [!Equals [!Ref DependencyBindingsS3VersionId, '']]
+              - !Not [!Equals [!Ref DependencyBindingsDigest, '']]
+              - !Or
+                  - !Not [!Equals [!Ref DependencyParameterArnsCsv, '']]
+                  - !Not [!Equals [!Ref DependencyManagedPolicyArnsCsv, '']]
+        AssertDescription: Supply either inline DependencyBindingsJson or version-pinned DependencyBindingsS3Bucket/Key/VersionId together with DependencyBindingsDigest and at least one of DependencyParameterArnsCsv or DependencyManagedPolicyArnsCsv, or omit all dependency binding parameters
 Conditions:
   IsJava25: !Equals [!Ref WorkerRuntime, java25]
   IsJavaSnapStartRuntime: !Or
@@ -85,13 +103,18 @@ Conditions:
   WorkerUsesParameter: !Not [!Equals [!Ref WorkerParameterArn, '']]
   HasAppConfigParameter: !Not [!Equals [!Ref AppConfigParameterArn, '']]
   HasAppSecretsParameter: !Not [!Equals [!Ref AppSecretsParameterArn, '']]
-  HasDependencyBindings: !Not [!Equals [!Ref DependencyBindingsJson, '']]
+  HasDependencyBindingsInline: !Not [!Equals [!Ref DependencyBindingsJson, '']]
+  HasDependencyBindingsS3: !Not [!Equals [!Ref DependencyBindingsS3Bucket, '']]
+  HasDependencyBindings: !Or
+    - !Condition HasDependencyBindingsInline
+    - !Condition HasDependencyBindingsS3
   HasDependencyParameters: !Not [!Equals [!Ref DependencyParameterArnsCsv, '']]
   HasDependencyManagedPolicies: !Not [!Equals [!Ref DependencyManagedPolicyArnsCsv, '']]
   HasAppRuntimeParameters: !Or
     - !Condition HasAppConfigParameter
     - !Condition HasAppSecretsParameter
     - !Condition HasDependencyParameters
+    - !Condition HasDependencyBindingsS3
 Resources:
   WorkerLogs:
     Type: AWS::Logs::LogGroup
@@ -154,6 +177,14 @@ Resources:
                   - HasDependencyParameters
                   - {Effect: Allow, Action: 'ssm:GetParameter', Resource: !Split [',', !Ref DependencyParameterArnsCsv]}
                   - !Ref 'AWS::NoValue'
+                - !If
+                  - HasDependencyBindingsS3
+                  - Effect: Allow
+                    Action:
+                      - s3:GetObject
+                      - s3:GetObjectVersion
+                    Resource: !Sub 'arn:${AWS::Partition}:s3:::${DependencyBindingsS3Bucket}/${DependencyBindingsS3Key}'
+                  - !Ref 'AWS::NoValue'
           - !Ref 'AWS::NoValue'
   WorkerFunction:
     Type: AWS::Lambda::Function
@@ -199,7 +230,9 @@ Resources:
           TPF_AWS_DURABLE_APP_CONFIG_PARAMETER_VERSION: !If [HasAppConfigParameter, !Ref AppConfigParameterVersion, !Ref 'AWS::NoValue']
           TPF_AWS_DURABLE_APP_SECRETS_PARAMETER_ARN: !If [HasAppSecretsParameter, !Ref AppSecretsParameterArn, !Ref 'AWS::NoValue']
           TPF_AWS_DURABLE_APP_SECRETS_PARAMETER_VERSION: !If [HasAppSecretsParameter, !Ref AppSecretsParameterVersion, !Ref 'AWS::NoValue']
-          TPF_DEPENDENCY_BINDINGS_JSON: !If [HasDependencyBindings, !Ref DependencyBindingsJson, !Ref 'AWS::NoValue']
+          TPF_DEPENDENCY_BINDINGS_JSON: !If [HasDependencyBindingsInline, !Ref DependencyBindingsJson, !Ref 'AWS::NoValue']
+          TPF_DEPENDENCY_BINDINGS_S3_URI: !If [HasDependencyBindingsS3, !Sub 's3://${DependencyBindingsS3Bucket}/${DependencyBindingsS3Key}', !Ref 'AWS::NoValue']
+          TPF_DEPENDENCY_BINDINGS_S3_VERSION_ID: !If [HasDependencyBindingsS3, !Ref DependencyBindingsS3VersionId, !Ref 'AWS::NoValue']
           TPF_DEPENDENCY_BINDINGS_DIGEST: !If [HasDependencyBindings, !Ref DependencyBindingsDigest, !Ref 'AWS::NoValue']
           TPF_WORKER_MAX_LOG_BYTES_PER_INVOKE: !Sub '${WorkerMaxLogBytesPerInvoke}'
           JAVA_TOOL_OPTIONS: !If [IsJava25, '--add-opens=java.base/java.lang=ALL-UNNAMED', !Ref 'AWS::NoValue']

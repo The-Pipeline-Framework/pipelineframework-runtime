@@ -1,7 +1,12 @@
 package org.pipelineframework.aws.durable;
 
+import java.io.IOException;
+import java.io.UncheckedIOException;
 import java.net.URI;
 import java.net.URISyntaxException;
+import java.nio.ByteBuffer;
+import java.nio.charset.CharacterCodingException;
+import java.nio.charset.CodingErrorAction;
 import java.nio.charset.StandardCharsets;
 import java.security.MessageDigest;
 import java.security.NoSuchAlgorithmException;
@@ -11,6 +16,7 @@ import java.util.List;
 import java.util.Map;
 import java.util.Objects;
 import java.util.Optional;
+import java.util.OptionalInt;
 import java.util.Set;
 import java.util.function.Function;
 
@@ -19,7 +25,11 @@ import io.smallrye.config.ConfigSourceFactory;
 import io.smallrye.config.ConfigValue;
 import org.eclipse.microprofile.config.spi.ConfigSource;
 import org.pipelineframework.runtime.aws.query.ReadQueryRequestSignatureVerifier;
+import software.amazon.awssdk.core.ResponseInputStream;
 import software.amazon.awssdk.http.urlconnection.UrlConnectionHttpClient;
+import software.amazon.awssdk.services.s3.S3Client;
+import software.amazon.awssdk.services.s3.model.GetObjectRequest;
+import software.amazon.awssdk.services.s3.model.GetObjectResponse;
 import software.amazon.awssdk.services.secretsmanager.SecretsManagerClient;
 import software.amazon.awssdk.services.secretsmanager.model.GetSecretValueRequest;
 import software.amazon.awssdk.services.secretsmanager.model.GetSecretValueResponse;
@@ -37,7 +47,7 @@ import tools.jackson.databind.json.JsonMapper;
  * {@code pipelineframework-runtime-aws} so standard hosted AWS REST worker artifacts
  * automatically resolve pinned worker signing credentials, Console-managed App Config &amp; Secrets
  * ({@code TPF_AWS_DURABLE_APP_{CONFIG,SECRETS}_PARAMETER_{ARN,VERSION}}), and dependency bindings
- * ({@code TPF_DEPENDENCY_BINDINGS_{JSON,DIGEST}}) without coordinator dependencies or Lambda Layers.
+ * ({@code TPF_DEPENDENCY_BINDINGS_{JSON,S3_URI,S3_VERSION_ID,DIGEST}}) without coordinator dependencies or Lambda Layers.
  *
  * <p>Fails closed at startup with a clear non-secret diagnostic whenever bound parameters are
  * malformed, conflicting, or unreadable, and performs zero AWS network calls in ordinary local or
@@ -53,8 +63,12 @@ public final class AwsDurablePinnedWorkerConfigSourceFactory implements ConfigSo
     public static final String READ_QUERY_SIGNING_KEY_PROPERTY = "tpf.aws.read-query.signing-key";
     public static final String SNAPSTART_INIT_TYPE_ENV = "AWS_LAMBDA_INITIALIZATION_TYPE";
     public static final String SNAPSTART_INIT_TYPE_VALUE = "snap-start";
-    static final String DEPENDENCY_BINDINGS_JSON_PROPERTY = "tpf.dependency.bindings.json";
-    static final String DEPENDENCY_BINDINGS_DIGEST_PROPERTY = "tpf.dependency.bindings.digest";
+    public static final String DEPENDENCY_BINDINGS_JSON_PROPERTY = "tpf.dependency.bindings.json";
+    public static final String DEPENDENCY_BINDINGS_S3_URI_PROPERTY = "tpf.dependency.bindings.s3-uri";
+    public static final String DEPENDENCY_BINDINGS_S3_VERSION_ID_PROPERTY = "tpf.dependency.bindings.s3-version-id";
+    public static final String DEPENDENCY_BINDINGS_DIGEST_PROPERTY = "tpf.dependency.bindings.digest";
+    static final String DEPENDENCY_BINDINGS_MANIFEST_SOURCE_NAME = "aws-durable-dependency-bindings-manifest";
+    static final int DEPENDENCY_BINDINGS_MANIFEST_SOURCE_ORDINAL = 295;
     static final String DEPENDENCY_PREFIX = "tpf.dependency.";
     static final int PINNED_SOURCE_ORDINAL = 500;
     private static final int DEPENDENCY_BINDINGS_SOURCE_ORDINAL = 290;
@@ -66,6 +80,9 @@ public final class AwsDurablePinnedWorkerConfigSourceFactory implements ConfigSo
     private static final int MAX_RESOURCE_ARNS_PER_BINDING = 8;
     private static final int MAX_POOL_SIZE_PER_WORKER = 32;
     private static final int MAX_SSM_STANDARD_BYTES = 4096;
+    static final int MAX_DEPENDENCY_BINDINGS_MANIFEST_BYTES = 262_144;
+    private static final int MAX_S3_KEY_LENGTH = 1024;
+    private static final int MAX_S3_VERSION_ID_LENGTH = 1024;
     private static final String BINDING_MODE_SSM_SECRET_REF = "SSM_SECRET_REF";
     private static final String BINDING_MODE_IAM_GRANT = "IAM_GRANT";
     private static final String APP_KEY_PATTERN = "^[A-Za-z][A-Za-z0-9._-]{0,127}$";
@@ -98,8 +115,55 @@ public final class AwsDurablePinnedWorkerConfigSourceFactory implements ConfigSo
         "tpf.aws.read.query.", "tpf.dependency.",
         "quarkus.lambda.", "quarkus.http.", "aws.", "lambda.", "java.", "jdk.");
 
+    @FunctionalInterface
+    public interface S3ObjectFetcher {
+        <T> T fetch(GetObjectRequest request, Function<ResponseInputStream<GetObjectResponse>, T> reader);
+    }
+
+    public static S3ObjectFetcher defaultS3ObjectFetcher() {
+        return new S3ObjectFetcher() {
+            @Override
+            public <T> T fetch(GetObjectRequest request, Function<ResponseInputStream<GetObjectResponse>, T> reader) {
+                try (var client = S3Client.builder()
+                        .httpClientBuilder(UrlConnectionHttpClient.builder())
+                        .overrideConfiguration(config -> config.apiCallTimeout(Duration.ofSeconds(15))
+                            .apiCallAttemptTimeout(Duration.ofSeconds(5)))
+                        .build();
+                    var response = client.getObject(request)) {
+                    return reader.apply(response);
+                } catch (IOException failure) {
+                    throw new UncheckedIOException(failure);
+                }
+            }
+        };
+    }
+
+    public static S3ObjectFetcher s3ObjectFetcher(Function<GetObjectRequest, ResponseInputStream<GetObjectResponse>> s3Objects) {
+        Objects.requireNonNull(s3Objects);
+        return new S3ObjectFetcher() {
+            @Override
+            public <T> T fetch(GetObjectRequest request, Function<ResponseInputStream<GetObjectResponse>, T> reader) {
+                try (var response = s3Objects.apply(request)) {
+                    return reader.apply(response);
+                } catch (IOException failure) {
+                    throw new UncheckedIOException(failure);
+                }
+            }
+        };
+    }
+
+    private static S3ObjectFetcher unconfiguredS3ObjectFetcher() {
+        return new S3ObjectFetcher() {
+            @Override
+            public <T> T fetch(GetObjectRequest request, Function<ResponseInputStream<GetObjectResponse>, T> reader) {
+                throw new IllegalStateException("S3 reader was not supplied");
+            }
+        };
+    }
+
     private final Function<GetSecretValueRequest, GetSecretValueResponse> secrets;
     private final Function<GetParameterRequest, GetParameterResponse> parameters;
+    private final S3ObjectFetcher s3Objects;
 
     public AwsDurablePinnedWorkerConfigSourceFactory() {
         this(request -> {
@@ -118,14 +182,27 @@ public final class AwsDurablePinnedWorkerConfigSourceFactory implements ConfigSo
                 .build()) {
                 return client.getParameter(request);
             }
-        });
+        }, defaultS3ObjectFetcher());
     }
 
-    AwsDurablePinnedWorkerConfigSourceFactory(
+    public AwsDurablePinnedWorkerConfigSourceFactory(
         Function<GetSecretValueRequest, GetSecretValueResponse> secrets,
         Function<GetParameterRequest, GetParameterResponse> parameters) {
+        this(secrets, parameters, unconfiguredS3ObjectFetcher());
+    }
+
+    public AwsDurablePinnedWorkerConfigSourceFactory(
+        Function<GetSecretValueRequest, GetSecretValueResponse> secrets,
+        Function<GetParameterRequest, GetParameterResponse> parameters,
+        S3ObjectFetcher s3Objects) {
         this.secrets = Objects.requireNonNull(secrets);
         this.parameters = Objects.requireNonNull(parameters);
+        this.s3Objects = Objects.requireNonNull(s3Objects);
+    }
+
+    @Override
+    public OptionalInt getPriority() {
+        return OptionalInt.of(PINNED_SOURCE_ORDINAL);
     }
 
     @Override
@@ -210,12 +287,11 @@ public final class AwsDurablePinnedWorkerConfigSourceFactory implements ConfigSo
                 throw new IllegalArgumentException("Read-only host mode forbids " + forbidden);
             }
         }
-        // Validate optional SSM parameters and dependency bindings before performing any AWS call.
+        // Validate optional SSM parameters and dependency binding inputs before performing any AWS call.
         PinnedParameter querySigningParameter = optionalQuerySigningParameter(context);
         PinnedParameter appConfigParameter = optionalParameterRequest(context, "app-config", false);
         PinnedParameter appSecretsParameter = optionalParameterRequest(context, "app-secrets", true);
-        List<ParsedDependencyBinding> dependencyBindings = optionalDependencyBindings(
-            context, querySigningParameter, appConfigParameter, appSecretsParameter);
+        PendingDependencyBindings pendingDependencyBindings = prepareDependencyBindings(context);
         if (querySigningParameter != null) {
             if (appConfigParameter != null && querySigningParameter.arn().equals(appConfigParameter.arn())) {
                 throw new IllegalArgumentException(
@@ -230,6 +306,9 @@ public final class AwsDurablePinnedWorkerConfigSourceFactory implements ConfigSo
             && appConfigParameter.arn().equals(appSecretsParameter.arn())) {
             throw new IllegalArgumentException("App config and app secrets parameters must be distinct");
         }
+        LoadedDependencyBindings loadedDependencyBindings = loadAndParseDependencyBindings(
+            pendingDependencyBindings, querySigningParameter, appConfigParameter, appSecretsParameter);
+        List<ParsedDependencyBinding> dependencyBindings = loadedDependencyBindings.bindings();
         var defaults = new java.util.HashMap<String, String>();
         defaults.put(READ_ONLY_HOST_PROPERTY, "true");
         defaults.put(ORCHESTRATOR + "process-loops-disabled", "true");
@@ -260,7 +339,7 @@ public final class AwsDurablePinnedWorkerConfigSourceFactory implements ConfigSo
         var sources = new java.util.ArrayList<ConfigSource>(4);
         sources.add(new ReadOnlyHostDefaults(defaults));
         Map<String, String> dependencyProperties = dependencyBindings.isEmpty() ? Map.of()
-            : resolveDependencyBindings(dependencyBindings, true);
+            : resolveDependencyBindings(dependencyBindings, true, loadedDependencyBindings.emittedManifestJson());
         if (!dependencyProperties.isEmpty()) {
             sources.add(new DependencyBindingsConfigSource(dependencyProperties));
         }
@@ -335,6 +414,12 @@ public final class AwsDurablePinnedWorkerConfigSourceFactory implements ConfigSo
             @Override public java.util.Iterator<String> iterateNames() {
                 return originalContext.iterateNames();
             }
+            @Override public List<String> getProfiles() {
+                return originalContext.getProfiles();
+            }
+            @Override public List<ConfigSource> getConfigSources() {
+                return originalContext.getConfigSources();
+            }
         };
     }
 
@@ -356,6 +441,8 @@ public final class AwsDurablePinnedWorkerConfigSourceFactory implements ConfigSo
             PREFIX + "app-secrets-parameter-arn",
             PREFIX + "app-secrets-parameter-version",
             DEPENDENCY_BINDINGS_JSON_PROPERTY,
+            DEPENDENCY_BINDINGS_S3_URI_PROPERTY,
+            DEPENDENCY_BINDINGS_S3_VERSION_ID_PROPERTY,
             DEPENDENCY_BINDINGS_DIGEST_PROPERTY)) {
             if (value(context, property).filter(v -> !v.isBlank()).isPresent()) {
                 return true;
@@ -405,13 +492,12 @@ public final class AwsDurablePinnedWorkerConfigSourceFactory implements ConfigSo
         if (useParameter) {
             rejectConfigured(context, "worker-secret-arn", "worker-secret-version");
         }
-        // Validate all SSM/Secrets requests before performing any network call.
+        // Validate all SSM/Secrets/S3 inputs before performing any network call.
         PinnedParameter workerParameter = useParameter ? parameterRequest(context, "worker") : null;
         GetSecretValueRequest workerSecret = useParameter ? null : request(context, "worker");
         PinnedParameter appConfigParameter = optionalParameterRequest(context, "app-config", false);
         PinnedParameter appSecretsParameter = optionalParameterRequest(context, "app-secrets", true);
-        List<ParsedDependencyBinding> dependencyBindings = optionalDependencyBindings(
-            context, workerParameter, appConfigParameter, appSecretsParameter);
+        PendingDependencyBindings pendingDependencyBindings = prepareDependencyBindings(context);
         if (workerParameter != null) {
             if (appConfigParameter != null && workerParameter.arn().equals(appConfigParameter.arn())) {
                 throw new IllegalArgumentException("App config parameter must be distinct from worker signing parameter");
@@ -424,6 +510,9 @@ public final class AwsDurablePinnedWorkerConfigSourceFactory implements ConfigSo
             && appConfigParameter.arn().equals(appSecretsParameter.arn())) {
             throw new IllegalArgumentException("App config and app secrets parameters must be distinct");
         }
+        LoadedDependencyBindings loadedDependencyBindings = loadAndParseDependencyBindings(
+            pendingDependencyBindings, workerParameter, appConfigParameter, appSecretsParameter);
+        List<ParsedDependencyBinding> dependencyBindings = loadedDependencyBindings.bindings();
         resolved.put(PREFIX + "worker-signing-key", workerParameter != null
             ? resolve(workerParameter) : resolve(workerSecret));
         // Pinned REST workers serve AWS Lambda Function URL traffic whose Host header is
@@ -435,7 +524,7 @@ public final class AwsDurablePinnedWorkerConfigSourceFactory implements ConfigSo
         var sources = new java.util.ArrayList<ConfigSource>(4);
         sources.add(new PinnedSecrets(resolved));
         Map<String, String> dependencyProperties = dependencyBindings.isEmpty() ? Map.of()
-            : resolveDependencyBindings(dependencyBindings, false);
+            : resolveDependencyBindings(dependencyBindings, false, loadedDependencyBindings.emittedManifestJson());
         if (!dependencyProperties.isEmpty()) {
             sources.add(new DependencyBindingsConfigSource(dependencyProperties));
         }
@@ -506,8 +595,19 @@ public final class AwsDurablePinnedWorkerConfigSourceFactory implements ConfigSo
         PinnedParameter workerParameter,
         PinnedParameter appConfigParameter,
         PinnedParameter appSecretsParameter) {
+        return parseDependencyBindings(
+            rawJson, rawDigest, workerParameter, appConfigParameter, appSecretsParameter, MAX_SSM_STANDARD_BYTES);
+    }
+
+    static List<ParsedDependencyBinding> parseDependencyBindings(
+        String rawJson,
+        String rawDigest,
+        PinnedParameter workerParameter,
+        PinnedParameter appConfigParameter,
+        PinnedParameter appSecretsParameter,
+        int maxBytes) {
         byte[] utf8 = rawJson.getBytes(StandardCharsets.UTF_8);
-        if (utf8.length == 0 || utf8.length > MAX_SSM_STANDARD_BYTES) {
+        if (utf8.length == 0 || utf8.length > maxBytes) {
             throw new IllegalArgumentException("Pinned dependency bindings JSON exceeds allowed byte bounds");
         }
         if (rawDigest == null || !rawDigest.matches(SHA256_DIGEST_PATTERN)) {
@@ -606,26 +706,255 @@ public final class AwsDurablePinnedWorkerConfigSourceFactory implements ConfigSo
         return List.copyOf(bindings);
     }
 
-    private List<ParsedDependencyBinding> optionalDependencyBindings(
-        ConfigSourceContext context,
-        PinnedParameter workerParameter,
-        PinnedParameter appConfigParameter,
-        PinnedParameter appSecretsParameter) {
-        Optional<String> rawJson = value(context, DEPENDENCY_BINDINGS_JSON_PROPERTY).filter(v -> !v.isBlank());
+    public record S3ManifestLocation(String bucket, String key, String versionId, String uri) {}
+
+    private record PendingDependencyBindings(
+        String inlineJson,
+        S3ManifestLocation s3Location,
+        String preloadedManifestJson,
+        String digest) {
+        static final PendingDependencyBindings NONE = new PendingDependencyBindings(null, null, null, null);
+    }
+
+    private record LoadedDependencyBindings(
+        List<ParsedDependencyBinding> bindings,
+        String emittedManifestJson) {
+        static final LoadedDependencyBindings NONE = new LoadedDependencyBindings(List.of(), null);
+    }
+
+    public static S3ManifestLocation parseDependencyBindingsS3Uri(String rawUri, String rawVersionId) {
+        if (rawUri == null || rawUri.isBlank()) {
+            throw new IllegalArgumentException(
+                "Pinned dependency bindings S3 URI must be a valid s3://<bucket>/<key> URI");
+        }
+        if (containsControlChars(rawUri)
+            || rawUri.indexOf('?') >= 0
+            || rawUri.indexOf('#') >= 0
+            || rawUri.indexOf('\\') >= 0) {
+            throw new IllegalArgumentException(
+                "Pinned dependency bindings S3 URI contains forbidden characters");
+        }
+        for (int i = 0; i < rawUri.length(); i++) {
+            if (Character.isWhitespace(rawUri.charAt(i))) {
+                throw new IllegalArgumentException(
+                    "Pinned dependency bindings S3 URI must not contain whitespace");
+            }
+        }
+        if (!rawUri.startsWith("s3://")) {
+            throw new IllegalArgumentException(
+                "Pinned dependency bindings S3 URI must use the s3:// scheme");
+        }
+        String remainder = rawUri.substring("s3://".length());
+        int slash = remainder.indexOf('/');
+        if (slash <= 0 || slash == remainder.length() - 1) {
+            throw new IllegalArgumentException(
+                "Pinned dependency bindings S3 URI must include non-empty bucket and object key");
+        }
+        String bucket = remainder.substring(0, slash);
+        String key = remainder.substring(slash + 1);
+        if (bucket.contains("..") || !bucket.matches("^[a-z0-9][a-z0-9.-]{1,61}[a-z0-9]$")) {
+            throw new IllegalArgumentException(
+                "Pinned dependency bindings S3 URI has an invalid bucket name");
+        }
+        if (key.isEmpty() || key.length() > MAX_S3_KEY_LENGTH
+            || key.startsWith("/") || key.endsWith("/")
+            || key.contains("//") || key.contains("..")) {
+            throw new IllegalArgumentException(
+                "Pinned dependency bindings S3 URI has an invalid object key");
+        }
+        String lowerKey = key.toLowerCase(java.util.Locale.ROOT);
+        if (lowerKey.contains("%2e") || lowerKey.contains("%2f")
+            || lowerKey.contains("%5c") || lowerKey.contains("%00")) {
+            throw new IllegalArgumentException(
+                "Pinned dependency bindings S3 URI key must not contain encoded traversal or delimiter sequences");
+        }
+        for (String segment : key.split("/", -1)) {
+            if (segment.isEmpty() || ".".equals(segment) || "..".equals(segment)) {
+                throw new IllegalArgumentException(
+                    "Pinned dependency bindings S3 URI key must not contain relative path segments");
+            }
+        }
+        if (rawVersionId == null || rawVersionId.isBlank()
+            || rawVersionId.length() > MAX_S3_VERSION_ID_LENGTH
+            || containsControlChars(rawVersionId)
+            || !rawVersionId.equals(rawVersionId.trim())
+            || "null".equalsIgnoreCase(rawVersionId)) {
+            throw new IllegalArgumentException(
+                "Pinned dependency bindings S3 manifest requires a non-blank immutable S3 VersionId");
+        }
+        return new S3ManifestLocation(bucket, key, rawVersionId, rawUri);
+    }
+
+    static String fetchAndVerifyDependencyBindingsManifest(
+        S3ManifestLocation location,
+        String rawDigest,
+        S3ObjectFetcher fetcher) {
+        if (rawDigest == null || !rawDigest.matches(SHA256_DIGEST_PATTERN)) {
+            throw new IllegalArgumentException("Pinned dependency bindings digest must match ^sha256:[0-9a-f]{64}$");
+        }
+        GetObjectRequest request = GetObjectRequest.builder()
+            .bucket(location.bucket())
+            .key(location.key())
+            .versionId(location.versionId())
+            .build();
+        byte[] bytes = fetcher.fetch(request, response -> {
+            if (response == null || response.response() == null) {
+                throw new IllegalStateException("Pinned dependency bindings S3 manifest could not be loaded");
+            }
+            if (!location.versionId().equals(response.response().versionId())) {
+                throw new IllegalStateException(
+                    "Pinned dependency bindings S3 manifest version differs from pinned version");
+            }
+            Long contentLength = response.response().contentLength();
+            if (contentLength != null && contentLength > MAX_DEPENDENCY_BINDINGS_MANIFEST_BYTES) {
+                throw new IllegalStateException("Pinned dependency bindings S3 manifest exceeds 256 KiB");
+            }
+            try {
+                byte[] read = response.readNBytes(MAX_DEPENDENCY_BINDINGS_MANIFEST_BYTES + 1);
+                if (read.length == 0 || read.length > MAX_DEPENDENCY_BINDINGS_MANIFEST_BYTES) {
+                    throw new IllegalStateException(
+                        "Pinned dependency bindings S3 manifest exceeds allowed byte bounds");
+                }
+                return read;
+            } catch (IOException failure) {
+                throw new IllegalStateException("Pinned dependency bindings S3 manifest could not be loaded");
+            }
+        });
+        String computed = sha256Digest(bytes);
+        if (!MessageDigest.isEqual(computed.getBytes(StandardCharsets.UTF_8), rawDigest.getBytes(StandardCharsets.UTF_8))) {
+            throw new IllegalArgumentException("Pinned dependency bindings digest does not match S3 manifest payload");
+        }
+        try {
+            return StandardCharsets.UTF_8.newDecoder()
+                .onMalformedInput(CodingErrorAction.REPORT)
+                .onUnmappableCharacter(CodingErrorAction.REPORT)
+                .decode(ByteBuffer.wrap(bytes))
+                .toString();
+        } catch (CharacterCodingException invalidUtf8) {
+            throw new IllegalArgumentException("Pinned dependency bindings S3 manifest is not valid UTF-8");
+        }
+    }
+
+    private PendingDependencyBindings prepareDependencyBindings(ConfigSourceContext context) {
+        Optional<String> rawJson = userDependencyBindingsJson(context);
+        Optional<String> rawS3Uri = value(context, DEPENDENCY_BINDINGS_S3_URI_PROPERTY).filter(v -> !v.isBlank());
+        Optional<String> rawS3VersionId = value(context, DEPENDENCY_BINDINGS_S3_VERSION_ID_PROPERTY).filter(v -> !v.isBlank());
         Optional<String> rawDigest = value(context, DEPENDENCY_BINDINGS_DIGEST_PROPERTY).filter(v -> !v.isBlank());
+
+        if (rawJson.isPresent() && (rawS3Uri.isPresent() || rawS3VersionId.isPresent())) {
+            throw new IllegalArgumentException(
+                DEPENDENCY_BINDINGS_JSON_PROPERTY + " and " + DEPENDENCY_BINDINGS_S3_URI_PROPERTY
+                    + " are mutually exclusive");
+        }
+        if (rawS3VersionId.isPresent() && rawS3Uri.isEmpty()) {
+            throw new IllegalArgumentException(
+                DEPENDENCY_BINDINGS_S3_VERSION_ID_PROPERTY + " requires " + DEPENDENCY_BINDINGS_S3_URI_PROPERTY);
+        }
+        if (rawS3Uri.isPresent()) {
+            if (rawS3VersionId.isEmpty() || rawDigest.isEmpty()) {
+                throw new IllegalArgumentException(
+                    "Both " + DEPENDENCY_BINDINGS_S3_VERSION_ID_PROPERTY + " and "
+                        + DEPENDENCY_BINDINGS_DIGEST_PROPERTY + " are required with "
+                        + DEPENDENCY_BINDINGS_S3_URI_PROPERTY);
+            }
+            if (!rawDigest.get().matches(SHA256_DIGEST_PATTERN)) {
+                throw new IllegalArgumentException("Pinned dependency bindings digest must match ^sha256:[0-9a-f]{64}$");
+            }
+            S3ManifestLocation location = parseDependencyBindingsS3Uri(rawS3Uri.get(), rawS3VersionId.get());
+            String preloaded = findPreloadedManifest(context, location, rawDigest.get()).orElse(null);
+            return new PendingDependencyBindings(null, location, preloaded, rawDigest.get());
+        }
         if (rawJson.isEmpty() && rawDigest.isEmpty()) {
-            return List.of();
+            return PendingDependencyBindings.NONE;
         }
         if (rawJson.isEmpty() || rawDigest.isEmpty()) {
             throw new IllegalArgumentException(
                 "Both " + DEPENDENCY_BINDINGS_JSON_PROPERTY + " and " + DEPENDENCY_BINDINGS_DIGEST_PROPERTY + " are required");
         }
-        return parseDependencyBindings(rawJson.get(), rawDigest.get(), workerParameter, appConfigParameter, appSecretsParameter);
+        return new PendingDependencyBindings(rawJson.get(), null, null, rawDigest.get());
+    }
+
+    private LoadedDependencyBindings loadAndParseDependencyBindings(
+        PendingDependencyBindings pending,
+        PinnedParameter workerParameter,
+        PinnedParameter appConfigParameter,
+        PinnedParameter appSecretsParameter) {
+        if (pending.inlineJson() != null) {
+            return new LoadedDependencyBindings(
+                parseDependencyBindings(
+                    pending.inlineJson(), pending.digest(),
+                    workerParameter, appConfigParameter, appSecretsParameter, MAX_SSM_STANDARD_BYTES),
+                null);
+        }
+        if (pending.s3Location() != null) {
+            final String canonicalJson;
+            if (pending.preloadedManifestJson() != null) {
+                canonicalJson = pending.preloadedManifestJson();
+            } else {
+                try {
+                    canonicalJson = fetchAndVerifyDependencyBindingsManifest(
+                        pending.s3Location(), pending.digest(), s3Objects);
+                } catch (IllegalArgumentException | IllegalStateException failure) {
+                    throw failure;
+                } catch (RuntimeException failure) {
+                    // Provider exceptions can include request context or bucket details; never attach them.
+                    throw new IllegalStateException("Pinned dependency bindings S3 manifest could not be loaded");
+                }
+            }
+            List<ParsedDependencyBinding> bindings = parseDependencyBindings(
+                canonicalJson, pending.digest(),
+                workerParameter, appConfigParameter, appSecretsParameter, MAX_DEPENDENCY_BINDINGS_MANIFEST_BYTES);
+            return new LoadedDependencyBindings(bindings, canonicalJson);
+        }
+        return LoadedDependencyBindings.NONE;
+    }
+
+    private static Optional<String> userDependencyBindingsJson(ConfigSourceContext context) {
+        ConfigValue resolved = context.getValue(DEPENDENCY_BINDINGS_JSON_PROPERTY);
+        if (resolved != null
+            && resolved.getValue() != null
+            && !resolved.getValue().isBlank()
+            && !DEPENDENCY_BINDINGS_MANIFEST_SOURCE_NAME.equals(resolved.getConfigSourceName())) {
+            return Optional.of(resolved.getValue());
+        }
+        List<ConfigSource> sources = context.getConfigSources();
+        if (sources != null) {
+            for (ConfigSource source : sources) {
+                if (source == null
+                    || source instanceof DependencyBindingsManifestConfigSource
+                    || DEPENDENCY_BINDINGS_MANIFEST_SOURCE_NAME.equals(source.getName())) {
+                    continue;
+                }
+                String value = source.getValue(DEPENDENCY_BINDINGS_JSON_PROPERTY);
+                if (value != null && !value.isBlank()) {
+                    return Optional.of(value);
+                }
+            }
+        }
+        return Optional.empty();
+    }
+
+    private static Optional<String> findPreloadedManifest(
+        ConfigSourceContext context,
+        S3ManifestLocation location,
+        String digest) {
+        List<ConfigSource> sources = context.getConfigSources();
+        if (sources == null) {
+            return Optional.empty();
+        }
+        for (ConfigSource source : sources) {
+            if (source instanceof DependencyBindingsManifestConfigSource preloaded
+                && preloaded.matches(location.uri(), location.versionId(), digest)) {
+                return Optional.of(preloaded.verifiedCanonicalJson());
+            }
+        }
+        return Optional.empty();
     }
 
     private Map<String, String> resolveDependencyBindings(
         List<ParsedDependencyBinding> bindings,
-        boolean readOnlyHost) {
+        boolean readOnlyHost,
+        String emittedManifestJson) {
         var resolvedPayloadsByParamKey = new java.util.LinkedHashMap<String, DependencyCredentialPayload>();
         for (ParsedDependencyBinding binding : bindings) {
             if (!BINDING_MODE_SSM_SECRET_REF.equals(binding.bindingMode())) {
@@ -642,6 +971,9 @@ public final class AwsDurablePinnedWorkerConfigSourceFactory implements ConfigSo
             slotRoleCounts.merge(binding.slotName() + "." + binding.principalRole(), 1, Integer::sum);
         }
         var properties = new java.util.LinkedHashMap<String, String>();
+        if (emittedManifestJson != null) {
+            properties.put(DEPENDENCY_BINDINGS_JSON_PROPERTY, escapeConfigExpression(emittedManifestJson));
+        }
         var dynamoIamBindings = new java.util.ArrayList<ParsedDependencyBinding>();
         boolean defaultDatasourceHydrated = false;
         PostgresUriParts queryDefaultPg = null;
@@ -1821,6 +2153,41 @@ public final class AwsDurablePinnedWorkerConfigSourceFactory implements ConfigSo
         @Override public String getValue(String name) { return values.get(name); }
         @Override public String getName() { return "aws-durable-read-only-host-defaults"; }
         @Override public int getOrdinal() { return PINNED_SOURCE_ORDINAL; }
+        @Override public String toString() { return getName(); }
+    }
+
+    public static final class DependencyBindingsManifestConfigSource implements ConfigSource {
+        private final String s3Uri;
+        private final String s3VersionId;
+        private final String digest;
+        private final String verifiedCanonicalJson;
+        private final Map<String, String> values;
+
+        public DependencyBindingsManifestConfigSource(
+            String s3Uri,
+            String s3VersionId,
+            String digest,
+            String verifiedCanonicalJson) {
+            this.s3Uri = Objects.requireNonNull(s3Uri);
+            this.s3VersionId = Objects.requireNonNull(s3VersionId);
+            this.digest = Objects.requireNonNull(digest);
+            this.verifiedCanonicalJson = Objects.requireNonNull(verifiedCanonicalJson);
+            this.values = Map.of(DEPENDENCY_BINDINGS_JSON_PROPERTY, escapeConfigExpression(verifiedCanonicalJson));
+        }
+
+        boolean matches(String uri, String versionId, String expectedDigest) {
+            return s3Uri.equals(uri) && s3VersionId.equals(versionId) && digest.equals(expectedDigest);
+        }
+
+        String verifiedCanonicalJson() {
+            return verifiedCanonicalJson;
+        }
+
+        @Override public Map<String, String> getProperties() { return values; }
+        @Override public Set<String> getPropertyNames() { return values.keySet(); }
+        @Override public String getValue(String name) { return name == null ? null : values.get(name); }
+        @Override public String getName() { return DEPENDENCY_BINDINGS_MANIFEST_SOURCE_NAME; }
+        @Override public int getOrdinal() { return DEPENDENCY_BINDINGS_MANIFEST_SOURCE_ORDINAL; }
         @Override public String toString() { return getName(); }
     }
 

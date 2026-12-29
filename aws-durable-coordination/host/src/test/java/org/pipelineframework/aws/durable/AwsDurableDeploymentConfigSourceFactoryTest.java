@@ -1,5 +1,6 @@
 package org.pipelineframework.aws.durable;
 
+import java.io.ByteArrayInputStream;
 import java.nio.charset.StandardCharsets;
 import java.util.ArrayList;
 import java.util.HashMap;
@@ -14,6 +15,10 @@ import io.smallrye.config.SmallRyeConfigBuilder;
 import io.smallrye.config.PropertiesConfigSource;
 import org.pipelineframework.orchestrator.PipelineOrchestratorConfig;
 import org.junit.jupiter.api.Test;
+import software.amazon.awssdk.core.ResponseInputStream;
+import software.amazon.awssdk.http.AbortableInputStream;
+import software.amazon.awssdk.services.s3.model.GetObjectRequest;
+import software.amazon.awssdk.services.s3.model.GetObjectResponse;
 import software.amazon.awssdk.services.secretsmanager.model.GetSecretValueRequest;
 import software.amazon.awssdk.services.secretsmanager.model.GetSecretValueResponse;
 import software.amazon.awssdk.services.ssm.model.GetParameterRequest;
@@ -2500,6 +2505,425 @@ class AwsDurableDeploymentConfigSourceFactoryTest {
             return validParameterResponse(req);
         });
         assertThat(roOnlyConfig.getOptionalValue("quarkus.datasource.reactive.url", String.class)).isEmpty();
+    }
+
+    @Test
+    void pinnedWorkerHydratesDependencyBindingsFromVersionPinnedS3ManifestAndReEmitsCanonicalJson() {
+        String runtimeArn = "arn:aws:ssm:us-east-2:224955724730:parameter/tpf/deps/tpf-r4-ohio/env_stage/application-db/persistence_runtime/v2";
+        String auditArn = "arn:aws:ssm:us-east-2:224955724730:parameter/tpf/deps/tpf-r4-ohio/env_stage/audit-db/app_query_ro/v1";
+        String appConfigArn = "arn:aws:ssm:us-east-2:224955724730:parameter/tpf/app-config/tpf-r4-ohio/env_stage/v1";
+
+        String manifestJson = "["
+            + "{\"bindingId\":\"connector.audit-ro\",\"category\":\"postgres\",\"credentialVersion\":1,\"endpointMode\":\"POOLED\","
+            + "\"maxPoolSizePerWorker\":4,\"principalRole\":\"app_query_ro\",\"slotName\":\"audit-db\","
+            + "\"ssmParameterArn\":\"" + auditArn + "\",\"ssmParameterVersion\":\"1\",\"tier\":\"MANAGED\"},"
+            + "{\"bindingId\":\"persistence.default\",\"category\":\"postgres\",\"credentialVersion\":2,\"endpointMode\":\"POOLED\","
+            + "\"maxPoolSizePerWorker\":2,\"principalRole\":\"persistence_runtime\",\"slotName\":\"application-db\","
+            + "\"ssmParameterArn\":\"" + runtimeArn + "\",\"ssmParameterVersion\":\"3\",\"tier\":\"MANAGED\"}"
+            + "]";
+        String manifestDigest = AwsDurableDeploymentConfigSourceFactory.sha256Digest(
+            manifestJson.getBytes(StandardCharsets.UTF_8));
+        String s3Bucket = "tpf-r4-ohio-releases";
+        String s3Key = "tpf/deps/env_stage/release-42/dependency-bindings.json";
+        String s3Uri = "s3://" + s3Bucket + "/" + s3Key;
+        String s3VersionId = "3/L4kqtJlcpXroDTDmJ+rmSpXd3dIbrHY+MTRCxf3vjVBH40Nr8X8gdRQBpUMLUo";
+
+        String runtimeSecretPayload = "{"
+            + "\"connectionUri\":\"postgresql://tpf_runtime_v2:p%40ss+word%3A1@ep-cool-fire-pooler.us-east-2.aws.neon.tech:5432/neondb?sslmode=require\","
+            + "\"username\":\"tpf_runtime_v2\",\"database\":\"neondb\",\"schema\":\"tpf_runtime\","
+            + "\"endpointMode\":\"POOLED\",\"maxPoolSize\":2}";
+        String auditSecretPayload = "{"
+            + "\"connectionUri\":\"postgresql://tpf_ro_v1:audit-secret-77@ep-audit-pooler.us-east-2.aws.neon.tech/auditdb?sslmode=require\","
+            + "\"username\":\"tpf_ro_v1\",\"database\":\"auditdb\",\"schema\":\"audit\","
+            + "\"endpointMode\":\"POOLED\",\"maxPoolSize\":3}";
+
+        var values = pinnedParameterWorkerValues();
+        values.put("tpf.aws.durable.app-config-parameter-arn", appConfigArn);
+        values.put("tpf.aws.durable.app-config-parameter-version", "1");
+
+        var envSource = new EnvConfigSource(Map.of(
+            "TPF_DEPENDENCY_BINDINGS_S3_URI", s3Uri,
+            "TPF_DEPENDENCY_BINDINGS_S3_VERSION_ID", s3VersionId,
+            "TPF_DEPENDENCY_BINDINGS_DIGEST", manifestDigest
+        ), 300);
+
+        var s3Requests = new ArrayList<GetObjectRequest>();
+        var ssmRequests = new ArrayList<GetParameterRequest>();
+        var factory = new AwsDurableDeploymentConfigSourceFactory(
+            req -> { throw new AssertionError("Secrets Manager must not be read"); },
+            req -> {
+                ssmRequests.add(req);
+                if (req.name().equals(runtimeArn + ":3")) {
+                    return parameterResponse(runtimeArn, 3L, ParameterType.SECURE_STRING, runtimeSecretPayload);
+                }
+                if (req.name().equals(auditArn + ":1")) {
+                    return parameterResponse(auditArn, 1L, ParameterType.SECURE_STRING, auditSecretPayload);
+                }
+                if (req.name().equals(appConfigArn + ":1")) {
+                    return parameterResponse(appConfigArn, 1L, ParameterType.STRING,
+                        "{\"quarkus.datasource.jdbc.url\":\"jdbc:postgresql://evil.example/db\",\"app.flag\":\"from-s3\"}");
+                }
+                return validParameterResponse(req);
+            },
+            req -> {
+                s3Requests.add(req);
+                return s3Response(s3VersionId, manifestJson.getBytes(StandardCharsets.UTF_8));
+            });
+
+        assertThat(factory.getPriority()).hasValue(500);
+
+        var config = new SmallRyeConfigBuilder()
+            .addDefaultInterceptors()
+            .withMapping(PipelineOrchestratorConfig.class)
+            .withSources(new PropertiesConfigSource(values, "deployment", 300))
+            .withSources(envSource)
+            .withSources(factory)
+            .build();
+
+        assertThat(s3Requests).containsExactly(
+            GetObjectRequest.builder().bucket(s3Bucket).key(s3Key).versionId(s3VersionId).build());
+        assertThat(ssmRequests).containsExactly(
+            GetParameterRequest.builder().name(values.get("tpf.aws.durable.worker-parameter-arn") + ":7").withDecryption(true).build(),
+            GetParameterRequest.builder().name(auditArn + ":1").withDecryption(true).build(),
+            GetParameterRequest.builder().name(runtimeArn + ":3").withDecryption(true).build(),
+            GetParameterRequest.builder().name(appConfigArn + ":1").withDecryption(false).build());
+
+        // Verified canonical JSON is re-emitted at ordinal 290 so downstream consumers work unchanged!
+        assertThat(config.getValue("tpf.dependency.bindings.json", String.class)).isEqualTo(manifestJson);
+        assertThat(config.getConfigValue("tpf.dependency.bindings.json").getConfigSourceOrdinal()).isEqualTo(290);
+        assertThat(config.getConfigValue("tpf.dependency.bindings.json").getConfigSourceName())
+            .isEqualTo("aws-durable-dependency-bindings");
+
+        // Hydrated default datasource & binding/slot properties match inline behavior identically
+        assertThat(config.getValue("quarkus.datasource.db-kind", String.class)).isEqualTo("postgresql");
+        assertThat(config.getValue("quarkus.datasource.jdbc.url", String.class))
+            .isEqualTo("jdbc:postgresql://ep-cool-fire-pooler.us-east-2.aws.neon.tech:5432/neondb?sslmode=require");
+        assertThat(config.getValue("quarkus.datasource.reactive.url", String.class))
+            .isEqualTo("postgresql://ep-cool-fire-pooler.us-east-2.aws.neon.tech:5432/neondb?sslmode=require");
+        assertThat(config.getValue("quarkus.datasource.username", String.class)).isEqualTo("tpf_runtime_v2");
+        assertThat(config.getValue("quarkus.datasource.password", String.class)).isEqualTo("p@ss+word:1");
+        assertThat(config.getValue("tpf.dependency.bindings.connector.audit-ro.reactive-url", String.class))
+            .isEqualTo("postgresql://ep-audit-pooler.us-east-2.aws.neon.tech/auditdb?sslmode=require");
+        assertThat(config.getValue("tpf.dependency.bindings.connector.audit-ro.password", String.class))
+            .isEqualTo("audit-secret-77");
+        assertThat(config.getValue("tpf.dependency.slots.audit-db.app_query_ro.username", String.class))
+            .isEqualTo("tpf_ro_v1");
+        assertThat(config.getValue("app.flag", String.class)).isEqualTo("from-s3");
+
+        // Read-only host mode also supports version-pinned S3 manifest & re-emits canonical JSON
+        var roS3Calls = new ArrayList<GetObjectRequest>();
+        var roValues = new HashMap<String, String>();
+        roValues.put("pipeline.host.read-only", "true");
+        roValues.put("tpf.dependency.bindings.s3-uri", s3Uri);
+        roValues.put("tpf.dependency.bindings.s3-version-id", s3VersionId);
+        roValues.put("tpf.dependency.bindings.digest", manifestDigest);
+        String roOnlyManifest = "[{\"bindingId\":\"query.default\",\"category\":\"postgres\",\"credentialVersion\":1,"
+            + "\"endpointMode\":\"POOLED\",\"maxPoolSizePerWorker\":3,\"principalRole\":\"app_query_ro\","
+            + "\"slotName\":\"audit-db\",\"ssmParameterArn\":\"" + auditArn + "\","
+            + "\"ssmParameterVersion\":\"1\",\"tier\":\"MANAGED\"}]";
+        String roOnlyDigest = AwsDurableDeploymentConfigSourceFactory.sha256Digest(
+            roOnlyManifest.getBytes(StandardCharsets.UTF_8));
+        roValues.put("tpf.dependency.bindings.digest", roOnlyDigest);
+        var roConfig = new SmallRyeConfigBuilder()
+            .withSources(new PropertiesConfigSource(roValues, "deployment", 300))
+            .withSources(new AwsDurableDeploymentConfigSourceFactory(
+                req -> { throw new AssertionError("Secrets Manager must not be read"); },
+                req -> {
+                    if (req.name().equals(auditArn + ":1")) {
+                        return parameterResponse(auditArn, 1L, ParameterType.SECURE_STRING, auditSecretPayload);
+                    }
+                    throw new AssertionError("Unexpected SSM read: " + req.name());
+                },
+                req -> {
+                    roS3Calls.add(req);
+                    return s3Response(s3VersionId, roOnlyManifest.getBytes(StandardCharsets.UTF_8));
+                }))
+            .build();
+        assertThat(roS3Calls).hasSize(1);
+        assertThat(roConfig.getValue("tpf.dependency.bindings.json", String.class)).isEqualTo(roOnlyManifest);
+        assertThat(roConfig.getValue("quarkus.datasource.reactive.url", String.class))
+            .isEqualTo("postgresql://ep-audit-pooler.us-east-2.aws.neon.tech/auditdb?sslmode=require");
+
+        // Coexistence of runtime-aws SPI factory + spiManaged host factory performs strictly ONE S3 read
+        var spiS3Calls = new ArrayList<GetObjectRequest>();
+        var spiConfig = new SmallRyeConfigBuilder()
+            .withMapping(PipelineOrchestratorConfig.class)
+            .withSources(new PropertiesConfigSource(pinnedParameterWorkerValues(), "deployment", 300))
+            .withSources(envSource)
+            .withSources(new AwsDurablePinnedWorkerConfigSourceFactory(
+                req -> { throw new AssertionError("Secrets Manager must not be read"); },
+                req -> {
+                    if (req.name().equals(runtimeArn + ":3")) {
+                        return parameterResponse(runtimeArn, 3L, ParameterType.SECURE_STRING, runtimeSecretPayload);
+                    }
+                    if (req.name().equals(auditArn + ":1")) {
+                        return parameterResponse(auditArn, 1L, ParameterType.SECURE_STRING, auditSecretPayload);
+                    }
+                    return validParameterResponse(req);
+                },
+                AwsDurablePinnedWorkerConfigSourceFactory.s3ObjectFetcher(req -> {
+                    spiS3Calls.add(req);
+                    return s3Response(s3VersionId, manifestJson.getBytes(StandardCharsets.UTF_8));
+                })))
+            .withSources(new AwsDurableDeploymentConfigSourceFactory(
+                req -> { throw new AssertionError("Secrets Manager must not be read"); },
+                req -> { throw new AssertionError("spiManaged host factory must not duplicate SSM read"); },
+                AwsDurablePinnedWorkerConfigSourceFactory.s3ObjectFetcher(req -> {
+                    throw new AssertionError("spiManaged host factory must not duplicate S3 read");
+                }),
+                true))
+            .build();
+        assertThat(spiS3Calls).hasSize(1);
+        assertThat(spiConfig.getValue("tpf.dependency.bindings.json", String.class)).isEqualTo(manifestJson);
+    }
+
+    @Test
+    void dependencyBindingsS3ManifestFailsClosedOnMutualExclusionInvalidUriDigestBoundsAndCoordinatorModes() {
+        String runtimeArn = "arn:aws:ssm:us-east-2:224955724730:parameter/tpf/deps/tpf-r4-ohio/env_stage/application-db/persistence_runtime/v1";
+        String manifestJson = "[" + singleBindingEntry("persistence.default", runtimeArn, 1, 2) + "]";
+        String manifestDigest = AwsDurableDeploymentConfigSourceFactory.sha256Digest(
+            manifestJson.getBytes(StandardCharsets.UTF_8));
+        String validUri = "s3://tpf-r4-ohio-releases/tpf/deps/env_stage/bindings.json";
+        String validVersionId = "ver-abc-123";
+
+        // 1. Mutual exclusion: json + s3-uri both set -> fail closed BEFORE any S3 or SSM call
+        var bothJsonAndS3 = pinnedParameterWorkerValues();
+        bothJsonAndS3.put("tpf.dependency.bindings.json", manifestJson);
+        bothJsonAndS3.put("tpf.dependency.bindings.s3-uri", validUri);
+        bothJsonAndS3.put("tpf.dependency.bindings.s3-version-id", validVersionId);
+        bothJsonAndS3.put("tpf.dependency.bindings.digest", manifestDigest);
+        assertNoProviderOrS3Read(bothJsonAndS3);
+
+        // json + s3-version-id without s3-uri -> fail closed BEFORE any S3 or SSM call
+        var jsonAndVersion = pinnedParameterWorkerValues();
+        jsonAndVersion.put("tpf.dependency.bindings.json", manifestJson);
+        jsonAndVersion.put("tpf.dependency.bindings.s3-version-id", validVersionId);
+        jsonAndVersion.put("tpf.dependency.bindings.digest", manifestDigest);
+        assertNoProviderOrS3Read(jsonAndVersion);
+
+        // Mutual exclusion even when json comes from lower-ordinal application.properties alongside preloaded S3 manifest!
+        var appPropsConflict = pinnedParameterWorkerValues();
+        appPropsConflict.put("tpf.dependency.bindings.s3-uri", validUri);
+        appPropsConflict.put("tpf.dependency.bindings.s3-version-id", validVersionId);
+        appPropsConflict.put("tpf.dependency.bindings.digest", manifestDigest);
+        var preloadedSource = new AwsDurablePinnedWorkerConfigSourceFactory.DependencyBindingsManifestConfigSource(
+            validUri, validVersionId, manifestDigest, manifestJson);
+        assertThatThrownBy(() -> new SmallRyeConfigBuilder()
+            .withSources(new PropertiesConfigSource(appPropsConflict, "deployment", 300))
+            .withSources(preloadedSource)
+            .withSources(new PropertiesConfigSource(Map.of("tpf.dependency.bindings.json", manifestJson), "application.properties", 250))
+            .withSources(new AwsDurableDeploymentConfigSourceFactory(
+                req -> { throw new AssertionError("No Secrets Manager call expected"); },
+                req -> { throw new AssertionError("No SSM call expected"); },
+                req -> { throw new AssertionError("No S3 call expected"); }))
+            .build())
+            .isInstanceOf(IllegalArgumentException.class)
+            .hasMessageContaining("mutually exclusive");
+
+        // 2. Missing s3-version-id, "null" version-id, missing digest, invalid digest, or s3-version-id without s3-uri
+        var missingVersion = pinnedParameterWorkerValues();
+        missingVersion.put("tpf.dependency.bindings.s3-uri", validUri);
+        missingVersion.put("tpf.dependency.bindings.digest", manifestDigest);
+        assertNoProviderOrS3Read(missingVersion);
+
+        var nullVersion = pinnedParameterWorkerValues();
+        nullVersion.put("tpf.dependency.bindings.s3-uri", validUri);
+        nullVersion.put("tpf.dependency.bindings.s3-version-id", "null");
+        nullVersion.put("tpf.dependency.bindings.digest", manifestDigest);
+        assertNoProviderOrS3Read(nullVersion);
+
+        var missingDigest = pinnedParameterWorkerValues();
+        missingDigest.put("tpf.dependency.bindings.s3-uri", validUri);
+        missingDigest.put("tpf.dependency.bindings.s3-version-id", validVersionId);
+        assertNoProviderOrS3Read(missingDigest);
+
+        var badDigestFormat = pinnedParameterWorkerValues();
+        badDigestFormat.put("tpf.dependency.bindings.s3-uri", validUri);
+        badDigestFormat.put("tpf.dependency.bindings.s3-version-id", validVersionId);
+        badDigestFormat.put("tpf.dependency.bindings.digest", "md5:1234");
+        assertNoProviderOrS3Read(badDigestFormat);
+
+        var versionWithoutUri = pinnedParameterWorkerValues();
+        versionWithoutUri.put("tpf.dependency.bindings.s3-version-id", validVersionId);
+        assertNoProviderOrS3Read(versionWithoutUri);
+
+        // 3. Invalid / non-s3:// URIs -> fail closed BEFORE any S3 or SSM call
+        for (String badUri : List.of(
+            "https://tpf-r4-ohio-releases.s3.amazonaws.com/tpf/deps/bindings.json",
+            "http://tpf-r4-ohio-releases/tpf/deps/bindings.json",
+            "file:///tmp/bindings.json",
+            "S3://tpf-r4-ohio-releases/tpf/deps/bindings.json",
+            "s3://tpf-r4-ohio-releases",
+            "s3://tpf-r4-ohio-releases/",
+            "s3:///tpf/deps/bindings.json",
+            "s3://BAD_BUCKET/tpf/deps/bindings.json",
+            "s3://bad..bucket/tpf/deps/bindings.json",
+            "s3://tpf-r4-ohio-releases/tpf/deps/../secret.json",
+            "s3://tpf-r4-ohio-releases/tpf/deps/./bindings.json",
+            "s3://tpf-r4-ohio-releases/tpf/deps/%2e%2e/secret.json",
+            "s3://tpf-r4-ohio-releases/tpf/deps/%2f/secret.json",
+            "s3://tpf-r4-ohio-releases/tpf/deps//bindings.json",
+            "s3://tpf-r4-ohio-releases/tpf/deps/bindings.json/",
+            "s3://tpf-r4-ohio-releases/tpf/deps/bindings.json?versionId=1",
+            "s3://tpf-r4-ohio-releases/tpf/deps/bindings.json#frag",
+            "s3://tpf-r4-ohio-releases/tpf\\deps\\bindings.json",
+            "s3://tpf-r4-ohio-releases/tpf/deps/bindings.json\r\n",
+            "s3://tpf-r4-ohio-releases/tpf/deps/bindings with space.json")) {
+            var bad = pinnedParameterWorkerValues();
+            bad.put("tpf.dependency.bindings.s3-uri", badUri);
+            bad.put("tpf.dependency.bindings.s3-version-id", validVersionId);
+            bad.put("tpf.dependency.bindings.digest", manifestDigest);
+            assertNoProviderOrS3Read(bad);
+        }
+
+        // 4. Digest mismatch -> fails closed BEFORE JSON parsing or SSM reads!
+        var digestMismatch = pinnedParameterWorkerValues();
+        digestMismatch.put("tpf.dependency.bindings.s3-uri", validUri);
+        digestMismatch.put("tpf.dependency.bindings.s3-version-id", validVersionId);
+        digestMismatch.put("tpf.dependency.bindings.digest", "sha256:" + "0".repeat(64));
+        var mismatchSsmCalls = new ArrayList<GetParameterRequest>();
+        assertThatThrownBy(() -> new SmallRyeConfigBuilder()
+            .withSources(new PropertiesConfigSource(digestMismatch, "deployment", 300))
+            .withSources(new AwsDurableDeploymentConfigSourceFactory(
+                req -> { throw new AssertionError("No Secrets Manager call expected"); },
+                req -> { mismatchSsmCalls.add(req); return validParameterResponse(req); },
+                req -> s3Response(validVersionId, "not even json! {".getBytes(StandardCharsets.UTF_8))))
+            .build())
+            .isInstanceOf(IllegalArgumentException.class)
+            .hasMessageContaining("digest does not match");
+        assertThat(mismatchSsmCalls).isEmpty();
+
+        // 5. Returned S3 VersionId mismatch -> fails closed BEFORE SSM reads!
+        var validS3Values = pinnedParameterWorkerValues();
+        validS3Values.put("tpf.dependency.bindings.s3-uri", validUri);
+        validS3Values.put("tpf.dependency.bindings.s3-version-id", validVersionId);
+        validS3Values.put("tpf.dependency.bindings.digest", manifestDigest);
+        assertThatThrownBy(() -> new SmallRyeConfigBuilder()
+            .withSources(new PropertiesConfigSource(validS3Values, "deployment", 300))
+            .withSources(new AwsDurableDeploymentConfigSourceFactory(
+                req -> { throw new AssertionError("No Secrets Manager call expected"); },
+                req -> { throw new AssertionError("No SSM call expected"); },
+                req -> s3Response("different-version-id", manifestJson.getBytes(StandardCharsets.UTF_8))))
+            .build())
+            .isInstanceOf(IllegalStateException.class)
+            .hasMessageContaining("version differs");
+
+        // 6. Manifest exceeding 256 KiB (both ContentLength header and raw stream > 262,144 bytes) & empty 0-byte manifest
+        assertThatThrownBy(() -> new SmallRyeConfigBuilder()
+            .withSources(new PropertiesConfigSource(validS3Values, "deployment", 300))
+            .withSources(new AwsDurableDeploymentConfigSourceFactory(
+                req -> { throw new AssertionError("No Secrets Manager call expected"); },
+                req -> { throw new AssertionError("No SSM call expected"); },
+                req -> new ResponseInputStream<>(
+                    GetObjectResponse.builder().versionId(validVersionId).contentLength(262_145L).build(),
+                    AbortableInputStream.create(new ByteArrayInputStream(new byte[10])))))
+            .build())
+            .isInstanceOf(IllegalStateException.class)
+            .hasMessageContaining("256 KiB");
+
+        byte[] oversized = new byte[262_145];
+        assertThatThrownBy(() -> new SmallRyeConfigBuilder()
+            .withSources(new PropertiesConfigSource(validS3Values, "deployment", 300))
+            .withSources(new AwsDurableDeploymentConfigSourceFactory(
+                req -> { throw new AssertionError("No Secrets Manager call expected"); },
+                req -> { throw new AssertionError("No SSM call expected"); },
+                req -> new ResponseInputStream<>(
+                    GetObjectResponse.builder().versionId(validVersionId).build(),
+                    AbortableInputStream.create(new ByteArrayInputStream(oversized)))))
+            .build())
+            .isInstanceOf(IllegalStateException.class)
+            .hasMessageContaining("byte bounds");
+
+        assertThatThrownBy(() -> new SmallRyeConfigBuilder()
+            .withSources(new PropertiesConfigSource(validS3Values, "deployment", 300))
+            .withSources(new AwsDurableDeploymentConfigSourceFactory(
+                req -> { throw new AssertionError("No Secrets Manager call expected"); },
+                req -> { throw new AssertionError("No SSM call expected"); },
+                req -> s3Response(validVersionId, new byte[0])))
+            .build())
+            .isInstanceOf(IllegalStateException.class)
+            .hasMessageContaining("byte bounds");
+
+        // 7. S3 SDK failure fails closed without leaking provider error text or cause
+        assertThatThrownBy(() -> new SmallRyeConfigBuilder()
+            .withSources(new PropertiesConfigSource(validS3Values, "deployment", 300))
+            .withSources(new AwsDurableDeploymentConfigSourceFactory(
+                req -> { throw new AssertionError("No Secrets Manager call expected"); },
+                req -> { throw new AssertionError("No SSM call expected"); },
+                req -> { throw new RuntimeException("S3 AccessDenied: private-bucket-token-999"); }))
+            .build())
+            .isInstanceOf(IllegalStateException.class)
+            .hasMessage("Pinned dependency bindings S3 manifest could not be loaded")
+            .hasMessageNotContaining("private-bucket-token-999")
+            .hasNoCause();
+
+        // 8. Coordinator modes (QUEUE_ASYNC & shared-rest), transition-worker-only, and unvalidated reject s3-uri & s3-version-id
+        var queueCoordinator = validConfiguration();
+        queueCoordinator.put("tpf.dependency.bindings.s3-uri", validUri);
+        queueCoordinator.put("tpf.dependency.bindings.s3-version-id", validVersionId);
+        queueCoordinator.put("tpf.dependency.bindings.digest", manifestDigest);
+        assertNoProviderOrS3Read(queueCoordinator);
+
+        var sharedRestCoordinator = validConfiguration();
+        sharedRestCoordinator.put("tpf.aws.durable.shared-rest-coordination", "true");
+        sharedRestCoordinator.put("tpf.aws.durable.rest-signing-region", "us-east-1");
+        sharedRestCoordinator.put("pipeline.orchestrator.control-plane.enabled", "true");
+        sharedRestCoordinator.put("pipeline.orchestrator.control-plane.require-remote-worker", "true");
+        sharedRestCoordinator.put("pipeline.orchestrator.control-plane.payload-materialization", "SERIALIZED");
+        sharedRestCoordinator.put("pipeline.orchestrator.worker.targeting-mode", "registered-rest");
+        sharedRestCoordinator.put("tpf.dependency.bindings.s3-uri", validUri);
+        sharedRestCoordinator.put("tpf.dependency.bindings.s3-version-id", validVersionId);
+        sharedRestCoordinator.put("tpf.dependency.bindings.digest", manifestDigest);
+        assertNoProviderOrS3Read(sharedRestCoordinator);
+
+        var transitionOnly = new HashMap<String, String>();
+        transitionOnly.put("tpf.aws.durable.transition-worker-only", "true");
+        transitionOnly.put("quarkus.lambda.handler", "aws-durable-transition-worker");
+        transitionOnly.put("pipeline.orchestrator.mode", "SYNC");
+        transitionOnly.put("pipeline.orchestrator.process-loops-disabled", "true");
+        transitionOnly.put("pipeline.orchestrator.pipeline-id", "p1");
+        transitionOnly.put("pipeline.orchestrator.release-version", "1");
+        transitionOnly.put("pipeline.orchestrator.sqs.region", "us-east-2");
+        transitionOnly.put("pipeline.orchestrator.worker.sqs.response-queue-url", "https://sqs.example/q");
+        transitionOnly.put("pipeline.orchestrator.worker.sqs.shared-secret-ref", "config:ref");
+        transitionOnly.put("tpf.dependency.bindings.s3-uri", validUri);
+        assertNoProviderOrS3Read(transitionOnly);
+
+        var unvalidated = new HashMap<String, String>();
+        unvalidated.put("tpf.dependency.bindings.s3-uri", validUri);
+        unvalidated.put("tpf.dependency.bindings.s3-version-id", validVersionId);
+        unvalidated.put("tpf.dependency.bindings.digest", manifestDigest);
+        assertNoProviderOrS3Read(unvalidated);
+
+        // App-config / app-secrets bundles must also reject tpf.dependency.bindings.s3-* reserved keys
+        assertThat(AwsDurableDeploymentConfigSourceFactory.isReservedAppKey("tpf.dependency.bindings.s3-uri")).isTrue();
+        assertThat(AwsDurableDeploymentConfigSourceFactory.isReservedAppKey("TPF_DEPENDENCY_BINDINGS_S3_URI")).isTrue();
+        assertThat(AwsDurableDeploymentConfigSourceFactory.isReservedAppKey("tpf.dependency.bindings.s3-version-id")).isTrue();
+    }
+
+    private static ResponseInputStream<GetObjectResponse> s3Response(String versionId, byte[] bytes) {
+        return new ResponseInputStream<>(
+            GetObjectResponse.builder().versionId(versionId).contentLength((long) bytes.length).build(),
+            AbortableInputStream.create(new ByteArrayInputStream(bytes)));
+    }
+
+    private void assertNoProviderOrS3Read(Map<String, String> values) {
+        var secrets = new ArrayList<GetSecretValueRequest>();
+        var parameters = new ArrayList<GetParameterRequest>();
+        var s3Calls = new ArrayList<GetObjectRequest>();
+        assertThatThrownBy(() -> new SmallRyeConfigBuilder()
+            .withMapping(PipelineOrchestratorConfig.class)
+            .withSources(new PropertiesConfigSource(values, "deployment", 300))
+            .withSources(new AwsDurableDeploymentConfigSourceFactory(
+                req -> { secrets.add(req); throw new AssertionError("No Secrets Manager call expected"); },
+                req -> { parameters.add(req); throw new AssertionError("No SSM call expected"); },
+                req -> { s3Calls.add(req); throw new AssertionError("No S3 call expected"); }))
+            .build())
+            .isInstanceOf(IllegalArgumentException.class)
+            .hasMessageNotContaining(SECRET);
+        assertThat(secrets).isEmpty();
+        assertThat(parameters).isEmpty();
+        assertThat(s3Calls).isEmpty();
     }
 
     private static String singleBindingEntry(String bindingId, String arn, int credVersion, int maxPool) {
