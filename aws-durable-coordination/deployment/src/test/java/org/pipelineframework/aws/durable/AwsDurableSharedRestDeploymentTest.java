@@ -251,10 +251,16 @@ class AwsDurableSharedRestDeploymentTest {
             assertEquals("!Or", isSnapStart.getTag().getValue());
             var orArgs = assertInstanceOf(SequenceNode.class, isSnapStart).getValue();
             assertEquals(2, orArgs.size());
-            assertEquals("java21", assertInstanceOf(ScalarNode.class,
-                assertInstanceOf(SequenceNode.class, orArgs.get(0)).getValue().get(1)).getValue());
-            assertEquals("java25", assertInstanceOf(ScalarNode.class,
-                assertInstanceOf(SequenceNode.class, orArgs.get(1)).getValue().get(1)).getValue());
+            var expectedRuntimes = java.util.List.of("java21", "java25");
+            for (int i = 0; i < expectedRuntimes.size(); i++) {
+                var equalsNode = orArgs.get(i);
+                assertEquals("!Equals", equalsNode.getTag().getValue());
+                var eqArgs = assertInstanceOf(SequenceNode.class, equalsNode).getValue();
+                assertEquals(2, eqArgs.size());
+                assertEquals("!Ref", eqArgs.get(0).getTag().getValue());
+                assertEquals("LambdaRuntime", assertInstanceOf(ScalarNode.class, eqArgs.get(0)).getValue());
+                assertEquals(expectedRuntimes.get(i), assertInstanceOf(ScalarNode.class, eqArgs.get(1)).getValue());
+            }
 
             var resources = assertInstanceOf(MappingNode.class, navigate(root, "Resources"));
             int functionCount = 0;
@@ -277,10 +283,10 @@ class AwsDurableSharedRestDeploymentTest {
             assertEquals(10, functionCount);
 
             // Confirm aliases and version-qualified triggers continue targeting published versions (never $LATEST).
-            assertEquals("DurableVersion.Version", assertInstanceOf(ScalarNode.class,
-                navigate(root, "Resources", "DurableAliasResource", "Properties", "FunctionVersion")).getValue());
-            assertEquals("LifecycleVersion.Version", assertInstanceOf(ScalarNode.class,
-                navigate(root, "Resources", "LifecycleAlias", "Properties", "FunctionVersion")).getValue());
+            assertIntrinsic(root, "!GetAtt", "DurableVersion.Version",
+                "Resources", "DurableAliasResource", "Properties", "FunctionVersion");
+            assertIntrinsic(root, "!GetAtt", "LifecycleVersion.Version",
+                "Resources", "LifecycleAlias", "Properties", "FunctionVersion");
             assertEquals("lifecycle", assertInstanceOf(ScalarNode.class,
                 navigate(root, "Resources", "LifecycleUrl", "Properties", "Qualifier")).getValue());
         }
