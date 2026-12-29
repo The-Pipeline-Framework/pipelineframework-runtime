@@ -236,6 +236,56 @@ class AwsDurableSharedRestDeploymentTest {
         }
     }
 
+    @Test
+    void everyLambdaFunctionEnablesSnapStartOnPublishedVersionsWithoutNewParameters() throws Exception {
+        try (var input = getClass().getResourceAsStream("/aws-durable-shared-rest.yaml")) {
+            assertNotNull(input);
+            var root = new Yaml().compose(new InputStreamReader(input, StandardCharsets.UTF_8));
+            var parameters = assertInstanceOf(MappingNode.class, navigate(root, "Parameters"));
+            assertFalse(parameters.getValue().stream().anyMatch(pair ->
+                pair.getKeyNode() instanceof ScalarNode scalar
+                    && scalar.getValue().toLowerCase(java.util.Locale.ROOT).contains("snapstart")),
+                "Must not add new SnapStart CloudFormation Parameters");
+
+            var isSnapStart = navigate(root, "Conditions", "IsJavaSnapStartRuntime");
+            assertEquals("!Or", isSnapStart.getTag().getValue());
+            var orArgs = assertInstanceOf(SequenceNode.class, isSnapStart).getValue();
+            assertEquals(2, orArgs.size());
+            assertEquals("java21", assertInstanceOf(ScalarNode.class,
+                assertInstanceOf(SequenceNode.class, orArgs.get(0)).getValue().get(1)).getValue());
+            assertEquals("java25", assertInstanceOf(ScalarNode.class,
+                assertInstanceOf(SequenceNode.class, orArgs.get(1)).getValue().get(1)).getValue());
+
+            var resources = assertInstanceOf(MappingNode.class, navigate(root, "Resources"));
+            int functionCount = 0;
+            for (var entry : resources.getValue()) {
+                if (!(entry.getValueNode() instanceof MappingNode resource)) continue;
+                var type = findValue(resource, "Type");
+                if (!(type instanceof ScalarNode s && "AWS::Lambda::Function".equals(s.getValue()))) continue;
+                functionCount++;
+                String name = assertInstanceOf(ScalarNode.class, entry.getKeyNode()).getValue();
+                var snapStart = navigate(resource, "Properties", "SnapStart");
+                assertEquals("!If", snapStart.getTag().getValue(), name);
+                var branch = assertInstanceOf(SequenceNode.class, snapStart).getValue();
+                assertEquals("IsJavaSnapStartRuntime", assertInstanceOf(ScalarNode.class, branch.get(0)).getValue(), name);
+                var enabled = assertInstanceOf(MappingNode.class, branch.get(1));
+                assertEquals("PublishedVersions",
+                    assertInstanceOf(ScalarNode.class, findValue(enabled, "ApplyOn")).getValue(), name);
+                assertEquals("!Ref", branch.get(2).getTag().getValue(), name);
+                assertEquals("AWS::NoValue", assertInstanceOf(ScalarNode.class, branch.get(2)).getValue(), name);
+            }
+            assertEquals(10, functionCount);
+
+            // Confirm aliases and version-qualified triggers continue targeting published versions (never $LATEST).
+            assertEquals("DurableVersion.Version", assertInstanceOf(ScalarNode.class,
+                navigate(root, "Resources", "DurableAliasResource", "Properties", "FunctionVersion")).getValue());
+            assertEquals("LifecycleVersion.Version", assertInstanceOf(ScalarNode.class,
+                navigate(root, "Resources", "LifecycleAlias", "Properties", "FunctionVersion")).getValue());
+            assertEquals("lifecycle", assertInstanceOf(ScalarNode.class,
+                navigate(root, "Resources", "LifecycleUrl", "Properties", "Qualifier")).getValue());
+        }
+    }
+
     private static Node navigate(Node node, String... path) {
         Node current = node;
         for (String key : path) {
