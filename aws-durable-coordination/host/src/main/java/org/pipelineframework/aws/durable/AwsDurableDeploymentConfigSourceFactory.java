@@ -358,6 +358,7 @@ public final class AwsDurableDeploymentConfigSourceFactory implements ConfigSour
         var resolved = new java.util.HashMap<>(settings);
         resolved.putAll(coordinatorCommandEffectTableSettings(context));
         resolved.putAll(sharedCircuitTableSettings(context));
+        resolved.putAll(coordinatorForeignDispatchIntentTableSettings(context));
         if (value(context, PREFIX + "refreshable-rest-targets").isPresent()) {
             requireEqual(context, PREFIX + "refreshable-rest-targets", "true");
             rejectConfigured(context, "rest-target-version", "resume-token-secret-arn", "resume-token-secret-version");
@@ -379,7 +380,7 @@ public final class AwsDurableDeploymentConfigSourceFactory implements ConfigSour
                 throw new IllegalArgumentException("Shared REST configuration accepts only registered worker targets");
             }
             String targetValue = targetProperties.getProperty(key);
-            if (key.endsWith(".shared-secret-ref")) {
+            if (key.endsWith(".shared-secret-ref") || key.endsWith(".connector-shared-secret-ref")) {
                 if (!targetValue.startsWith("config:" + PREFIX + "rest-credential.")) {
                     throw new IllegalArgumentException("Shared REST workers require an immutable credential reference");
                 }
@@ -501,6 +502,26 @@ public final class AwsDurableDeploymentConfigSourceFactory implements ConfigSour
             resolved.put(deferralKey, "PT15M");
         }
         return Map.copyOf(resolved);
+    }
+
+    private Map<String, String> coordinatorForeignDispatchIntentTableSettings(ConfigSourceContext context) {
+        var table = value(context, PREFIX + "foreign-dispatch-intent-table").filter(v -> !v.isBlank());
+        if (table.isEmpty()) {
+            return Map.of();
+        }
+        String tableName = table.orElseThrow();
+        if (!tableName.matches("[A-Za-z0-9_.-]{3,255}")) {
+            throw new IllegalArgumentException("Invalid durable table binding: foreign-dispatch-intent-table");
+        }
+        String storeKey = "pipeline.polyglot.dispatch-intent-store";
+        String tableKey = "pipeline.polyglot.dispatch-intent-table";
+        ConfigValue actualTable = context.getValue(tableKey);
+        if (actualTable != null && actualTable.getConfigSourceOrdinal() >= PINNED_SOURCE_ORDINAL
+            && !tableName.equals(actualTable.getValue())) {
+            throw new IllegalArgumentException(
+                "Coordinator foreign-dispatch-intent table conflicts with effective runtime configuration");
+        }
+        return Map.of(storeKey, "dynamo", tableKey, tableName);
     }
 
     private void rejectConfigured(ConfigSourceContext context, String... suffixes) {

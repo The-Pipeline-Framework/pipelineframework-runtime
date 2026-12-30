@@ -179,6 +179,24 @@ Resources:
         - {AttributeName: revision, KeyType: RANGE}
       PointInTimeRecoverySpecification: {PointInTimeRecoveryEnabled: true}
 
+  ForeignDispatchIntentTable:
+    Type: AWS::DynamoDB::Table
+    DeletionPolicy: Retain
+    UpdateReplacePolicy: Retain
+    Properties:
+      TableName: !Sub '${AWS::StackName}-foreign-dispatch-intent'
+      SSESpecification: {SSEEnabled: true}
+      DeletionProtectionEnabled: true
+      BillingMode: PAY_PER_REQUEST
+      AttributeDefinitions:
+        - {AttributeName: pk, AttributeType: S}
+        - {AttributeName: sk, AttributeType: S}
+      KeySchema:
+        - {AttributeName: pk, KeyType: HASH}
+        - {AttributeName: sk, KeyType: RANGE}
+      PointInTimeRecoverySpecification: {PointInTimeRecoveryEnabled: true}
+      TimeToLiveSpecification: {AttributeName: expiresAtEpochSeconds, Enabled: true}
+
   WorkDlq:
     DeletionPolicy: Retain
     UpdateReplacePolicy: Retain
@@ -294,7 +312,10 @@ Resources:
                 - RefreshableTargets
                 - Effect: Allow
                   Action: lambda:GetAlias
-                  Resource: !Sub 'arn:${AWS::Partition}:lambda:${AWS::Region}:${AWS::AccountId}:function:${WorkerFunctionNamePrefix}*-worker'
+                  Resource:
+                    - !Sub 'arn:${AWS::Partition}:lambda:${AWS::Region}:${AWS::AccountId}:function:${WorkerFunctionNamePrefix}*-worker'
+                    - !Sub 'arn:${AWS::Partition}:lambda:${AWS::Region}:${AWS::AccountId}:function:${WorkerFunctionNamePrefix}*-fn'
+                    - !Sub 'arn:${AWS::Partition}:lambda:${AWS::Region}:${AWS::AccountId}:function:${WorkerFunctionNamePrefix}*-conn'
                 - !Ref 'AWS::NoValue'
               - !If
                 - RefreshableTargets
@@ -307,6 +328,22 @@ Resources:
                 - Effect: Allow
                   Action: lambda:GetFunctionConfiguration
                   Resource: !Sub 'arn:${AWS::Partition}:lambda:${AWS::Region}:${AWS::AccountId}:function:${WorkerFunctionNamePrefix}*:*'
+                - !Ref 'AWS::NoValue'
+              - !If
+                - RefreshableTargets
+                - Effect: Allow
+                  Action: lambda:InvokeFunctionUrl
+                  Resource: !Sub 'arn:${AWS::Partition}:lambda:${AWS::Region}:${AWS::AccountId}:function:${WorkerFunctionNamePrefix}*:release'
+                  Condition:
+                    StringEquals: {'lambda:FunctionUrlAuthType': AWS_IAM}
+                - !Ref 'AWS::NoValue'
+              - !If
+                - RefreshableTargets
+                - Effect: Allow
+                  Action: lambda:InvokeFunction
+                  Resource: !Sub 'arn:${AWS::Partition}:lambda:${AWS::Region}:${AWS::AccountId}:function:${WorkerFunctionNamePrefix}*:release'
+                  Condition:
+                    Bool: {'lambda:InvokedViaFunctionUrl': 'true'}
                 - !Ref 'AWS::NoValue'
               - Effect: Allow
                 Action: [dynamodb:GetItem, dynamodb:PutItem, dynamodb:UpdateItem, dynamodb:DeleteItem, dynamodb:ConditionCheckItem, dynamodb:Query, dynamodb:Scan, dynamodb:BatchGetItem, dynamodb:BatchWriteItem]
@@ -329,6 +366,9 @@ Resources:
               - Effect: Allow
                 Action: [dynamodb:PutItem, dynamodb:Query]
                 Resource: !GetAtt CommandEffectTable.Arn
+              - Effect: Allow
+                Action: [dynamodb:PutItem]
+                Resource: !GetAtt ForeignDispatchIntentTable.Arn
               - Effect: Allow
                 Action: [dynamodb:DescribeStream, dynamodb:GetRecords, dynamodb:GetShardIterator, dynamodb:ListStreams]
                 Resource: [!Ref AwaitInteractionStreamArn, !Ref ExecutionStateStreamArn, !GetAtt CallbackBindingTable.StreamArn]
@@ -518,6 +558,7 @@ Resources:
           TPF_AWS_DURABLE_CALLBACK_RETENTION_SECONDS: '7776000'
           TPF_AWS_DURABLE_BINDING_TABLE: !Ref CallbackBindingTable
           TPF_AWS_DURABLE_COMMAND_EFFECT_TABLE: !Ref CommandEffectTable
+          TPF_AWS_DURABLE_FOREIGN_DISPATCH_INTENT_TABLE: !Ref ForeignDispatchIntentTable
           TPF_AWS_DURABLE_BINDING_STREAM_ARN: !GetAtt CallbackBindingTable.StreamArn
           TPF_AWS_DURABLE_AWAIT_STREAM_ARN: !Ref AwaitInteractionStreamArn
           TPF_AWS_DURABLE_EXECUTION_STREAM_ARN: !Ref ExecutionStateStreamArn
@@ -583,6 +624,7 @@ Resources:
           TPF_AWS_DURABLE_CALLBACK_RETENTION_SECONDS: '7776000'
           TPF_AWS_DURABLE_BINDING_TABLE: !Ref CallbackBindingTable
           TPF_AWS_DURABLE_COMMAND_EFFECT_TABLE: !Ref CommandEffectTable
+          TPF_AWS_DURABLE_FOREIGN_DISPATCH_INTENT_TABLE: !Ref ForeignDispatchIntentTable
           TPF_AWS_DURABLE_BINDING_STREAM_ARN: !GetAtt CallbackBindingTable.StreamArn
           TPF_AWS_DURABLE_AWAIT_STREAM_ARN: !Ref AwaitInteractionStreamArn
           TPF_AWS_DURABLE_EXECUTION_STREAM_ARN: !Ref ExecutionStateStreamArn
@@ -653,6 +695,7 @@ Resources:
           TPF_AWS_DURABLE_CALLBACK_RETENTION_SECONDS: '7776000'
           TPF_AWS_DURABLE_BINDING_TABLE: !Ref CallbackBindingTable
           TPF_AWS_DURABLE_COMMAND_EFFECT_TABLE: !Ref CommandEffectTable
+          TPF_AWS_DURABLE_FOREIGN_DISPATCH_INTENT_TABLE: !Ref ForeignDispatchIntentTable
           TPF_AWS_DURABLE_BINDING_STREAM_ARN: !GetAtt CallbackBindingTable.StreamArn
           TPF_AWS_DURABLE_AWAIT_STREAM_ARN: !Ref AwaitInteractionStreamArn
           TPF_AWS_DURABLE_EXECUTION_STREAM_ARN: !Ref ExecutionStateStreamArn
@@ -718,6 +761,7 @@ Resources:
           TPF_AWS_DURABLE_CALLBACK_RETENTION_SECONDS: '7776000'
           TPF_AWS_DURABLE_BINDING_TABLE: !Ref CallbackBindingTable
           TPF_AWS_DURABLE_COMMAND_EFFECT_TABLE: !Ref CommandEffectTable
+          TPF_AWS_DURABLE_FOREIGN_DISPATCH_INTENT_TABLE: !Ref ForeignDispatchIntentTable
           TPF_AWS_DURABLE_BINDING_STREAM_ARN: !GetAtt CallbackBindingTable.StreamArn
           TPF_AWS_DURABLE_AWAIT_STREAM_ARN: !Ref AwaitInteractionStreamArn
           TPF_AWS_DURABLE_EXECUTION_STREAM_ARN: !Ref ExecutionStateStreamArn
@@ -783,6 +827,7 @@ Resources:
           TPF_AWS_DURABLE_CALLBACK_RETENTION_SECONDS: '7776000'
           TPF_AWS_DURABLE_BINDING_TABLE: !Ref CallbackBindingTable
           TPF_AWS_DURABLE_COMMAND_EFFECT_TABLE: !Ref CommandEffectTable
+          TPF_AWS_DURABLE_FOREIGN_DISPATCH_INTENT_TABLE: !Ref ForeignDispatchIntentTable
           TPF_AWS_DURABLE_BINDING_STREAM_ARN: !GetAtt CallbackBindingTable.StreamArn
           TPF_AWS_DURABLE_AWAIT_STREAM_ARN: !Ref AwaitInteractionStreamArn
           TPF_AWS_DURABLE_EXECUTION_STREAM_ARN: !Ref ExecutionStateStreamArn
@@ -848,6 +893,7 @@ Resources:
           TPF_AWS_DURABLE_CALLBACK_RETENTION_SECONDS: '7776000'
           TPF_AWS_DURABLE_BINDING_TABLE: !Ref CallbackBindingTable
           TPF_AWS_DURABLE_COMMAND_EFFECT_TABLE: !Ref CommandEffectTable
+          TPF_AWS_DURABLE_FOREIGN_DISPATCH_INTENT_TABLE: !Ref ForeignDispatchIntentTable
           TPF_AWS_DURABLE_BINDING_STREAM_ARN: !GetAtt CallbackBindingTable.StreamArn
           TPF_AWS_DURABLE_AWAIT_STREAM_ARN: !Ref AwaitInteractionStreamArn
           TPF_AWS_DURABLE_EXECUTION_STREAM_ARN: !Ref ExecutionStateStreamArn
@@ -913,6 +959,7 @@ Resources:
           TPF_AWS_DURABLE_CALLBACK_RETENTION_SECONDS: '7776000'
           TPF_AWS_DURABLE_BINDING_TABLE: !Ref CallbackBindingTable
           TPF_AWS_DURABLE_COMMAND_EFFECT_TABLE: !Ref CommandEffectTable
+          TPF_AWS_DURABLE_FOREIGN_DISPATCH_INTENT_TABLE: !Ref ForeignDispatchIntentTable
           TPF_AWS_DURABLE_BINDING_STREAM_ARN: !GetAtt CallbackBindingTable.StreamArn
           TPF_AWS_DURABLE_AWAIT_STREAM_ARN: !Ref AwaitInteractionStreamArn
           TPF_AWS_DURABLE_EXECUTION_STREAM_ARN: !Ref ExecutionStateStreamArn
@@ -978,6 +1025,7 @@ Resources:
           TPF_AWS_DURABLE_CALLBACK_RETENTION_SECONDS: '7776000'
           TPF_AWS_DURABLE_BINDING_TABLE: !Ref CallbackBindingTable
           TPF_AWS_DURABLE_COMMAND_EFFECT_TABLE: !Ref CommandEffectTable
+          TPF_AWS_DURABLE_FOREIGN_DISPATCH_INTENT_TABLE: !Ref ForeignDispatchIntentTable
           TPF_AWS_DURABLE_BINDING_STREAM_ARN: !GetAtt CallbackBindingTable.StreamArn
           TPF_AWS_DURABLE_AWAIT_STREAM_ARN: !Ref AwaitInteractionStreamArn
           TPF_AWS_DURABLE_EXECUTION_STREAM_ARN: !Ref ExecutionStateStreamArn
@@ -1261,3 +1309,5 @@ Outputs:
   ActionVersionArn: {Value: !Ref ActionVersion}
   CommandEffectTableName: {Value: !Ref CommandEffectTable}
   CommandEffectTableArn: {Value: !GetAtt CommandEffectTable.Arn}
+  ForeignDispatchIntentTableName: {Value: !Ref ForeignDispatchIntentTable}
+  ForeignDispatchIntentTableArn: {Value: !GetAtt ForeignDispatchIntentTable.Arn}

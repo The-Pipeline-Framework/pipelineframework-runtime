@@ -631,6 +631,11 @@ class RegisteredRestWorkerTargetsHotPathTest {
         String artifactId,
         String artifactDigest
     ) implements PipelineOrchestratorConfig.RegisteredRestTargetConfig {
+        @Override public String workerProtocol() {
+            return org.pipelineframework.orchestrator.release.PipelineReleaseDeployment.WORKER_PROTOCOL_REST_V1;
+        }
+        @Override public Optional<String> connectorEndpoint() { return Optional.empty(); }
+        @Override public Optional<String> connectorSharedSecretRef() { return Optional.empty(); }
         @Override public Optional<Integer> memoryMb() { return Optional.of(1024); }
         @Override public Optional<String> lambdaFunctionArn() { return Optional.empty(); }
     }
