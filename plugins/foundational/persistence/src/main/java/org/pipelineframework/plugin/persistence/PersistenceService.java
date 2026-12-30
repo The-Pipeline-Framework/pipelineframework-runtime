@@ -57,6 +57,17 @@ import org.pipelineframework.telemetry.PipelineRetryTelemetry;
  * PersistenceProvider configured in the system.
  */
 public class PersistenceService<T> implements ReactiveStreamSideEffectService<T>, ParallelismHints {
+    private static final Set<String> TRANSIENT_SQL_STATES = Set.of(
+        "25006", // read_only_sql_transaction (failover / demoted replica)
+        "40001", // serialization_failure
+        "40P01", // deadlock_detected
+        "53300", // too_many_connections
+        "53400", // configuration_limit_exceeded
+        "57P01", // admin_shutdown
+        "57P02", // crash_shutdown
+        "57P03"  // cannot_connect_now
+    );
+
     private static final Configurable DEFAULT_RETRY_CLASSIFIER = new Configurable() {
         @Override
         public StepConfig effectiveConfig() {
@@ -502,9 +513,6 @@ public class PersistenceService<T> implements ReactiveStreamSideEffectService<T>
     }
 
     private boolean isTransientDbError(Object representation, Throwable failure) {
-        if (isDeadlineTimeout(failure)) {
-            return true;
-        }
         PersistenceFailureKind kind = classifyWithProvider(representation, failure);
         return switch (kind) {
             case TRANSIENT -> true;
@@ -520,22 +528,6 @@ public class PersistenceService<T> implements ReactiveStreamSideEffectService<T>
             case SECONDARY_UNIQUE_VIOLATION, TRANSIENT, NON_RETRYABLE -> false;
             case UNKNOWN -> isRecoverablePrimaryKeyDuplicate(failure);
         };
-    }
-
-    private static boolean isDeadlineTimeout(Throwable failure) {
-        Throwable current = failure;
-        while (current != null) {
-            if (current instanceof io.smallrye.mutiny.TimeoutException
-                || current instanceof java.util.concurrent.TimeoutException) {
-                return true;
-            }
-            Throwable next = current.getCause();
-            if (next == current) {
-                break;
-            }
-            current = next;
-        }
-        return false;
     }
 
     private <R> Uni<R> executeSingleAttempt(
@@ -662,99 +654,133 @@ public class PersistenceService<T> implements ReactiveStreamSideEffectService<T>
     }
 
     /**
-     * Determines whether a Throwable represents a transient database connectivity issue.
+     * Determines whether a Throwable represents a transient database connectivity or failover issue.
      *
-     * @param failure the throwable to inspect; walks the cause chain checking each message and type for transient DB indicators
-     * @return {@code true} if any exception in the cause chain has a message containing "connection refused", "connection closed",
-     * "timeout", "connection reset", "communications link failure" (case-insensitive) or is of a known transient exception type,
-     * {@code false} otherwise
+     * @param failure the throwable to inspect; walks primary/cause chains and suppressed exceptions cycle-safely
+     * @return {@code true} if the failure graph represents a transient database error without a
+     *         duplicate-key conflict or overriding primary permanent SQLSTATE, {@code false} otherwise
      */
     protected boolean isTransientDbError(Throwable failure) {
-        Throwable current = failure;
-        while (current != null) {
-            // Check if the current exception is of a known transient type
-            if (isKnownTransientExceptionType(current)) {
-                return true;
-            }
+        if (failure == null) {
+            return false;
+        }
+        ArrayDeque<Throwable> primaryPending = new ArrayDeque<>();
+        ArrayDeque<Throwable> suppressedPending = new ArrayDeque<>();
+        Set<Throwable> seen = Collections.newSetFromMap(new IdentityHashMap<>());
+        primaryPending.add(failure);
 
-            // Check for transient indicators in the message (case-insensitive)
-            String msg = current.getMessage();
-            if (msg != null) {
-                String lowerMsg = msg.toLowerCase();
-                if (lowerMsg.contains("connection refused")
-                    || lowerMsg.contains("connection closed")
-                    || lowerMsg.contains("timeout")
-                    || lowerMsg.contains("connection reset")
-                    || lowerMsg.contains("communications link failure")) {
-                    return true;
+        boolean matchedDuplicate = false;
+        boolean matchedPrimaryExplicitTransient = false;
+        boolean matchedSuppressedExplicitTransient = false;
+        boolean matchedPrimaryPermanentSqlState = false;
+        boolean matchedAnyPermanentSqlState = false;
+        boolean matchedTransientMessage = false;
+
+        while (!primaryPending.isEmpty() || !suppressedPending.isEmpty()) {
+            boolean onPrimaryChain = !primaryPending.isEmpty();
+            Throwable current = onPrimaryChain
+                ? primaryPending.removeFirst()
+                : suppressedPending.removeFirst();
+            if (!seen.add(current)) {
+                continue;
+            }
+            String sqlState = extractSqlState(current);
+            if (isDuplicateKeyThrowable(current, sqlState)) {
+                matchedDuplicate = true;
+            }
+            if (isSqlStateBearingException(current) && isPermanentSqlState(sqlState)) {
+                matchedAnyPermanentSqlState = true;
+                if (onPrimaryChain) {
+                    matchedPrimaryPermanentSqlState = true;
                 }
             }
+            if (isKnownTransientExceptionType(current, sqlState)) {
+                if (onPrimaryChain) {
+                    matchedPrimaryExplicitTransient = true;
+                } else {
+                    matchedSuppressedExplicitTransient = true;
+                }
+            } else if (hasTransientErrorMessage(current, sqlState)) {
+                matchedTransientMessage = true;
+            }
 
-            // Move to the cause
-            current = current.getCause();
-
-            // Prevent infinite loops if there's a circular cause
-            if (current == failure) {
-                break;
+            Throwable cause = current.getCause();
+            if (cause != null) {
+                if (onPrimaryChain) {
+                    primaryPending.add(cause);
+                } else {
+                    suppressedPending.add(cause);
+                }
+            }
+            for (Throwable suppressed : current.getSuppressed()) {
+                if (suppressed != null) {
+                    suppressedPending.add(suppressed);
+                }
             }
         }
 
-        return false;
+        if (matchedDuplicate) {
+            return false;
+        }
+        if (matchedPrimaryExplicitTransient) {
+            return true;
+        }
+        if (matchedPrimaryPermanentSqlState) {
+            return false;
+        }
+        if (matchedSuppressedExplicitTransient) {
+            return true;
+        }
+        return matchedTransientMessage && !matchedAnyPermanentSqlState;
     }
 
     /**
-     * Determines if the given exception is of a type that indicates a transient database error.
+     * Determines if the given exception is of a type or SQLSTATE that explicitly indicates a transient database error.
      *
      * @param throwable the exception to check
-     * @return true if the exception type is known to indicate transient database errors
+     * @param sqlState normalized SQLSTATE already extracted from {@code throwable}
+     * @return true if the exception type or SQLSTATE is known to indicate transient database errors
      */
-    private boolean isKnownTransientExceptionType(Throwable throwable) {
-        // SQL transient exceptions and Mutiny/JDK deadline timeouts
+    private boolean isKnownTransientExceptionType(Throwable throwable, String sqlState) {
+        // SQL transient exceptions, Vert.x closed connections, and Mutiny/JDK deadline timeouts
         if (throwable instanceof java.sql.SQLTransientException
             || throwable instanceof io.smallrye.mutiny.TimeoutException
-            || throwable instanceof java.util.concurrent.TimeoutException) {
+            || throwable instanceof java.util.concurrent.TimeoutException
+            || isHierarchyInstanceOf(throwable, "io.vertx.sqlclient.ClosedConnectionException")) {
             return true;
         }
 
-        // Hibernate Reactive specific transient exceptions (if they exist)
-        // Check for common Hibernate and database driver transient exceptions
-        String throwableClassName = throwable.getClass().getName();
-        if (throwableClassName.contains("hibernate") &&
-            (throwableClassName.toLowerCase().contains("transient")
-                || throwableClassName.toLowerCase().contains("connection")
-                || throwableClassName.toLowerCase().contains("timeout"))) {
-            return true;
+        if (isSqlStateBearingException(throwable) && !sqlState.isEmpty()) {
+            if (isTransientSqlState(sqlState)) {
+                return true;
+            }
+            if (isPermanentSqlState(sqlState)) {
+                return false;
+            }
         }
 
-        // PostgreSQL-specific connection-related exceptions
-        if (throwableClassName.equals("org.postgresql.util.PSQLException")) {
-            // Check for SQL state codes that indicate connection issues
-            // 08xxx = Connection Exception
-            try {
-                java.lang.reflect.Method getSQLStateMethod = throwable.getClass().getMethod("getSQLState");
-                Object result = getSQLStateMethod.invoke(throwable);
-                if (result != null) {
-                    String sqlState = result.toString();
-                    if (sqlState != null && sqlState.startsWith("08")) {
-                        return true;
-                    }
-                }
-            } catch (Exception e) {
-                // If we can't access the SQL state through reflection, fall back to message inspection
-                String message = throwable.getMessage();
-                if (message != null) {
-                    String lowerMessage = message.toLowerCase();
-                    // Check for connection-related keywords in PostgreSQL exception messages
-                    if (lowerMessage.contains("connection refused") ||
-                        lowerMessage.contains("connection closed") ||
-                        lowerMessage.contains("connection lost") ||
-                        lowerMessage.contains("terminating connection") ||
-                        lowerMessage.contains("connection timeout")) {
-                        return true;
-                    }
+        if (isPgException(throwable)) {
+            String message = throwable.getMessage();
+            if (message == null || message.isBlank()) {
+                message = invokeStringGetter(throwable, "getErrorMessage");
+            }
+            if (message != null) {
+                String lowerMessage = message.toLowerCase(java.util.Locale.ROOT);
+                if (lowerMessage.contains("terminating connection")
+                    || lowerMessage.contains("connection lost")) {
+                    return true;
                 }
             }
-            return false; // Only return true for actual connection-related PSQLExceptions
+        }
+
+        String throwableClassName = throwable.getClass().getName();
+        // Hibernate Reactive specific transient exceptions (if they exist)
+        // Check for common Hibernate and database driver transient exceptions
+        if (throwableClassName.contains("hibernate") &&
+            (throwableClassName.toLowerCase(java.util.Locale.ROOT).contains("transient")
+                || throwableClassName.toLowerCase(java.util.Locale.ROOT).contains("connection")
+                || throwableClassName.toLowerCase(java.util.Locale.ROOT).contains("timeout"))) {
+            return true;
         }
 
         // MySQL-specific connection exceptions (more specific than just checking package name)
@@ -780,7 +806,7 @@ public class PersistenceService<T> implements ReactiveStreamSideEffectService<T>
                 // Check if the message indicates a connection issue
                 String message = throwable.getMessage();
                 if (message != null) {
-                    String lowerMessage = message.toLowerCase();
+                    String lowerMessage = message.toLowerCase(java.util.Locale.ROOT);
                     // Common connection-related messages in SQL Server exceptions
                     return lowerMessage.contains("connection timed out") ||
                             lowerMessage.contains("connection reset") ||
@@ -793,6 +819,78 @@ public class PersistenceService<T> implements ReactiveStreamSideEffectService<T>
         }
 
         return false;
+    }
+
+    private boolean hasTransientErrorMessage(Throwable throwable, String sqlState) {
+        if (isSqlStateBearingException(throwable) && isPermanentSqlState(sqlState)) {
+            return false;
+        }
+        String msg = throwable.getMessage();
+        if (msg == null) {
+            return false;
+        }
+        String lowerMsg = msg.toLowerCase(java.util.Locale.ROOT);
+        return lowerMsg.contains("connection refused")
+            || lowerMsg.contains("connection closed")
+            || lowerMsg.contains("timeout")
+            || lowerMsg.contains("connection reset")
+            || lowerMsg.contains("communications link failure");
+    }
+
+    private boolean isSqlStateBearingException(Throwable throwable) {
+        return throwable instanceof java.sql.SQLException
+            || isHierarchyInstanceOf(throwable, "io.vertx.sqlclient.DatabaseException")
+            || isPgException(throwable);
+    }
+
+    private boolean isPgException(Throwable throwable) {
+        return isHierarchyInstanceOf(throwable, "io.vertx.pgclient.PgException")
+            || isHierarchyInstanceOf(throwable, "org.postgresql.util.PSQLException");
+    }
+
+    private static boolean isHierarchyInstanceOf(Throwable throwable, String targetClassName) {
+        for (Class<?> current = throwable.getClass(); current != null; current = current.getSuperclass()) {
+            if (targetClassName.equals(current.getName())) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    private String extractSqlState(Throwable throwable) {
+        if (throwable instanceof java.sql.SQLException sqlException) {
+            return normalizeSqlState(sqlException.getSQLState());
+        }
+        String state = normalizeSqlState(invokeStringGetter(throwable, "getSqlState"));
+        if (!state.isEmpty()) {
+            return state;
+        }
+        state = normalizeSqlState(invokeStringGetter(throwable, "getSQLState"));
+        if (!state.isEmpty()) {
+            return state;
+        }
+        return normalizeSqlState(invokeStringGetter(throwable, "getCode"));
+    }
+
+    private static String normalizeSqlState(String value) {
+        if (value == null) {
+            return "";
+        }
+        String trimmed = value.trim();
+        return trimmed.isEmpty() ? "" : trimmed.toUpperCase(java.util.Locale.ROOT);
+    }
+
+    private static boolean isTransientSqlState(String sqlState) {
+        return !sqlState.isEmpty()
+            && (sqlState.startsWith("08") || TRANSIENT_SQL_STATES.contains(sqlState));
+    }
+
+    private static boolean isPermanentSqlState(String sqlState) {
+        return !sqlState.isEmpty()
+            && (sqlState.startsWith("22")
+                || sqlState.startsWith("23")
+                || sqlState.startsWith("28")
+                || sqlState.startsWith("42"));
     }
 
     private boolean isDuplicateKeyError(Throwable failure) {
@@ -903,7 +1001,11 @@ public class PersistenceService<T> implements ReactiveStreamSideEffectService<T>
     }
 
     private boolean isDuplicateKeyThrowable(Throwable throwable) {
-        return isMysqlDuplicateThrowable(throwable) || isStandardDuplicateKeyThrowable(throwable);
+        return isDuplicateKeyThrowable(throwable, extractSqlState(throwable));
+    }
+
+    private boolean isDuplicateKeyThrowable(Throwable throwable, String sqlState) {
+        return isMysqlDuplicateThrowable(throwable) || isStandardDuplicateKeyThrowable(throwable, sqlState);
     }
 
     private boolean isMysqlDuplicateThrowable(Throwable throwable) {
@@ -919,13 +1021,11 @@ public class PersistenceService<T> implements ReactiveStreamSideEffectService<T>
     }
 
     private boolean isStandardDuplicateKeyThrowable(Throwable throwable) {
-        if (throwable instanceof java.sql.SQLException sqlException
-            && isDuplicateKeySqlState(sqlException.getSQLState())) {
-            return true;
-        }
-        if (hasDuplicateKeySqlState(throwable, "getSQLState")
-            || hasDuplicateKeySqlState(throwable, "getSqlState")
-            || hasDuplicateKeySqlState(throwable, "getCode")) {
+        return isStandardDuplicateKeyThrowable(throwable, extractSqlState(throwable));
+    }
+
+    private boolean isStandardDuplicateKeyThrowable(Throwable throwable, String sqlState) {
+        if ("23505".equals(sqlState)) {
             return true;
         }
         return hasDuplicateKeyText(throwable.getMessage())
@@ -934,7 +1034,8 @@ public class PersistenceService<T> implements ReactiveStreamSideEffectService<T>
     }
 
     private boolean isMysqlDuplicateErrorCode(Throwable throwable) {
-        return "1062".equals(invokeStringGetter(throwable, "getErrorCode"));
+        return "1062".equals(invokeStringGetter(throwable, "getErrorCode"))
+            || "1062".equals(invokeStringGetter(throwable, "getCode"));
     }
 
     private static boolean hasMysqlDuplicateEntryText(String value) {
@@ -944,23 +1045,62 @@ public class PersistenceService<T> implements ReactiveStreamSideEffectService<T>
         return value.toLowerCase(java.util.Locale.ROOT).contains("duplicate entry");
     }
 
-    private boolean hasDuplicateKeySqlState(Throwable throwable, String methodName) {
-        String value = invokeStringGetter(throwable, methodName);
-        return isDuplicateKeySqlState(value);
-    }
-
-    private boolean isDuplicateKeySqlState(String value) {
-        return "23505".equals(value);
-    }
-
     private String invokeStringGetter(Throwable throwable, String methodName) {
+        java.lang.reflect.Method method = findAccessibleNoArgMethod(throwable, methodName);
+        if (method == null) {
+            return "";
+        }
         try {
-            java.lang.reflect.Method method = throwable.getClass().getMethod(methodName);
             Object value = method.invoke(throwable);
             return value == null ? "" : value.toString();
         } catch (ReflectiveOperationException ignored) {
             return "";
         }
+    }
+
+    private static java.lang.reflect.Method findAccessibleNoArgMethod(Throwable throwable, String methodName) {
+        Class<?> startType = throwable.getClass();
+        java.lang.reflect.Method direct;
+        try {
+            direct = startType.getMethod(methodName);
+        } catch (NoSuchMethodException ignored) {
+            return null;
+        }
+        if (java.lang.reflect.Modifier.isStatic(direct.getModifiers())) {
+            return null;
+        }
+        if (java.lang.reflect.Modifier.isPublic(direct.getModifiers())
+            && java.lang.reflect.Modifier.isPublic(direct.getDeclaringClass().getModifiers())
+            && direct.canAccess(throwable)) {
+            return direct;
+        }
+        ArrayDeque<Class<?>> queue = new ArrayDeque<>();
+        Set<Class<?>> visited = Collections.newSetFromMap(new IdentityHashMap<>());
+        queue.add(startType);
+        while (!queue.isEmpty()) {
+            Class<?> current = queue.removeFirst();
+            if (!visited.add(current)) {
+                continue;
+            }
+            if (java.lang.reflect.Modifier.isPublic(current.getModifiers())) {
+                try {
+                    java.lang.reflect.Method candidate = current.getDeclaredMethod(methodName);
+                    if (java.lang.reflect.Modifier.isPublic(candidate.getModifiers())
+                        && !java.lang.reflect.Modifier.isStatic(candidate.getModifiers())
+                        && candidate.canAccess(throwable)) {
+                        return candidate;
+                    }
+                } catch (NoSuchMethodException ignored) {
+                    // Continue searching public superclasses/interfaces.
+                }
+            }
+            Class<?> superclass = current.getSuperclass();
+            if (superclass != null) {
+                queue.add(superclass);
+            }
+            Collections.addAll(queue, current.getInterfaces());
+        }
+        return direct.canAccess(throwable) ? direct : null;
     }
 
     private boolean hasDuplicateKeyText(String value) {
