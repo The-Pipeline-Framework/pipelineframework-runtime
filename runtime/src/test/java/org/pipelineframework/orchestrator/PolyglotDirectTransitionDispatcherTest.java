@@ -771,6 +771,86 @@ class PolyglotDirectTransitionDispatcherTest {
             "Unexpected error message: " + err.getMessage());
     }
 
+    @Test
+    void legacyProxyTargetReturningNullForOptionalPolyglotMethodsDoesNotThrow() {
+        Map<String, String> fields = Map.of(
+            "tenantId", "tenant-1",
+            "pipelineId", "java-pipe",
+            "contractVersion", "sha256:" + "2".repeat(64),
+            "releaseVersion", "1.0.0",
+            "workerId", "java-w",
+            "protocol", "rest",
+            "endpoint", baseUri.toString(),
+            "sharedSecretRef", "fixture:secret",
+            "artifactId", "java-worker",
+            "artifactDigest", "sha256:" + "b".repeat(64));
+        // Deliberately omit workerProtocol, connectorEndpoint, and connectorSharedSecretRef so the dynamic
+        // proxy returns null (mirroring PackagedRestWorkerCommandProof in the release-maven-plugin IT).
+        PipelineOrchestratorConfig.RegisteredRestTargetConfig legacyProxy =
+            (PipelineOrchestratorConfig.RegisteredRestTargetConfig) java.lang.reflect.Proxy.newProxyInstance(
+                PipelineOrchestratorConfig.RegisteredRestTargetConfig.class.getClassLoader(),
+                new Class<?>[]{PipelineOrchestratorConfig.RegisteredRestTargetConfig.class},
+                (proxy, method, args) -> switch (method.getName()) {
+                    case "toString" -> "legacyProxy";
+                    case "hashCode" -> System.identityHashCode(proxy);
+                    case "equals" -> proxy == args[0];
+                    case "entryId", "memoryMb", "lambdaFunctionArn" -> Optional.empty();
+                    default -> fields.get(method.getName());
+                });
+
+        var runtimeCfg = new SmallRyeConfigBuilder()
+            .withMapping(PipelineOrchestratorConfig.class)
+            .withValidateUnknown(false)
+            .withDefaultValue("pipeline.orchestrator.mode", "QUEUE_ASYNC")
+            .withDefaultValue("pipeline.orchestrator.strict-startup", "false")
+            .withDefaultValue("pipeline.orchestrator.worker.targeting-mode", "registered-rest")
+            .withDefaultValue("pipeline.orchestrator.worker.allow-loopback-http", "true")
+            .build().getConfigMapping(PipelineOrchestratorConfig.class);
+
+        var releases = new InMemoryPipelineReleaseRegistry();
+        var javaRelease = sampleJavaRelease();
+        releases.register(javaRelease).await().indefinitely();
+        var workers = new InMemoryPipelineWorkerRegistry();
+        workers.register(new PipelineWorkerRegistration("tenant-1", "java-pipe", "sha256:" + "2".repeat(64), "1.0.0",
+            "java-w", "rest", baseUri.toString(), "java-worker", "sha256:" + "b".repeat(64)), System.currentTimeMillis())
+            .await().indefinitely();
+
+        var rest = new RestPipelineTransitionWorker(java.net.http.HttpClient.newHttpClient(), new PipelineInvocationRuntime());
+        rest.orchestratorConfig = runtimeCfg;
+        rest.secretResolver = ref -> SECRET;
+
+        var targets = new RegisteredRestWorkerTargets();
+        targets.config = runtimeCfg;
+        targets.releases = releases;
+        targets.workers = workers;
+        targets.rest = rest;
+        targets.contractLoader = new PipelineContractDescriptorLoader() {
+            @Override public Optional<PipelineContractDescriptor> load() { return Optional.of(javaRelease.contract()); }
+        };
+        targets.targetSources = singleInstance(new RegisteredRestWorkerTargetSource() {
+            @Override public boolean enabled() { return true; }
+            @Override public io.smallrye.mutiny.Uni<Map<String, PipelineOrchestratorConfig.RegisteredRestTargetConfig>> snapshot() {
+                return io.smallrye.mutiny.Uni.createFrom().item(Map.of("java", legacyProxy));
+            }
+            @Override public io.smallrye.mutiny.Uni<Void> prepareCredential(String reference) {
+                return io.smallrye.mutiny.Uni.createFrom().voidItem();
+            }
+        });
+
+        try {
+            TransitionCommandEnvelope javaCmd = new TransitionCommandEnvelope(
+                "tenant-1", "exec-legacy-proxy", "java-pipe", "sha256:" + "2".repeat(64), "1.0.0",
+                0, -1, 1, ExecutionResultShape.SINGLE, 1L, "tk-lp", "trace-lp",
+                "java.lang.String", TransitionPayloadEncoding.JSON, "\"hi\"");
+            TransitionResultEnvelope result = targets.executeTransition(javaCmd)
+                .await().atMost(Duration.ofSeconds(10));
+            assertEquals(List.of("java-ok"), result.decodeOutputItems(new JsonTransitionPayloadCodec()));
+            assertEquals(1, javaWorkerCalls.get());
+        } finally {
+            rest.close();
+        }
+    }
+
     private static PipelineReleaseRecord sampleJavaRelease() {
         var contract = new PipelineContractDescriptor(1, "java-pipe", "sha256:" + "2".repeat(64), "hash",
             "COMPUTE", "REST", "java-worker", false, "monolith",

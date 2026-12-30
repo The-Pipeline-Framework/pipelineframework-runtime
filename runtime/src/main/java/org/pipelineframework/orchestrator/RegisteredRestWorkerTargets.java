@@ -114,23 +114,40 @@ public class RegisteredRestWorkerTargets implements PipelineTransitionWorker {
             if (serializedCoordination()) text(target.entryId().orElseThrow(() ->
                 new IllegalArgumentException("Serialized coordination requires a declared Release entry")));
             if (!"rest".equals(target.protocol())) throw new IllegalArgumentException("Registered targeting supports REST only");
-            String wp = target.workerProtocol() == null || target.workerProtocol().isBlank()
-                ? org.pipelineframework.orchestrator.release.PipelineReleaseDeployment.WORKER_PROTOCOL_REST_V1
-                : target.workerProtocol();
+            String wp = workerProtocolOf(target);
             if (!org.pipelineframework.orchestrator.release.PipelineReleaseDeployment.isAllowedWorkerProtocol(wp)) {
                 throw new IllegalArgumentException("Unsupported registered worker-protocol: " + wp);
             }
-            if (target.connectorEndpoint().isPresent() != target.connectorSharedSecretRef().isPresent()) {
+            Optional<String> connEndpoint = connectorEndpointOf(target);
+            Optional<String> connSecretRef = connectorSharedSecretRefOf(target);
+            if (connEndpoint.isPresent() != connSecretRef.isPresent()) {
                 throw new IllegalArgumentException("connector-endpoint and connector-shared-secret-ref must be paired");
             }
-            if (target.connectorEndpoint().isPresent()) {
+            if (connEndpoint.isPresent()) {
                 if (!org.pipelineframework.orchestrator.release.PipelineReleaseDeployment.WORKER_PROTOCOL_POLYGLOT_HOST_V1.equals(wp)) {
                     throw new IllegalArgumentException("connector-endpoint requires worker-protocol=tpf-polyglot-host-v1");
                 }
-                endpoint(target.connectorEndpoint().orElseThrow());
+                endpoint(connEndpoint.orElseThrow());
             }
             endpoint(target.endpoint());
         }
+    }
+
+    private static String workerProtocolOf(PipelineOrchestratorConfig.RegisteredRestTargetConfig target) {
+        String protocol = target.workerProtocol();
+        return protocol == null || protocol.isBlank()
+            ? org.pipelineframework.orchestrator.release.PipelineReleaseDeployment.WORKER_PROTOCOL_REST_V1
+            : protocol;
+    }
+
+    private static Optional<String> connectorEndpointOf(PipelineOrchestratorConfig.RegisteredRestTargetConfig target) {
+        Optional<String> endpoint = target.connectorEndpoint();
+        return endpoint == null ? Optional.empty() : endpoint;
+    }
+
+    private static Optional<String> connectorSharedSecretRefOf(PipelineOrchestratorConfig.RegisteredRestTargetConfig target) {
+        Optional<String> ref = target.connectorSharedSecretRef();
+        return ref == null ? Optional.empty() : ref;
     }
 
     private static String text(String value) {
@@ -280,7 +297,7 @@ public class RegisteredRestWorkerTargets implements PipelineTransitionWorker {
         // Capability encodings describe the wire envelope, not the command's encoded application payload.
         return resolveExecution(request, command.executionId()).chain(selected -> {
             if (org.pipelineframework.orchestrator.release.PipelineReleaseDeployment.WORKER_PROTOCOL_POLYGLOT_HOST_V1
-                .equals(selected.target().workerProtocol())) {
+                .equals(workerProtocolOf(selected.target()))) {
                 if (polyglotDispatchers == null || polyglotDispatchers.isUnsatisfied()) {
                     return Uni.createFrom().failure(new IllegalStateException(
                         "PolyglotDirectTransitionDispatcher is required for worker-protocol=tpf-polyglot-host-v1"));
@@ -292,8 +309,8 @@ public class RegisteredRestWorkerTargets implements PipelineTransitionWorker {
                         release,
                         endpoint(selected.target().endpoint()),
                         selected.target().sharedSecretRef(),
-                        selected.target().connectorEndpoint().map(this::endpoint),
-                        selected.target().connectorSharedSecretRef(),
+                        connectorEndpointOf(selected.target()).map(this::endpoint),
+                        connectorSharedSecretRefOf(selected.target()),
                         onWorkerDispatchStart))
                     .onFailure().invoke(failure -> invalidateVerifiedTarget(selected.cacheKey(), selected.binding()));
             }
@@ -313,7 +330,7 @@ public class RegisteredRestWorkerTargets implements PipelineTransitionWorker {
             operation.contractVersion(), operation.releaseVersion(), "", "");
         return resolveExecution(request, operation.executionId()).chain(selected -> {
             if (org.pipelineframework.orchestrator.release.PipelineReleaseDeployment.WORKER_PROTOCOL_POLYGLOT_HOST_V1
-                .equals(selected.target().workerProtocol())) {
+                .equals(workerProtocolOf(selected.target()))) {
                 return Uni.createFrom().failure(new UnsupportedOperationException(
                     "Pure worker Await value operations are unsupported for worker-protocol=tpf-polyglot-host-v1"));
             }
@@ -745,8 +762,11 @@ public class RegisteredRestWorkerTargets implements PipelineTransitionWorker {
         var target = targets.get(index);
         RequiredCapabilities required = validated.required();
         boolean serialized = serializedCoordination();
+        String targetWorkerProtocol = workerProtocolOf(target);
+        Optional<String> targetConnectorEndpoint = connectorEndpointOf(target);
+        Optional<String> targetConnectorSecretRef = connectorSharedSecretRefOf(target);
         boolean polyglotForKey = org.pipelineframework.orchestrator.release.PipelineReleaseDeployment
-            .WORKER_PROTOCOL_POLYGLOT_HOST_V1.equals(target.workerProtocol());
+            .WORKER_PROTOCOL_POLYGLOT_HOST_V1.equals(targetWorkerProtocol);
         VerifiedPinnedTargetKey cacheKey = serialized && target.entryId().isPresent()
             ? new VerifiedPinnedTargetKey(
                 target.tenantId(),
@@ -759,9 +779,9 @@ public class RegisteredRestWorkerTargets implements PipelineTransitionWorker {
                 target.artifactDigest(),
                 endpoint(target.endpoint()),
                 target.sharedSecretRef(),
-                target.workerProtocol(),
-                target.connectorEndpoint().map(this::endpoint),
-                target.connectorSharedSecretRef(),
+                targetWorkerProtocol,
+                targetConnectorEndpoint.map(this::endpoint),
+                targetConnectorSecretRef,
                 required.awaitAuthority(),
                 required.commandAuthority())
             : null;
@@ -777,8 +797,8 @@ public class RegisteredRestWorkerTargets implements PipelineTransitionWorker {
                 return verifyWarm
                     .chain(() -> {
                         Uni<Void> prep = prepareCredential(target.sharedSecretRef());
-                        if (polyglotForKey && target.connectorSharedSecretRef().isPresent()) {
-                            prep = prep.chain(() -> prepareCredential(target.connectorSharedSecretRef().orElseThrow()));
+                        if (polyglotForKey && targetConnectorSecretRef.isPresent()) {
+                            prep = prep.chain(() -> prepareCredential(targetConnectorSecretRef.orElseThrow()));
                         }
                         return prep;
                     })
@@ -807,13 +827,11 @@ public class RegisteredRestWorkerTargets implements PipelineTransitionWorker {
             });
 
         return bindingUni.chain(binding -> {
-            boolean polyglotTarget = org.pipelineframework.orchestrator.release.PipelineReleaseDeployment
-                .WORKER_PROTOCOL_POLYGLOT_HOST_V1.equals(target.workerProtocol());
             Uni<Void> prep = prepareCredential(target.sharedSecretRef());
-            if (polyglotTarget && target.connectorSharedSecretRef().isPresent()) {
-                prep = prep.chain(() -> prepareCredential(target.connectorSharedSecretRef().orElseThrow()));
+            if (polyglotForKey && targetConnectorSecretRef.isPresent()) {
+                prep = prep.chain(() -> prepareCredential(targetConnectorSecretRef.orElseThrow()));
             }
-            if (polyglotTarget) {
+            if (polyglotForKey) {
                 PipelineWorkerCapability synthesized = new PipelineWorkerCapability(
                     PipelineWorkerCapability.PROTOCOL_VERSION,
                     "rest",
@@ -829,11 +847,9 @@ public class RegisteredRestWorkerTargets implements PipelineTransitionWorker {
             }
             return prep.chain(() -> rest.capabilities(endpoint(target.endpoint()), target.sharedSecretRef()));
         }).chain(capability -> {
-            boolean polyglotTarget = org.pipelineframework.orchestrator.release.PipelineReleaseDeployment
-                .WORKER_PROTOCOL_POLYGLOT_HOST_V1.equals(target.workerProtocol());
             if ((serialized && !capability.workerProtocols().contains("canonical-transition-values-v1"))
-                || (!polyglotTarget && required.awaitAuthority() && !capability.workerProtocols().contains("await-authority-v1"))
-                || (!polyglotTarget && required.commandAuthority() && !capability.workerProtocols().contains(
+                || (!polyglotForKey && required.awaitAuthority() && !capability.workerProtocols().contains("await-authority-v1"))
+                || (!polyglotForKey && required.commandAuthority() && !capability.workerProtocols().contains(
                     org.pipelineframework.command.CommandStepSupport.COMMAND_AUTHORITY_CAPABILITY))
                 || !PipelineWorkerCapability.PROTOCOL_VERSION.equals(capability.protocolVersion())
                 || !"rest".equals(capability.providerName()) || !capability.workerProtocols().contains("rest")
