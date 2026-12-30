@@ -22,6 +22,8 @@ public final class DynamoForeignDispatchIntentStore implements ForeignDispatchIn
     public static final String SK_ATTR = "sk";
     public static final String SK_RESERVE = "RESERVE";
     public static final String SK_SETTLE = "SETTLE";
+    public static final String TTL_ATTR = "expiresAtEpochSeconds";
+    static final long DEFAULT_RETENTION_SECONDS = 30L * 24L * 60L * 60L;
 
     private static final String IMMUTABLE_CONDITION = "attribute_not_exists(#pk) AND attribute_not_exists(#sk)";
     private static final Map<String, String> KEY_NAMES = Map.of("#pk", PK_ATTR, "#sk", SK_ATTR);
@@ -53,6 +55,7 @@ public final class DynamoForeignDispatchIntentStore implements ForeignDispatchIn
         item.put("targetUri", s(intent.targetUri()));
         item.put("requestDigest", s(intent.requestDigest()));
         item.put("createdAtEpochMs", n(intent.createdAtEpochMs()));
+        item.put(TTL_ATTR, n(Math.max(1L, intent.createdAtEpochMs() / 1000L) + DEFAULT_RETENTION_SECONDS));
         try {
             dynamoDb.putItem(PutItemRequest.builder()
                 .tableName(tableName)
@@ -80,6 +83,7 @@ public final class DynamoForeignDispatchIntentStore implements ForeignDispatchIn
         item.put("stepId", s(intent.stepId()));
         item.put("settlementStatus", s(status.name()));
         item.put("settledAtEpochMs", n(settledAtEpochMs));
+        item.put(TTL_ATTR, n(Math.max(1L, settledAtEpochMs / 1000L) + DEFAULT_RETENTION_SECONDS));
         try {
             dynamoDb.putItem(PutItemRequest.builder()
                 .tableName(tableName)

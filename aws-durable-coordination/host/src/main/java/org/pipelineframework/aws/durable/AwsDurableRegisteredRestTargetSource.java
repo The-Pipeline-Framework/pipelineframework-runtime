@@ -178,6 +178,9 @@ public class AwsDurableRegisteredRestTargetSource implements RegisteredRestWorke
             }
             String name = key.substring(field + 1);
             if (!FIELDS.contains(name) && !"protocol".equals(name)
+                && !"worker-protocol".equals(name)
+                && !"connector-endpoint".equals(name)
+                && !"connector-shared-secret-ref".equals(name)
                 && !"memory-mb".equals(name) && !"lambda-function-arn".equals(name)) {
                 throw new IllegalArgumentException("Invalid registered REST routing property");
             }
@@ -188,17 +191,42 @@ public class AwsDurableRegisteredRestTargetSource implements RegisteredRestWorke
         var targets = new HashMap<String, RegisteredRestTargetConfig>();
         grouped.forEach((id, fields) -> {
             String protocol = fields.getOrDefault("protocol", "rest");
+            String workerProtocol = fields.getOrDefault(
+                "worker-protocol",
+                org.pipelineframework.orchestrator.release.PipelineReleaseDeployment.WORKER_PROTOCOL_REST_V1);
             if (!fields.keySet().containsAll(FIELDS) || !"rest".equals(protocol)) {
                 throw new IllegalArgumentException("Incomplete or unsupported REST routing entry");
             }
+            if (!org.pipelineframework.orchestrator.release.PipelineReleaseDeployment.isAllowedWorkerProtocol(workerProtocol)) {
+                throw new IllegalArgumentException("Unsupported worker-protocol: " + workerProtocol);
+            }
             credentialRequest(fields.get("shared-secret-ref"), parameterPrefix);
+            Optional<String> connectorEndpoint = Optional.ofNullable(fields.get("connector-endpoint"))
+                .map(String::trim)
+                .filter(s -> !s.isEmpty());
+            Optional<String> connectorSharedSecretRef = Optional.ofNullable(fields.get("connector-shared-secret-ref"))
+                .map(String::trim)
+                .filter(s -> !s.isEmpty());
+            if (connectorEndpoint.isPresent() != connectorSharedSecretRef.isPresent()) {
+                throw new IllegalArgumentException(
+                    "connector-endpoint and connector-shared-secret-ref must both be supplied or both omitted");
+            }
+            if (connectorEndpoint.isPresent()) {
+                if (!org.pipelineframework.orchestrator.release.PipelineReleaseDeployment.WORKER_PROTOCOL_POLYGLOT_HOST_V1
+                    .equals(workerProtocol)) {
+                    throw new IllegalArgumentException(
+                        "connector-endpoint is permitted only with worker-protocol=tpf-polyglot-host-v1");
+                }
+                credentialRequest(connectorSharedSecretRef.orElseThrow(), parameterPrefix);
+            }
             Optional<Integer> memoryMb = parseOptionalPositiveInt(fields.get("memory-mb"));
             Optional<String> lambdaFunctionArn = Optional.ofNullable(fields.get("lambda-function-arn"))
                 .map(String::trim)
                 .filter(s -> !s.isEmpty());
             targets.put(id, new Target(Optional.of(fields.get("entry-id")), fields.get("tenant-id"),
                 fields.get("pipeline-id"), fields.get("contract-version"), fields.get("release-version"),
-                fields.get("worker-id"), protocol, fields.get("endpoint"), fields.get("shared-secret-ref"),
+                fields.get("worker-id"), protocol, workerProtocol, fields.get("endpoint"), fields.get("shared-secret-ref"),
+                connectorEndpoint, connectorSharedSecretRef,
                 fields.get("artifact-id"), fields.get("artifact-digest"), memoryMb, lambdaFunctionArn));
         });
         return Map.copyOf(targets);
@@ -278,8 +306,10 @@ public class AwsDurableRegisteredRestTargetSource implements RegisteredRestWorke
     }
 
     private record Target(Optional<String> entryId, String tenantId, String pipelineId, String contractVersion,
-                          String releaseVersion, String workerId, String protocol, String endpoint,
-                          String sharedSecretRef, String artifactId, String artifactDigest,
+                          String releaseVersion, String workerId, String protocol, String workerProtocol,
+                          String endpoint, String sharedSecretRef,
+                          Optional<String> connectorEndpoint, Optional<String> connectorSharedSecretRef,
+                          String artifactId, String artifactDigest,
                           Optional<Integer> memoryMb, Optional<String> lambdaFunctionArn)
         implements RegisteredRestTargetConfig {}
 }

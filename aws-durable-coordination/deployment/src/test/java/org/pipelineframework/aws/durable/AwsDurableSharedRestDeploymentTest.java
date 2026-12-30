@@ -52,10 +52,18 @@ class AwsDurableSharedRestDeploymentTest {
         var attachment = worker.required("Resources");
         int platformResources = resources.size() - 1; // The retained-grant loop adds policies only for retained publications.
         assertTrue(resources.has("Fn::ForEach::RetainedWorkerTargetReadPolicies"));
-        assertEquals(Map.of("platform", 59, "expense", 69, "both", 79, "retained", 89),
+        assertEquals(Map.of("platform", 60, "expense", 60 + attachment.size(), "both", 60 + 2 * attachment.size(), "retained", 60 + 3 * attachment.size()),
             Map.of("platform", platformResources, "expense", platformResources + attachment.size(),
                 "both", platformResources + 2 * attachment.size(),
                 "retained", platformResources + 3 * attachment.size()));
+        assertTrue(resources.has("ForeignDispatchIntentTable"));
+        assertEquals("${AWS::StackName}-foreign-dispatch-intent",
+            resources.path("ForeignDispatchIntentTable").path("Properties").path("TableName").asText());
+        assertTrue(shared.path("Outputs").has("ForeignDispatchIntentTableName"));
+        assertTrue(shared.path("Outputs").has("ForeignDispatchIntentTableArn"));
+        assertEquals("ForeignDispatchIntentTable",
+            resources.path("WorkFunction").path("Properties").path("Environment").path("Variables")
+                .path("TPF_AWS_DURABLE_FOREIGN_DISPATCH_INTENT_TABLE").asText());
         assertFalse(resources.has("TransitionWorkerFunction"));
         assertFalse(resources.has("TransitionRequestQueue"));
         assertFalse(shared.path("Parameters").has("PipelineId"));
@@ -77,10 +85,15 @@ class AwsDurableSharedRestDeploymentTest {
             .filter(branch -> "RefreshableTargets".equals(branch.path(0).asText()))
             .map(branch -> branch.path(1)).toList();
 
+        var getAliasResources = refreshableStatements.stream()
+            .filter(statement -> "lambda:GetAlias".equals(statement.path("Action").asText()))
+            .findFirst().orElseThrow().path("Resource");
         assertEquals(
-            java.util.List.of("arn:${AWS::Partition}:lambda:${AWS::Region}:${AWS::AccountId}:function:${WorkerFunctionNamePrefix}*-worker"),
-            refreshableStatements.stream().filter(statement -> "lambda:GetAlias".equals(statement.path("Action").asText()))
-                .map(statement -> statement.path("Resource").asText()).toList());
+            java.util.List.of(
+                "arn:${AWS::Partition}:lambda:${AWS::Region}:${AWS::AccountId}:function:${WorkerFunctionNamePrefix}*-worker",
+                "arn:${AWS::Partition}:lambda:${AWS::Region}:${AWS::AccountId}:function:${WorkerFunctionNamePrefix}*-fn",
+                "arn:${AWS::Partition}:lambda:${AWS::Region}:${AWS::AccountId}:function:${WorkerFunctionNamePrefix}*-conn"),
+            java.util.stream.StreamSupport.stream(getAliasResources.spliterator(), false).map(JsonNode::asText).toList());
         assertEquals(
             java.util.List.of("arn:${AWS::Partition}:lambda:${AWS::Region}:${AWS::AccountId}:function:${WorkerFunctionNamePrefix}*:release"),
             refreshableStatements.stream().filter(statement -> "lambda:GetFunctionUrlConfig".equals(statement.path("Action").asText()))

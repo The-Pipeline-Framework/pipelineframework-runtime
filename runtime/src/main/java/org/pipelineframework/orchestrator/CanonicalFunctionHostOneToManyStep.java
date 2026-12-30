@@ -124,16 +124,36 @@ public final class CanonicalFunctionHostOneToManyStep extends ConfigurableStep
 
     private final Spec spec;
     private final HttpClient httpClient;
+    private final WorkerRestRequestSigner requestSigner;
 
     public CanonicalFunctionHostOneToManyStep(Spec spec, boolean allowLoopbackHttp) {
         this(spec, allowLoopbackHttp, CanonicalFunctionHostSupport.newHttpClient(
-            Objects.requireNonNull(spec, "spec").connectTimeout()));
+            Objects.requireNonNull(spec, "spec").connectTimeout()), null);
+    }
+
+    public CanonicalFunctionHostOneToManyStep(
+        Spec spec,
+        boolean allowLoopbackHttp,
+        WorkerRestRequestSigner requestSigner
+    ) {
+        this(spec, allowLoopbackHttp, CanonicalFunctionHostSupport.newHttpClient(
+            Objects.requireNonNull(spec, "spec").connectTimeout()), requestSigner);
     }
 
     CanonicalFunctionHostOneToManyStep(Spec spec, boolean allowLoopbackHttp, HttpClient httpClient) {
+        this(spec, allowLoopbackHttp, httpClient, null);
+    }
+
+    CanonicalFunctionHostOneToManyStep(
+        Spec spec,
+        boolean allowLoopbackHttp,
+        HttpClient httpClient,
+        WorkerRestRequestSigner requestSigner
+    ) {
         this.spec = Objects.requireNonNull(spec, "spec");
         RegisteredRestWorkerTargets.normalizeOrigin(spec.baseUri().toString(), allowLoopbackHttp);
         this.httpClient = Objects.requireNonNull(httpClient, "httpClient");
+        this.requestSigner = requestSigner;
     }
 
     public Spec spec() {
@@ -301,6 +321,9 @@ public final class CanonicalFunctionHostOneToManyStep extends ConfigurableStep
                 .POST(HttpRequest.BodyPublishers.ofByteArray(requestBytes));
             CanonicalFunctionHostSupport.signHeaders(
                 requestBuilder, spec.sharedSecret(), path, requestBytes, spec.stepId(), spec.stepIndex());
+            if (requestSigner != null) {
+                requestSigner.sign(requestBuilder, requestBytes);
+            }
 
             CompletableFuture<HttpResponse<InputStream>> future = httpClient.sendAsync(
                 requestBuilder.build(), HttpResponse.BodyHandlers.ofInputStream());

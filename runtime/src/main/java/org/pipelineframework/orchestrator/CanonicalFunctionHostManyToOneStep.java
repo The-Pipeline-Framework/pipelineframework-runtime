@@ -107,16 +107,36 @@ public final class CanonicalFunctionHostManyToOneStep extends ConfigurableStep
 
     private final Spec spec;
     private final HttpClient httpClient;
+    private final WorkerRestRequestSigner requestSigner;
 
     public CanonicalFunctionHostManyToOneStep(Spec spec, boolean allowLoopbackHttp) {
         this(spec, allowLoopbackHttp, CanonicalFunctionHostSupport.newHttpClient(
-            Objects.requireNonNull(spec, "spec").requestTimeout()));
+            Objects.requireNonNull(spec, "spec").requestTimeout()), null);
+    }
+
+    public CanonicalFunctionHostManyToOneStep(
+        Spec spec,
+        boolean allowLoopbackHttp,
+        WorkerRestRequestSigner requestSigner
+    ) {
+        this(spec, allowLoopbackHttp, CanonicalFunctionHostSupport.newHttpClient(
+            Objects.requireNonNull(spec, "spec").requestTimeout()), requestSigner);
     }
 
     CanonicalFunctionHostManyToOneStep(Spec spec, boolean allowLoopbackHttp, HttpClient httpClient) {
+        this(spec, allowLoopbackHttp, httpClient, null);
+    }
+
+    CanonicalFunctionHostManyToOneStep(
+        Spec spec,
+        boolean allowLoopbackHttp,
+        HttpClient httpClient,
+        WorkerRestRequestSigner requestSigner
+    ) {
         this.spec = Objects.requireNonNull(spec, "spec");
         RegisteredRestWorkerTargets.normalizeOrigin(spec.baseUri().toString(), allowLoopbackHttp);
         this.httpClient = Objects.requireNonNull(httpClient, "httpClient");
+        this.requestSigner = requestSigner;
     }
 
     public Spec spec() {
@@ -139,6 +159,9 @@ public final class CanonicalFunctionHostManyToOneStep extends ConfigurableStep
     @Override
     public Uni<TypedDurablePayload> applyReduce(Multi<TypedDurablePayload> upstream) {
         CanonicalFunctionHostSupport.CapturedContext captured = CanonicalFunctionHostSupport.CapturedContext.capture();
+        if (requestSigner != null) {
+            return applyBufferedSignedReduce(upstream, captured);
+        }
         return Uni.createFrom().deferred(() -> {
             long startNanos = System.nanoTime();
             long deadlineMs = spec.requestTimeout().toMillis();
@@ -160,6 +183,7 @@ public final class CanonicalFunctionHostManyToOneStep extends ConfigurableStep
                 .timeout(spec.requestTimeout())
                 .header("Content-Type", "application/x-ndjson")
                 .header("Accept", "application/json")
+                .header("X-TPF-Body-Digest-Mode", "streaming-sentinel")
                 .POST(HttpRequest.BodyPublishers.fromPublisher(ndjsonBody));
             CanonicalFunctionHostSupport.signHeaders(
                 requestBuilder, spec.sharedSecret(), path, sentinelBytes, spec.stepId(), spec.stepIndex());
@@ -208,6 +232,93 @@ public final class CanonicalFunctionHostManyToOneStep extends ConfigurableStep
                     }
                 });
         });
+    }
+
+    /**
+     * Buffers the bounded NDJSON payload when AWS_IAM SigV4 ({@link WorkerRestRequestSigner}) is
+     * active so both SigV4 and ADR-0092 HMAC sign the exact transmitted request body bytes.
+     */
+    private Uni<TypedDurablePayload> applyBufferedSignedReduce(
+        Multi<TypedDurablePayload> upstream,
+        CanonicalFunctionHostSupport.CapturedContext captured
+    ) {
+        int maxRequestBytes = CanonicalFunctionHostSupport.DEFAULT_MAX_RESPONSE_BYTES;
+        return upstream.collect().in(
+                java.io.ByteArrayOutputStream::new,
+                (buffer, item) -> {
+                    ByteBuffer frame = encodeValidatedItemFrame(item);
+                    int len = frame.remaining();
+                    if (buffer.size() + len + COMPLETE_FRAME.length > maxRequestBytes) {
+                        throw CanonicalFunctionHostSupport.nonRetryable(
+                            "Buffered reduce request for step " + spec.stepId()
+                                + " exceeded " + maxRequestBytes + " byte limit",
+                            spec.stepIndex(), spec.commandId());
+                    }
+                    byte[] bytes = new byte[len];
+                    frame.get(bytes);
+                    buffer.writeBytes(bytes);
+                })
+            .onItem().transformToUni(buffer -> Uni.createFrom().deferred(() -> {
+                buffer.writeBytes(COMPLETE_FRAME);
+                byte[] bodyBytes = buffer.toByteArray();
+                long startNanos = System.nanoTime();
+                long deadlineMs = spec.requestTimeout().toMillis();
+                String path = CanonicalFunctionHostStep.FUNCTION_PATH_PREFIX + spec.stepId() + REDUCE_SUFFIX;
+                URI target = spec.baseUri().resolve(path);
+
+                Optional<ForeignDispatchIntent> reservedIntent = CanonicalFunctionHostSupport.reserveDispatchIntent(
+                    spec.dispatchIntentStore(), captured.dispatchScope(), spec.stepIndex(), spec.stepId(),
+                    target, bodyBytes, PROTOCOL, startNanos, deadlineMs);
+
+                HttpRequest.Builder requestBuilder = HttpRequest.newBuilder(target)
+                    .timeout(spec.requestTimeout())
+                    .header("Content-Type", "application/x-ndjson")
+                    .header("Accept", "application/json")
+                    .POST(HttpRequest.BodyPublishers.ofByteArray(bodyBytes));
+                CanonicalFunctionHostSupport.signHeaders(
+                    requestBuilder, spec.sharedSecret(), path, bodyBytes, spec.stepId(), spec.stepIndex());
+                if (requestSigner != null) {
+                    try {
+                        requestSigner.sign(requestBuilder, bodyBytes);
+                    } catch (RuntimeException signingFailure) {
+                        CanonicalFunctionHostSupport.settleDispatchIntent(
+                            spec.dispatchIntentStore(), reservedIntent,
+                            ForeignDispatchIntentStore.SettlementStatus.VALIDATED_TERMINAL);
+                        return Uni.createFrom().failure(signingFailure);
+                    }
+                }
+
+                return Uni.createFrom().completionStage(() -> httpClient.sendAsync(
+                        requestBuilder.build(),
+                        CanonicalFunctionHostSupport.boundedByteArrayBodyHandler(spec.maxResponseBytes())))
+                    .onFailure().transform(error -> {
+                        Throwable resolved = CanonicalFunctionHostSupport.unknownOutcome(
+                            PROTOCOL, target, startNanos, deadlineMs,
+                            "Uncertain transport outcome invoking foreign reducer " + spec.stepId(),
+                            Optional.of(error));
+                        CanonicalFunctionHostSupport.settleDispatchIntent(
+                            spec.dispatchIntentStore(), reservedIntent,
+                            CanonicalFunctionHostSupport.settlementForFailure(resolved));
+                        return resolved;
+                    })
+                    .onItem().transform(response -> {
+                        CanonicalFunctionHostSupport.CapturedContext previous = captured.install();
+                        try {
+                            TypedDurablePayload result = decodeResponse(response, target, startNanos, deadlineMs);
+                            CanonicalFunctionHostSupport.settleDispatchIntent(
+                                spec.dispatchIntentStore(), reservedIntent,
+                                ForeignDispatchIntentStore.SettlementStatus.VALIDATED_SUCCEEDED);
+                            return result;
+                        } catch (RuntimeException failure) {
+                            CanonicalFunctionHostSupport.settleDispatchIntent(
+                                spec.dispatchIntentStore(), reservedIntent,
+                                CanonicalFunctionHostSupport.settlementForFailure(failure));
+                            throw failure;
+                        } finally {
+                            previous.restore();
+                        }
+                    });
+            }));
     }
 
     private ByteBuffer encodeValidatedItemFrame(TypedDurablePayload item) {
