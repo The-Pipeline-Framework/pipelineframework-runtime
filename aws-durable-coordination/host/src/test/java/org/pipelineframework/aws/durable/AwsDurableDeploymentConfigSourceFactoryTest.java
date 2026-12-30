@@ -92,7 +92,7 @@ class AwsDurableDeploymentConfigSourceFactoryTest {
 
     @org.junit.jupiter.params.ParameterizedTest
     @org.junit.jupiter.params.provider.ValueSource(strings = {
-        "tpf.aws.durable.command-effect-table", "tpf.aws.durable.query-capture-table", "tpf.aws.durable.resume-token-secret-arn", "tpf.aws.durable.worker-secret-arn",
+        "tpf.aws.durable.command-effect-table", "tpf.aws.durable.query-capture-table", "tpf.aws.durable.shared-circuit-table", "tpf.aws.durable.resume-token-secret-arn", "tpf.aws.durable.worker-secret-arn",
         "tpf.aws.durable.resume-token-secret-version", "tpf.aws.durable.worker-secret-version",
         "pipeline.orchestrator.resume-token-secret", "pipeline.orchestrator.worker.sqs.shared-secret",
         "pipeline.orchestrator.worker.sqs.shared-secret-ref", "tpf.aws.durable.configuration"})
@@ -129,6 +129,7 @@ class AwsDurableDeploymentConfigSourceFactoryTest {
         "tpf.aws.durable.entry-id, retained-transition",
         "tpf.aws.durable.shared-rest-coordination, true",
         "tpf.aws.durable.pinned-rest-worker, true",
+        "tpf.aws.durable.shared-circuit-table, test-shared-circuits",
         "tpf.aws.durable.worker-secret-arn, unexpected-secret",
         "pipeline.orchestrator.resume-token-secret, unexpected-secret",
         "pipeline.orchestrator.worker.sqs.shared-secret, unexpected-secret",
@@ -646,6 +647,66 @@ class AwsDurableDeploymentConfigSourceFactoryTest {
         // Invalid table name fails closed before reading SSM.
         values.put("tpf.aws.durable.command-effect-table", "bad table!");
         assertNoProviderRead(values);
+    }
+
+    @Test
+    void pinsOptionalSharedCircuitTableInSingleAndSharedRestModesAndRejectsConflicts() {
+        var values = validConfiguration();
+        values.put("tpf.aws.durable.shared-circuit-table", "test-shared-circuits");
+        var requests = new ArrayList<GetSecretValueRequest>();
+        var config = build(values, requests);
+        assertThat(config.getValue("pipeline.resilience.shared.dynamo-table", String.class))
+            .isEqualTo("test-shared-circuits");
+        assertThat(config.getValue("pipeline.orchestrator.max-circuit-deferral", String.class))
+            .isEqualTo("PT15M");
+        assertThat(requests).hasSize(2);
+
+        // Explicit operator override for max-circuit-deferral is honored.
+        values.put("pipeline.orchestrator.max-circuit-deferral", "PT20M");
+        requests.clear();
+        var customDeferralConfig = build(values, requests);
+        assertThat(customDeferralConfig.getValue("pipeline.orchestrator.max-circuit-deferral", String.class))
+            .isEqualTo("PT20M");
+        values.remove("pipeline.orchestrator.max-circuit-deferral");
+
+        requests.clear();
+        var override = new PropertiesConfigSource(
+            Map.of("pipeline.resilience.shared.dynamo-table", "other-table"), "override", 900);
+        assertThatThrownBy(() -> build(values, requests, override)).isInstanceOf(IllegalArgumentException.class);
+        assertThat(requests).isEmpty();
+
+        values.put("tpf.aws.durable.shared-circuit-table", "bad/table");
+        requests.clear();
+        assertThatThrownBy(() -> build(values, requests)).isInstanceOf(IllegalArgumentException.class);
+        assertThat(requests).isEmpty();
+
+        var shared = validSsmConfiguration();
+        shared.put("tpf.aws.durable.shared-rest-coordination", "true");
+        shared.put("tpf.aws.durable.refreshable-rest-targets", "true");
+        shared.put("tpf.aws.durable.rest-signing-region", "us-east-2");
+        shared.put("tpf.aws.durable.rest-target-key", "tpf/rest-targets/shared.properties");
+        shared.put("tpf.aws.durable.rest-worker-parameter-arn-prefix", "arn:aws:ssm:us-east-2:123456789012:parameter/tpf/worker-signing/shared/");
+        shared.put("pipeline.orchestrator.control-plane.enabled", "true");
+        shared.put("pipeline.orchestrator.control-plane.require-remote-worker", "true");
+        shared.put("pipeline.orchestrator.control-plane.payload-materialization", "SERIALIZED");
+        shared.put("pipeline.orchestrator.worker.targeting-mode", "registered-rest");
+        shared.remove("tpf.aws.durable.worker-parameter-arn");
+        shared.remove("tpf.aws.durable.worker-parameter-version");
+        shared.remove("tpf.aws.durable.signing-source");
+        shared.put("tpf.aws.durable.shared-circuit-table", "tpf-r4-ohio-shared-circuits");
+
+        var parameters = new ArrayList<GetParameterRequest>();
+        var sharedConfig = buildSsm(shared, new ArrayList<>(), parameters, this::validParameterResponse);
+        assertThat(sharedConfig.getValue("pipeline.resilience.shared.dynamo-table", String.class))
+            .isEqualTo("tpf-r4-ohio-shared-circuits");
+        assertThat(sharedConfig.getValue("pipeline.orchestrator.max-circuit-deferral", String.class))
+            .isEqualTo("PT15M");
+
+        // Read-only host mode forbids shared-circuit-table before any provider read.
+        var readOnly = new HashMap<String, String>();
+        readOnly.put("tpf.aws.durable.read-only-host", "true");
+        readOnly.put("tpf.aws.durable.shared-circuit-table", "tpf-r4-ohio-shared-circuits");
+        assertNoProviderRead(readOnly);
     }
 
     @Test

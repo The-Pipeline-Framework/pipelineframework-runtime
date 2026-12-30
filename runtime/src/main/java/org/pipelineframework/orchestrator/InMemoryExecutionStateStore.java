@@ -1147,6 +1147,18 @@ public class InMemoryExecutionStateStore
 
     @Override
     public Uni<List<ExecutionRecord<Object, Object>>> findDueExecutions(long nowEpochMs, int limit) {
+        return findDueExecutionsExcludingCircuits(nowEpochMs, limit, java.util.Set.of());
+    }
+
+    @Override
+    public Uni<List<ExecutionRecord<Object, Object>>> findDueExecutionsExcludingCircuits(
+        long nowEpochMs,
+        int limit,
+        java.util.Set<String> excludedWaitRetryCircuitIdentities
+    ) {
+        java.util.Set<String> excluded = excludedWaitRetryCircuitIdentities == null
+            ? java.util.Set.of()
+            : excludedWaitRetryCircuitIdentities;
         return Uni.createFrom().item(() -> {
             synchronized (lock) {
                 List<ExecutionRecord<Object, Object>> due = new ArrayList<>();
@@ -1166,6 +1178,11 @@ public class InMemoryExecutionStateStore
                         || record.status() == ExecutionStatus.REMOTE_OUTCOME_UNKNOWN) {
                         continue;
                     }
+                    if (record.status() == ExecutionStatus.WAIT_RETRY
+                        && record.circuitIdentity() != null
+                        && excluded.contains(record.circuitIdentity())) {
+                        continue;
+                    }
                     boolean dueNow = record.nextDueEpochMs() <= nowEpochMs;
                     boolean leaseFree = record.leaseOwner() == null || record.leaseExpiresEpochMs() <= nowEpochMs;
                     if (dueNow && leaseFree) {
@@ -1180,6 +1197,46 @@ public class InMemoryExecutionStateStore
                     return List.copyOf(due.subList(0, limit));
                 }
                 return List.copyOf(due);
+            }
+        });
+    }
+
+    @Override
+    public Uni<InFlightExecutionObservation> observeInFlightExecutions(
+        Optional<String> tenantId,
+        Optional<String> pipelineId,
+        long nowEpochMs
+    ) {
+        Optional<String> normalizedTenant = Objects.requireNonNull(tenantId, "tenantId must not be null")
+            .map(String::trim)
+            .filter(value -> !value.isEmpty());
+        Optional<String> normalizedPipeline = Objects.requireNonNull(pipelineId, "pipelineId must not be null")
+            .map(String::trim)
+            .filter(value -> !value.isEmpty());
+        return Uni.createFrom().item(() -> {
+            synchronized (lock) {
+                int activeLeased = 0;
+                int expiredLease = 0;
+                for (ExecutionRecord<Object, Object> record : executionsByScopedId.values()) {
+                    if (isExpired(record, nowEpochMs) || record.status() != ExecutionStatus.RUNNING) {
+                        continue;
+                    }
+                    if (normalizedTenant.isPresent() && !normalizedTenant.orElseThrow().equals(record.tenantId())) {
+                        continue;
+                    }
+                    if (normalizedPipeline.isPresent() && !normalizedPipeline.orElseThrow().equals(record.pipelineId())) {
+                        continue;
+                    }
+                    boolean liveLease = record.leaseOwner() != null
+                        && !record.leaseOwner().isBlank()
+                        && record.leaseExpiresEpochMs() > nowEpochMs;
+                    if (liveLease) {
+                        activeLeased++;
+                    } else {
+                        expiredLease++;
+                    }
+                }
+                return new InFlightExecutionObservation(activeLeased, expiredLease);
             }
         });
     }

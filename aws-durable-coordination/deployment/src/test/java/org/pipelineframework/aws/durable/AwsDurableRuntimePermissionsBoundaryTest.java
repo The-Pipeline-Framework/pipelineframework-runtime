@@ -26,7 +26,10 @@ class AwsDurableRuntimePermissionsBoundaryTest {
     void boundaryIsOptionalExactCustomerPolicyAndDoesNotChangeProfileDefault() throws Exception {
         JsonNode template = template();
         JsonNode parameter = template.path("Parameters").path("RuntimePermissionsBoundaryArn");
-        assertEquals(87, template.path("Parameters").size());
+        assertEquals(88, template.path("Parameters").size());
+        JsonNode sharedCircuitTable = template.path("Parameters").path("SharedCircuitTable");
+        assertEquals("String", sharedCircuitTable.path("Type").asText());
+        assertEquals("", sharedCircuitTable.path("Default").asText());
         assertEquals("String", parameter.path("Type").asText());
         assertEquals("", parameter.path("Default").asText());
         assertEquals("HARDENED", template.path("Parameters").path("DeploymentProfile").path("Default").asText());
@@ -64,6 +67,29 @@ class AwsDurableRuntimePermissionsBoundaryTest {
         JsonNode template = DeploymentProfileTestSupport.hardened(template());
         for (String name : ROLES) {
             assertFalse(template.path("Resources").path(name).path("Properties").has("PermissionsBoundary"), name);
+        }
+    }
+
+    @Test
+    void queueAsyncRolesIncludeConditionalLeastPrivilegeSharedCircuitTablePolicy() throws Exception {
+        JsonNode template = template();
+        for (String role : Set.of("DueWorkRole", "ActionRole", "HttpRole", "WorkerRole")) {
+            JsonNode statements = template.path("Resources").path(role).path("Properties")
+                .path("Policies").get(0).path("PolicyDocument").path("Statement");
+            var matched = new java.util.ArrayList<JsonNode>();
+            statements.forEach(stmt -> {
+                if (stmt.isArray() && stmt.size() == 3 && "HasSharedCircuitTable".equals(stmt.get(0).asText())) {
+                    matched.add(stmt.get(1));
+                }
+            });
+            assertEquals(1, matched.size(), role + " must declare conditional HasSharedCircuitTable statement");
+            var actions = new HashSet<String>();
+            matched.getFirst().path("Action").forEach(action -> actions.add(action.asText()));
+            assertEquals(Set.of(
+                "dynamodb:GetItem",
+                "dynamodb:PutItem",
+                "dynamodb:DeleteItem",
+                "dynamodb:ConditionCheckItem"), actions, role);
         }
     }
 }

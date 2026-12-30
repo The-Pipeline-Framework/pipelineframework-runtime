@@ -55,40 +55,27 @@ class QueueAsyncSegmentPipeline {
   private final Function<ExecutionRecord<?, ?>, OptionalInt> pipelineStepCount;
   private final SegmentCommitEffects segmentCommitEffects;
   private final SegmentPerimeterGuard perimeterGuard;
+  private QueueAsyncMaintenanceHoldFlow maintenanceHoldFlow;
   LongSupplier nanoClock = System::nanoTime;
 
-  QueueAsyncSegmentPipeline(
-      PipelineOrchestratorConfig orchestratorConfig,
-      ExecutionStateStore executionStateStore,
-      WorkDispatcher workDispatcher,
-      AwaitCoordinator awaitCoordinator,
-      TransitionWorkerExecutor transitionWorkerExecutor,
-      ControlPlaneAdmissionPolicy admissionPolicy,
-      Supplier<TransitionPayloadCodec> payloadCodec,
-      Supplier<SegmentBoundaryLedger> segmentBoundaryLedger,
-      Supplier<Duration> saturatedDelay,
-      Function<ExecutionRecord<?, ?>, OptionalInt> pipelineStepCount,
-      SegmentCommitEffects segmentCommitEffects,
+  QueueAsyncSegmentPipeline(PipelineOrchestratorConfig orchestratorConfig, ExecutionStateStore executionStateStore,
+      WorkDispatcher workDispatcher, AwaitCoordinator awaitCoordinator, TransitionWorkerExecutor transitionWorkerExecutor,
+      ControlPlaneAdmissionPolicy admissionPolicy, Supplier<TransitionPayloadCodec> payloadCodec,
+      Supplier<SegmentBoundaryLedger> segmentBoundaryLedger, Supplier<Duration> saturatedDelay,
+      Function<ExecutionRecord<?, ?>, OptionalInt> pipelineStepCount, SegmentCommitEffects segmentCommitEffects,
       String queueWorkerId) {
-    this(orchestratorConfig, executionStateStore, workDispatcher, awaitCoordinator,
-        transitionWorkerExecutor, admissionPolicy, payloadCodec, segmentBoundaryLedger,
-        saturatedDelay, pipelineStepCount, segmentCommitEffects, queueWorkerId, null);
+    this(orchestratorConfig, executionStateStore, workDispatcher, awaitCoordinator, transitionWorkerExecutor,
+        admissionPolicy, payloadCodec, segmentBoundaryLedger, saturatedDelay, pipelineStepCount,
+        segmentCommitEffects, queueWorkerId, null);
   }
 
-  QueueAsyncSegmentPipeline(
-      PipelineOrchestratorConfig orchestratorConfig,
-      ExecutionStateStore executionStateStore,
-      WorkDispatcher workDispatcher,
-      AwaitCoordinator awaitCoordinator,
-      TransitionWorkerExecutor transitionWorkerExecutor,
-      ControlPlaneAdmissionPolicy admissionPolicy,
-      Supplier<TransitionPayloadCodec> payloadCodec,
-      Supplier<SegmentBoundaryLedger> segmentBoundaryLedger,
-      Supplier<Duration> saturatedDelay,
-      Function<ExecutionRecord<?, ?>, OptionalInt> pipelineStepCount,
-      SegmentCommitEffects segmentCommitEffects,
-      String queueWorkerId,
-      CoordinatorStepUsageRecorder stepUsageRecorder) {
+  QueueAsyncSegmentPipeline(PipelineOrchestratorConfig orchestratorConfig, ExecutionStateStore executionStateStore,
+      WorkDispatcher workDispatcher, AwaitCoordinator awaitCoordinator, TransitionWorkerExecutor transitionWorkerExecutor,
+      ControlPlaneAdmissionPolicy admissionPolicy, Supplier<TransitionPayloadCodec> payloadCodec,
+      Supplier<SegmentBoundaryLedger> segmentBoundaryLedger, Supplier<Duration> saturatedDelay,
+      Function<ExecutionRecord<?, ?>, OptionalInt> pipelineStepCount, SegmentCommitEffects segmentCommitEffects,
+      String queueWorkerId, CoordinatorStepUsageRecorder stepUsageRecorder) {
+    Objects.requireNonNull(executionStateStore, "executionStateStore must not be null");
     this.executionLease = new QueueAsyncExecutionLease(executionStateStore, orchestratorConfig, queueWorkerId);
     this.workDispatcher = Objects.requireNonNull(workDispatcher, "workDispatcher must not be null");
     this.awaitCoordinator = Objects.requireNonNull(awaitCoordinator, "awaitCoordinator must not be null");
@@ -102,35 +89,42 @@ class QueueAsyncSegmentPipeline {
     this.perimeterGuard = new SegmentPerimeterGuard(executionStateStore, stepUsageRecorder, segmentBoundaryLedger, () -> nanoClock.getAsLong());
   }
 
-  Uni<Void> process(
+  QueueAsyncSegmentPipeline withMaintenanceHoldFlow(QueueAsyncMaintenanceHoldFlow flow) { this.maintenanceHoldFlow = flow; return this; }
+
+  Uni<Void> process(ExecutionWorkItem workItem, PipelineTransitionWorker worker, AwaitItemContinuationHandler itemContinuationHandler) {
+    return Uni.createFrom().deferred(() -> maintenanceHoldFlow != null && maintenanceHoldFlow.isSharedStoreConfigured()
+        ? maintenanceHoldFlow.guardPreClaim(workItem, worker, workDispatcher, perimeterGuard, segmentCommitEffects,
+            () -> processAfterMaintenanceCheck(workItem, worker, itemContinuationHandler))
+        : processAfterMaintenanceCheck(workItem, worker, itemContinuationHandler));
+  }
+
+  private Uni<Void> processAfterMaintenanceCheck(
       ExecutionWorkItem workItem,
       PipelineTransitionWorker worker,
       AwaitItemContinuationHandler itemContinuationHandler) {
-    return Uni.createFrom().deferred(() -> {
-      Optional<TransitionWorkerExecutor.TransitionAdmission> admission = transitionWorkerExecutor.tryAdmit();
-      if (admission.isEmpty()) {
-        return perimeterGuard.deferIfRunnable(workItem, workDispatcher, saturatedDelay.get(), "worker-saturated");
-      }
-      TransitionWorkerExecutor.TransitionAdmission transitionPermit = admission.get();
-      return ControlPlaneAdmissionPolicy.admitTransitionOrFallback(admissionPolicy, admissionRequest(workItem))
-          .onFailure().invoke(failure -> transitionPermit.close())
-          .chain(tenantAdmission -> {
-            if (!tenantAdmission.decision().allowed()) {
-              transitionPermit.close();
-              return handleDeniedAdmission(workItem, tenantAdmission);
-            }
-            Uni<Void> execution = executionLease.run(workItem,
-                (segment, claimedAt) -> runClaimed(segment, worker, itemContinuationHandler, claimedAt));
-            Uni<Void> bounded = tenantAdmission.permit().maxActiveDuration()
-                .map(limit -> execution.ifNoItem().after(limit).failWith(() -> new IllegalStateException(
-                    "Transition exceeded distributed admission lease limit " + limit + " for execution " + workItem.executionId())))
-                .orElse(execution);
-            return bounded.onTermination().call(() -> {
-              transitionPermit.close();
-              return ControlPlaneTransitionPermit.closeAsyncOrFallback(tenantAdmission.permit());
-            });
+    Optional<TransitionWorkerExecutor.TransitionAdmission> admission = transitionWorkerExecutor.tryAdmit();
+    if (admission.isEmpty()) {
+      return perimeterGuard.deferIfRunnable(workItem, workDispatcher, saturatedDelay.get(), "worker-saturated");
+    }
+    TransitionWorkerExecutor.TransitionAdmission transitionPermit = admission.get();
+    return ControlPlaneAdmissionPolicy.admitTransitionOrFallback(admissionPolicy, admissionRequest(workItem))
+        .onFailure().invoke(failure -> transitionPermit.close())
+        .chain(tenantAdmission -> {
+          if (!tenantAdmission.decision().allowed()) {
+            transitionPermit.close();
+            return handleDeniedAdmission(workItem, tenantAdmission);
+          }
+          Uni<Void> execution = executionLease.run(workItem,
+              (segment, claimedAt) -> runClaimed(segment, worker, itemContinuationHandler, claimedAt));
+          Uni<Void> bounded = tenantAdmission.permit().maxActiveDuration()
+              .map(limit -> execution.ifNoItem().after(limit).failWith(() -> new IllegalStateException(
+                  "Transition exceeded distributed admission lease limit " + limit + " for execution " + workItem.executionId())))
+              .orElse(execution);
+          return bounded.onTermination().call(() -> {
+            transitionPermit.close();
+            return ControlPlaneTransitionPermit.closeAsyncOrFallback(tenantAdmission.permit());
           });
-    });
+        });
   }
 
   private Uni<Void> handleDeniedAdmission(
@@ -149,14 +143,22 @@ class QueueAsyncSegmentPipeline {
   }
 
   private Uni<Void> runClaimed(
-      ClaimedSegment segment,
-      PipelineTransitionWorker worker,
-      AwaitItemContinuationHandler itemContinuationHandler,
-      long claimedAtEpochMs) {
+      ClaimedSegment segment, PipelineTransitionWorker worker,
+      AwaitItemContinuationHandler itemContinuationHandler, long claimedAtEpochMs) {
     ExecutionRecord<Object, Object> record = segment.record();
     LOG.infof("Claimed async execution %s tenant=%s stepIndex=%d attempt=%d resultShape=%s awaitUnitId=%s",
         record.executionId(), record.tenantId(), record.currentStepIndex(), record.attempt(),
         record.resultShape(), record.awaitUnitId() == null ? "<none>" : record.awaitUnitId());
+    return maintenanceHoldFlow != null && maintenanceHoldFlow.isSharedStoreConfigured()
+        ? maintenanceHoldFlow.guardPostClaim(segment, worker, segmentCommitEffects,
+            () -> runClaimedAfterHoldBarrier(segment, worker, itemContinuationHandler, claimedAtEpochMs))
+        : runClaimedAfterHoldBarrier(segment, worker, itemContinuationHandler, claimedAtEpochMs);
+  }
+
+  private Uni<Void> runClaimedAfterHoldBarrier(
+      ClaimedSegment segment, PipelineTransitionWorker worker,
+      AwaitItemContinuationHandler itemContinuationHandler, long claimedAtEpochMs) {
+    ExecutionRecord<Object, Object> record = segment.record();
     return perimeterGuard.checkMaxStepsExceededAsync(record).chain(maxStepsViolation -> {
       if (maxStepsViolation.isPresent()) {
         return segmentCommitEffects.fail(segment, maxStepsViolation.get())

@@ -68,7 +68,7 @@ public class GrpcPipelineTransitionWorker implements PipelineTransitionWorker, T
 
     @Override
     public Uni<TransitionResultEnvelope> executeTransition(TransitionCommandEnvelope command) {
-        return invocationRuntime().invokeTransportUni(this, () ->
+        return invocationRuntime().invokeTransportUni(this, scopedCircuitIdentity(command), () ->
             Uni.createFrom().item(() -> request(command))
                 .runSubscriptionOn(Infrastructure.getDefaultExecutor())
                 .chain(request -> stub().execute(request))
@@ -80,6 +80,18 @@ public class GrpcPipelineTransitionWorker implements PipelineTransitionWorker, T
                     ? failure
                     : new TransitionWorkerFailureException(
                         "gRPC transition worker failed for execution " + command.executionId(), failure)));
+    }
+
+    private static Optional<org.pipelineframework.runtime.core.resilience.CircuitIdentity> scopedCircuitIdentity(
+        TransitionCommandEnvelope command
+    ) {
+        if (command == null
+            || command.tenantId() == null || command.tenantId().isBlank()
+            || command.pipelineId() == null || command.pipelineId().isBlank()) {
+            return Optional.empty();
+        }
+        return Optional.of(org.pipelineframework.runtime.core.resilience.CircuitIdentity.forExecutionScope(
+            command.tenantId(), command.pipelineId()));
     }
 
     /**

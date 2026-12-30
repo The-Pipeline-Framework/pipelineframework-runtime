@@ -121,7 +121,7 @@ public class RestPipelineTransitionWorker implements PipelineTransitionWorker, T
         var runtime = invocationRuntime();
         return Uni.createFrom().deferred(() -> {
             Executor signalContext = subscriberSignalContext();
-            return runtime.invokeTransportUni(this, () ->
+            return runtime.invokeTransportUni(this, scopedCircuitIdentity(command), () ->
                 Uni.createFrom().deferred(() -> executeRequest(command, signalContext, onWorkerDispatchStart)));
         });
     }
@@ -143,9 +143,21 @@ public class RestPipelineTransitionWorker implements PipelineTransitionWorker, T
         var runtime = invocationRuntime();
         return Uni.createFrom().deferred(() -> {
             Executor signalContext = subscriberSignalContext();
-            return runtime.invokeTransportUni(this, () -> Uni.createFrom().deferred(() ->
+            return runtime.invokeTransportUni(this, scopedCircuitIdentity(command), () -> Uni.createFrom().deferred(() ->
                 executeRequest(command, endpoint, targetSecret(secretRef), signalContext, onWorkerDispatchStart)));
         });
+    }
+
+    private static Optional<org.pipelineframework.runtime.core.resilience.CircuitIdentity> scopedCircuitIdentity(
+        TransitionCommandEnvelope command
+    ) {
+        if (command == null
+            || command.tenantId() == null || command.tenantId().isBlank()
+            || command.pipelineId() == null || command.pipelineId().isBlank()) {
+            return Optional.empty();
+        }
+        return Optional.of(org.pipelineframework.runtime.core.resilience.CircuitIdentity.forExecutionScope(
+            command.tenantId(), command.pipelineId()));
     }
 
     private Uni<TransitionResultEnvelope> executeRequest(

@@ -2,12 +2,14 @@ package org.pipelineframework.aws.durable;
 
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
+import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.never;
 import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.when;
 
 import java.time.Duration;
+import java.time.Instant;
 import java.util.List;
 import java.util.Optional;
 import org.pipelineframework.orchestrator.AwaitItemContinuationCommand;
@@ -267,6 +269,97 @@ class AwsDurableControlPlaneActionsTest {
             .thenReturn(Uni.createFrom().item(redriven));
         assertThat(actions(legacyControlPlane).invoke(legacyRequest).executionStatus()).contains("QUEUED");
         verify(legacyControlPlane, never()).getExecutionSemanticCheckpoint("tenant-1", "execution-1");
+    }
+
+    @Test
+    void maintenanceHoldActionsRoundTripWireContractsAndEnforceTenantIsolation() throws Exception {
+        PipelineControlPlane controlPlane = mock(PipelineControlPlane.class);
+        ObjectMapper json = new ObjectMapper();
+        Instant heldAt = Instant.parse("2026-12-30T15:00:00Z");
+        Instant expiresAt = heldAt.plusSeconds(60);
+        Instant observedAt = heldAt.plusSeconds(2);
+        var heldObservation = new org.pipelineframework.orchestrator.MaintenanceHoldObservation(
+            "execution:tenant-1:orders",
+            org.pipelineframework.runtime.core.resilience.SharedCircuitStatus.HELD,
+            Optional.of(new org.pipelineframework.runtime.core.resilience.SharedCircuitHold(
+                "hold-1", "cutover-bot", "pg-upgrade", heldAt, expiresAt)),
+            observedAt,
+            Optional.of(heldAt.plusMillis(1500)),
+            true,
+            0,
+            0,
+            true);
+        var closedObservation = new org.pipelineframework.orchestrator.MaintenanceHoldObservation(
+            "execution:tenant-1:orders",
+            org.pipelineframework.runtime.core.resilience.SharedCircuitStatus.CLOSED,
+            Optional.empty(),
+            observedAt.plusSeconds(20),
+            Optional.empty(),
+            false,
+            0,
+            0,
+            false);
+
+        when(controlPlane.placeMaintenanceHold(any())).thenReturn(Uni.createFrom().item(heldObservation));
+        when(controlPlane.observeMaintenanceHold(any())).thenReturn(Uni.createFrom().item(heldObservation));
+        when(controlPlane.releaseMaintenanceHold(any())).thenReturn(Uni.createFrom().item(closedObservation));
+
+        var wireRequest = new org.pipelineframework.aws.durable.model.AwsDurableMaintenanceHoldRequest(
+            Optional.empty(), "hold-1", "cutover-bot", "pg-upgrade", 60L);
+        var placeReq = AwsDurableActionRequest.placeMaintenanceHold(
+            "tenant-1", Optional.of("orders"), json.writeValueAsString(wireRequest));
+        // Full wire round-trip of AwsDurableActionRequest -> AwsDurableControlPlaneActions -> AwsDurableActionResponse
+        var deserializedPlaceReq = json.readValue(json.writeValueAsString(placeReq), AwsDurableActionRequest.class);
+        var placeResp = actions(controlPlane).invoke(deserializedPlaceReq);
+        var placeView = json.readValue(
+            placeResp.resultJson().orElseThrow(),
+            org.pipelineframework.aws.durable.model.AwsDurableMaintenanceHoldView.class);
+        assertThat(placeView.circuitIdentity()).isEqualTo("execution:tenant-1:orders");
+        assertThat(placeView.status()).isEqualTo("HELD");
+        assertThat(placeView.holdId()).contains("hold-1");
+        assertThat(placeView.drained()).isTrue();
+
+        var readResp = actions(controlPlane).invoke(
+            AwsDurableActionRequest.readMaintenanceHold("tenant-1", Optional.of("orders"), Optional.empty()));
+        var readView = json.readValue(
+            readResp.resultJson().orElseThrow(),
+            org.pipelineframework.aws.durable.model.AwsDurableMaintenanceHoldView.class);
+        assertThat(readView.drained()).isTrue();
+        assertThat(readView.activeInFlightExecutions()).isZero();
+
+        var queryWire = new org.pipelineframework.aws.durable.model.AwsDurableMaintenanceHoldQueryRequest(
+            Optional.of("execution:tenant-1:orders"));
+        var readByIdResp = actions(controlPlane).invoke(AwsDurableActionRequest.readMaintenanceHold(
+            "tenant-1", Optional.empty(), Optional.of(json.writeValueAsString(queryWire))));
+        var readByIdView = json.readValue(
+            readByIdResp.resultJson().orElseThrow(),
+            org.pipelineframework.aws.durable.model.AwsDurableMaintenanceHoldView.class);
+        assertThat(readByIdView.circuitIdentity()).isEqualTo("execution:tenant-1:orders");
+        assertThat(readByIdView.drained()).isTrue();
+
+        var releaseWire = new org.pipelineframework.aws.durable.model.AwsDurableMaintenanceHoldReleaseRequest(
+            Optional.empty(), Optional.of("hold-1"));
+        var releaseResp = actions(controlPlane).invoke(AwsDurableActionRequest.releaseMaintenanceHold(
+            "tenant-1", Optional.of("orders"), Optional.of(json.writeValueAsString(releaseWire))));
+        var releaseView = json.readValue(
+            releaseResp.resultJson().orElseThrow(),
+            org.pipelineframework.aws.durable.model.AwsDurableMaintenanceHoldView.class);
+        assertThat(releaseView.status()).isEqualTo("CLOSED");
+        assertThat(releaseView.drained()).isFalse();
+
+        // Malformed JSON on READ_MAINTENANCE_HOLD fails closed.
+        assertThatThrownBy(() -> actions(controlPlane).invoke(AwsDurableActionRequest.readMaintenanceHold(
+            "tenant-1", Optional.empty(), Optional.of("not-json"))))
+            .isInstanceOf(IllegalArgumentException.class)
+            .hasMessageContaining("Invalid maintenance hold query request");
+
+        // Cross-tenant execution scope tampering must fail closed.
+        var tamperedRequest = new org.pipelineframework.aws.durable.model.AwsDurableMaintenanceHoldRequest(
+            Optional.of("execution:tenant-2:orders"), "hold-x", "attacker", "tamper", 30L);
+        assertThatThrownBy(() -> actions(controlPlane).invoke(AwsDurableActionRequest.placeMaintenanceHold(
+            "tenant-1", Optional.empty(), json.writeValueAsString(tamperedRequest))))
+            .isInstanceOf(IllegalArgumentException.class)
+            .hasMessageContaining("does not match tenantId");
     }
 
     private static AwsDurableControlPlaneActions pinnedActions(PipelineControlPlane controlPlane, SerializedTransitionPayload payload) {

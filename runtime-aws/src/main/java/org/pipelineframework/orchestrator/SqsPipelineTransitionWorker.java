@@ -70,7 +70,20 @@ public class SqsPipelineTransitionWorker implements PipelineTransitionWorker, Tr
 
     @Override
     public Uni<TransitionResultEnvelope> executeTransition(TransitionCommandEnvelope command) {
-        return invocationRuntime().invokeTransportUni(this, () -> blocking(() -> executeBlocking(command)));
+        return invocationRuntime().invokeTransportUni(
+            this, scopedCircuitIdentity(command), () -> blocking(() -> executeBlocking(command)));
+    }
+
+    private static Optional<org.pipelineframework.runtime.core.resilience.CircuitIdentity> scopedCircuitIdentity(
+        TransitionCommandEnvelope command
+    ) {
+        if (command == null
+            || command.tenantId() == null || command.tenantId().isBlank()
+            || command.pipelineId() == null || command.pipelineId().isBlank()) {
+            return Optional.empty();
+        }
+        return Optional.of(org.pipelineframework.runtime.core.resilience.CircuitIdentity.forExecutionScope(
+            command.tenantId(), command.pipelineId()));
     }
 
     @Override

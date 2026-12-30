@@ -15,9 +15,18 @@ import org.pipelineframework.aws.durable.model.AwsDurableAwaitIdentity;
 import org.pipelineframework.aws.durable.model.AwsDurableCallbackRegistration;
 import org.pipelineframework.aws.durable.model.AwsDurableDriverCheckpoint;
 import org.pipelineframework.aws.durable.model.AwsDurableExecutionCheckpoint;
+import org.pipelineframework.aws.durable.model.AwsDurableMaintenanceHoldQueryRequest;
+import org.pipelineframework.aws.durable.model.AwsDurableMaintenanceHoldReleaseRequest;
+import org.pipelineframework.aws.durable.model.AwsDurableMaintenanceHoldRequest;
+import org.pipelineframework.aws.durable.model.AwsDurableMaintenanceHoldView;
 import org.pipelineframework.orchestrator.AwaitSemanticCheckpoint;
 import org.pipelineframework.orchestrator.ExecutionSemanticCheckpoint;
+import org.pipelineframework.orchestrator.MaintenanceHoldCommand;
+import org.pipelineframework.orchestrator.MaintenanceHoldObservation;
+import org.pipelineframework.orchestrator.MaintenanceHoldQuery;
+import org.pipelineframework.orchestrator.MaintenanceHoldReleaseCommand;
 import org.pipelineframework.orchestrator.PipelineControlPlane;
+import org.pipelineframework.runtime.core.resilience.SharedCircuitHold;
 
 /** Synchronous Lambda shell over bounded reactive {@link PipelineControlPlane} actions. */
 public final class AwsDurableControlPlaneActions implements AwsDurableActionInvoker {
@@ -103,7 +112,89 @@ public final class AwsDurableControlPlaneActions implements AwsDurableActionInvo
             case READ_EXECUTION_LOCATOR -> executionLocator(request);
             case READ_CURRENT_EXECUTION_LOCATOR -> currentExecutionLocator(request);
             case TYPED_RESULT -> typedResult(request);
+            case PLACE_MAINTENANCE_HOLD -> placeMaintenanceHold(request);
+            case RELEASE_MAINTENANCE_HOLD -> releaseMaintenanceHold(request);
+            case READ_MAINTENANCE_HOLD -> readMaintenanceHold(request);
         };
+    }
+
+    private AwsDurableActionResponse placeMaintenanceHold(AwsDurableActionRequest request) {
+        AwsDurableMaintenanceHoldRequest payload = readJson(
+            required(request.inputJson(), "inputJson"),
+            AwsDurableMaintenanceHoldRequest.class,
+            "Invalid maintenance hold request");
+        MaintenanceHoldCommand command = new MaintenanceHoldCommand(
+            payload.circuitIdentity(),
+            optionalText(request.tenantId()),
+            request.pipelineId(),
+            payload.holdId(),
+            payload.owner(),
+            payload.reason(),
+            Duration.ofSeconds(payload.ttlSeconds()));
+        MaintenanceHoldObservation observation = controlPlane.placeMaintenanceHold(command)
+            .await().atMost(actionTimeout);
+        return AwsDurableActionResponse.result(json(toView(observation)));
+    }
+
+    private AwsDurableActionResponse releaseMaintenanceHold(AwsDurableActionRequest request) {
+        AwsDurableMaintenanceHoldReleaseRequest payload = request.inputJson()
+            .map(raw -> readJson(raw, AwsDurableMaintenanceHoldReleaseRequest.class, "Invalid maintenance hold release request"))
+            .orElseGet(() -> new AwsDurableMaintenanceHoldReleaseRequest(Optional.empty(), Optional.empty()));
+        MaintenanceHoldReleaseCommand command = new MaintenanceHoldReleaseCommand(
+            payload.circuitIdentity(),
+            optionalText(request.tenantId()),
+            request.pipelineId(),
+            payload.expectedHoldId());
+        MaintenanceHoldObservation observation = controlPlane.releaseMaintenanceHold(command)
+            .await().atMost(actionTimeout);
+        return AwsDurableActionResponse.result(json(toView(observation)));
+    }
+
+    private AwsDurableActionResponse readMaintenanceHold(AwsDurableActionRequest request) {
+        AwsDurableMaintenanceHoldQueryRequest payload = request.inputJson()
+            .map(raw -> readJson(raw, AwsDurableMaintenanceHoldQueryRequest.class, "Invalid maintenance hold query request"))
+            .orElseGet(() -> new AwsDurableMaintenanceHoldQueryRequest(Optional.empty()));
+        MaintenanceHoldQuery query = new MaintenanceHoldQuery(
+            payload.circuitIdentity(),
+            optionalText(request.tenantId()),
+            request.pipelineId());
+        MaintenanceHoldObservation observation = controlPlane.observeMaintenanceHold(query)
+            .await().atMost(actionTimeout);
+        return AwsDurableActionResponse.result(json(toView(observation)));
+    }
+
+    private static Optional<String> optionalText(String value) {
+        if (value == null) {
+            return Optional.empty();
+        }
+        String trimmed = value.trim();
+        return trimmed.isEmpty() ? Optional.empty() : Optional.of(trimmed);
+    }
+
+    private <T> T readJson(String raw, Class<T> type, String errorMessage) {
+        try {
+            return mapper.readValue(raw, type);
+        } catch (JacksonException malformed) {
+            throw new IllegalArgumentException(errorMessage, malformed);
+        }
+    }
+
+    private static AwsDurableMaintenanceHoldView toView(MaintenanceHoldObservation observation) {
+        Optional<SharedCircuitHold> hold = observation.hold();
+        return new AwsDurableMaintenanceHoldView(
+            observation.circuitIdentity(),
+            observation.status().name(),
+            hold.map(SharedCircuitHold::holdId),
+            hold.map(SharedCircuitHold::owner),
+            hold.map(SharedCircuitHold::reason),
+            hold.map(SharedCircuitHold::heldAt),
+            hold.map(SharedCircuitHold::expiresAt),
+            observation.observedAt(),
+            observation.cacheFenceExpiresAt(),
+            observation.cacheFenceSatisfied(),
+            observation.activeInFlightExecutions(),
+            observation.expiredLeaseExecutions(),
+            observation.drained());
     }
 
     private AwsDurableActionResponse redrive(AwsDurableActionRequest request) {

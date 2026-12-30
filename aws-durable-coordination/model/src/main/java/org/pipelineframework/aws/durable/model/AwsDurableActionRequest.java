@@ -246,6 +246,78 @@ public record AwsDurableActionRequest(
             1);
     }
 
+    /** Explicitly places or renews a bounded proactive maintenance hold for a tenant scope or circuit identity. */
+    public static AwsDurableActionRequest placeMaintenanceHold(
+        String tenantId,
+        Optional<String> pipelineId,
+        String requestJson
+    ) {
+        return new AwsDurableActionRequest(
+            AwsDurableOperation.PLACE_MAINTENANCE_HOLD,
+            tenantId,
+            Optional.empty(),
+            Optional.empty(),
+            AwsDurableValidation.optional(pipelineId, "pipelineId"),
+            Optional.empty(),
+            Optional.empty(),
+            Optional.of(AwsDurableValidation.required(requestJson, "requestJson")),
+            Optional.empty(),
+            Optional.empty(),
+            Optional.empty(),
+            Optional.empty(),
+            Optional.empty(),
+            Optional.empty(),
+            1);
+    }
+
+    /** Explicitly releases a proactive maintenance hold for a tenant scope or circuit identity. */
+    public static AwsDurableActionRequest releaseMaintenanceHold(
+        String tenantId,
+        Optional<String> pipelineId,
+        Optional<String> requestJson
+    ) {
+        return new AwsDurableActionRequest(
+            AwsDurableOperation.RELEASE_MAINTENANCE_HOLD,
+            tenantId,
+            Optional.empty(),
+            Optional.empty(),
+            AwsDurableValidation.optional(pipelineId, "pipelineId"),
+            Optional.empty(),
+            Optional.empty(),
+            AwsDurableValidation.optional(requestJson, "requestJson"),
+            Optional.empty(),
+            Optional.empty(),
+            Optional.empty(),
+            Optional.empty(),
+            Optional.empty(),
+            Optional.empty(),
+            1);
+    }
+
+    /** Observes authoritative proactive maintenance hold state and drain readiness. */
+    public static AwsDurableActionRequest readMaintenanceHold(
+        String tenantId,
+        Optional<String> pipelineId,
+        Optional<String> requestJson
+    ) {
+        return new AwsDurableActionRequest(
+            AwsDurableOperation.READ_MAINTENANCE_HOLD,
+            tenantId,
+            Optional.empty(),
+            Optional.empty(),
+            AwsDurableValidation.optional(pipelineId, "pipelineId"),
+            Optional.empty(),
+            Optional.empty(),
+            AwsDurableValidation.optional(requestJson, "requestJson"),
+            Optional.empty(),
+            Optional.empty(),
+            Optional.empty(),
+            Optional.empty(),
+            Optional.empty(),
+            Optional.empty(),
+            1);
+    }
+
     public static AwsDurableActionRequest sweep(AwsDurableDriverCheckpoint checkpoint) {
         return forExecution(AwsDurableOperation.SWEEP, checkpoint);
     }

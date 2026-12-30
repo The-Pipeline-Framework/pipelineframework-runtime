@@ -25,6 +25,10 @@ import org.pipelineframework.orchestrator.ExecutionWorkItem;
 import org.pipelineframework.orchestrator.ExecutionCancelResult;
 import org.pipelineframework.orchestrator.ExecutionRedriveResult;
 import org.pipelineframework.orchestrator.ExecutionRedriveIntent;
+import org.pipelineframework.orchestrator.MaintenanceHoldCommand;
+import org.pipelineframework.orchestrator.MaintenanceHoldObservation;
+import org.pipelineframework.orchestrator.MaintenanceHoldQuery;
+import org.pipelineframework.orchestrator.MaintenanceHoldReleaseCommand;
 import org.pipelineframework.orchestrator.PipelineControlPlane;
 import org.pipelineframework.orchestrator.PipelineRuntimeIdentityObservation;
 import org.pipelineframework.orchestrator.PipelineTransitionWorker;
@@ -304,5 +308,20 @@ public class LocalPipelineControlPlane implements PipelineControlPlane {
         PipelineTransitionWorker worker,
         AwaitItemContinuationHandler itemContinuationHandler) {
         return queueAsyncCoordinator.processExecutionWorkItem(workItem, worker, itemContinuationHandler);
+    }
+
+    @Override
+    public Uni<MaintenanceHoldObservation> placeMaintenanceHold(MaintenanceHoldCommand command) {
+        return queueAsyncCoordinator.readyMaintenanceHoldFlow().chain(flow -> flow.placeMaintenanceHold(command));
+    }
+
+    @Override
+    public Uni<MaintenanceHoldObservation> releaseMaintenanceHold(MaintenanceHoldReleaseCommand command) {
+        return queueAsyncCoordinator.readyMaintenanceHoldFlow().chain(flow -> flow.releaseMaintenanceHold(command));
+    }
+
+    @Override
+    public Uni<MaintenanceHoldObservation> observeMaintenanceHold(MaintenanceHoldQuery query) {
+        return queueAsyncCoordinator.readyMaintenanceHoldFlow().chain(flow -> flow.observeMaintenanceHold(query));
     }
 }
