@@ -362,8 +362,40 @@ class QueueAsyncMaintenanceHoldFlow {
         Optional<String> observeTenant = parsedScope.map(CircuitIdentity.ExecutionScope::tenantId);
         Optional<String> observePipeline = parsedScope.map(CircuitIdentity.ExecutionScope::pipelineId);
         return requireExecutionStateStore().observeInFlightExecutions(observeTenant, observePipeline, observedAt.toEpochMilli())
-            .map(inFlight -> MaintenanceHoldObservation.from(
-                target.value(), snapshot, inFlight, observedAt, cachePropagationFence()));
+            .chain(inFlight -> {
+                if (snapshot.status() == org.pipelineframework.runtime.core.resilience.SharedCircuitStatus.HELD
+                    && inFlight.activeLeasedExecutions() == 0) {
+                    Instant postCheckStartedAt = clock.instant();
+                    return Uni.createFrom().completionStage(() -> requireConfiguredStore().readState(target, postCheckStartedAt))
+                        .invoke(postSnapshot -> propagateAuthoritativeSnapshot(target, postSnapshot, postCheckStartedAt))
+                        .map(postSnapshot -> {
+                            Instant finalObservedAt = clock.instant();
+                            MaintenanceHoldObservation candidate = MaintenanceHoldObservation.from(
+                                target.value(), postSnapshot, inFlight, finalObservedAt, cachePropagationFence());
+                            boolean sameActiveHold = postSnapshot.status()
+                                    == org.pipelineframework.runtime.core.resilience.SharedCircuitStatus.HELD
+                                && snapshot.hold().isPresent()
+                                && postSnapshot.hold().isPresent()
+                                && snapshot.hold().orElseThrow().holdId()
+                                    .equals(postSnapshot.hold().orElseThrow().holdId());
+                            if (!sameActiveHold && candidate.drained()) {
+                                return new MaintenanceHoldObservation(
+                                    candidate.circuitIdentity(),
+                                    candidate.status(),
+                                    candidate.hold(),
+                                    candidate.observedAt(),
+                                    candidate.cacheFenceExpiresAt(),
+                                    candidate.cacheFenceSatisfied(),
+                                    candidate.activeInFlightExecutions(),
+                                    candidate.expiredLeaseExecutions(),
+                                    false);
+                            }
+                            return candidate;
+                        });
+                }
+                return Uni.createFrom().item(MaintenanceHoldObservation.from(
+                    target.value(), snapshot, inFlight, observedAt, cachePropagationFence()));
+            });
     }
 
     private void propagateAuthoritativeSnapshot(

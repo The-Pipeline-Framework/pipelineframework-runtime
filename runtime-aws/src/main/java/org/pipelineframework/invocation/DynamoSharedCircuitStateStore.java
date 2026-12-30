@@ -192,15 +192,18 @@ final class DynamoSharedCircuitStateStore implements SharedCircuitStateStore, Sh
         SharedCircuitHoldRequest request,
         Instant now
     ) {
-        Instant nowMillis = now.truncatedTo(ChronoUnit.MILLIS);
+        Instant floorMillis = now.truncatedTo(ChronoUnit.MILLIS);
         for (int retry = 0; retry < MAX_CAS_RETRIES; retry++) {
-            StateRecord current = readRawStateReconcilingExpiry(identity, nowMillis);
-            Instant expiresAt = nowMillis.plus(request.ttl()).truncatedTo(ChronoUnit.MILLIS);
-            if (!expiresAt.isAfter(nowMillis)) {
-                expiresAt = nowMillis.plusMillis(1L);
+            Instant clockNow = clock.instant().truncatedTo(ChronoUnit.MILLIS);
+            Instant attemptNow = clockNow.isAfter(floorMillis) ? clockNow : floorMillis;
+            StateRecord current = readRawStateReconcilingExpiry(identity, attemptNow);
+            Instant expiresAt = attemptNow.plus(request.ttl()).truncatedTo(ChronoUnit.MILLIS);
+            if (!expiresAt.isAfter(attemptNow)) {
+                expiresAt = attemptNow.plusMillis(1L);
             }
+            boolean freshHold = current.snapshot.status() != SharedCircuitStatus.HELD;
             StateRecord updated;
-            if (current.snapshot.status() == SharedCircuitStatus.HELD) {
+            if (!freshHold) {
                 SharedCircuitHold active = current.snapshot.hold().orElseThrow();
                 if (!active.holdId().equals(request.holdId())) {
                     throw new SharedCircuitHoldConflictException(
@@ -233,10 +236,10 @@ final class DynamoSharedCircuitStateStore implements SharedCircuitStateStore, Sh
                     request.holdId(),
                     request.owner(),
                     request.reason(),
-                    nowMillis,
+                    attemptNow,
                     expiresAt);
                 Optional<Instant> holdMaxExpiresAt = request.maxCumulativeDuration()
-                    .map(limit -> nowMillis.plus(limit).truncatedTo(ChronoUnit.MILLIS));
+                    .map(limit -> attemptNow.plus(limit).truncatedTo(ChronoUnit.MILLIS));
                 SharedCircuitSnapshot heldSnapshot = new SharedCircuitSnapshot(
                     SharedCircuitStatus.HELD,
                     current.snapshot.epoch() + 1L,
@@ -246,10 +249,71 @@ final class DynamoSharedCircuitStateStore implements SharedCircuitStateStore, Sh
                 updated = new StateRecord(heldSnapshot, current.fingerprint, Map.of(), true, holdMaxExpiresAt);
             }
             if (putState(identity, current, updated)) {
+                if (freshHold) {
+                    Instant committedAt = clock.instant().truncatedTo(ChronoUnit.MILLIS);
+                    if (committedAt.isAfter(attemptNow)) {
+                        return anchorFreshHoldCommitTimestamp(identity, updated, request, committedAt);
+                    }
+                }
                 return updated.snapshot();
             }
         }
         throw new IllegalStateException("Shared circuit state changed too frequently for " + identity.value());
+    }
+
+    /**
+     * Advances a freshly committed hold's {@code heldAt} to the post-commit timestamp when the
+     * initial conditional {@code PutItem} experienced wall-clock latency or SDK retries, ensuring
+     * the cross-replica drain propagation fence starts no earlier than the actual DynamoDB commit.
+     */
+    private SharedCircuitSnapshot anchorFreshHoldCommitTimestamp(
+        CircuitIdentity identity,
+        StateRecord committedRecord,
+        SharedCircuitHoldRequest request,
+        Instant committedAt
+    ) {
+        StateRecord current = committedRecord;
+        for (int retry = 0; retry < MAX_CAS_RETRIES; retry++) {
+            if (current.snapshot.status() != SharedCircuitStatus.HELD || current.snapshot.hold().isEmpty()) {
+                return current.snapshot();
+            }
+            SharedCircuitHold active = current.snapshot.hold().orElseThrow();
+            if (!active.holdId().equals(request.holdId()) || !active.heldAt().isBefore(committedAt)) {
+                return current.snapshot();
+            }
+            Instant adjustedExpiry = committedAt.plus(request.ttl()).truncatedTo(ChronoUnit.MILLIS);
+            if (!adjustedExpiry.isAfter(committedAt)) {
+                adjustedExpiry = committedAt.plusMillis(1L);
+            }
+            Instant newExpiry = adjustedExpiry.isAfter(active.expiresAt()) ? adjustedExpiry : active.expiresAt();
+            Optional<Instant> adjustedMaxExpiresAt = request.maxCumulativeDuration()
+                .map(limit -> committedAt.plus(limit).truncatedTo(ChronoUnit.MILLIS));
+            Optional<Instant> finalMaxExpiresAt = adjustedMaxExpiresAt.isPresent()
+                ? adjustedMaxExpiresAt
+                : current.holdMaxExpiresAt;
+            if (finalMaxExpiresAt.isPresent() && newExpiry.isAfter(finalMaxExpiresAt.orElseThrow())) {
+                newExpiry = finalMaxExpiresAt.orElseThrow();
+            }
+            SharedCircuitHold anchoredHold = new SharedCircuitHold(
+                active.holdId(),
+                active.owner(),
+                active.reason(),
+                committedAt,
+                newExpiry);
+            SharedCircuitSnapshot anchoredSnapshot = new SharedCircuitSnapshot(
+                SharedCircuitStatus.HELD,
+                current.snapshot.epoch(),
+                current.snapshot.version() + 1L,
+                newExpiry,
+                Optional.of(anchoredHold));
+            StateRecord anchoredRecord = new StateRecord(
+                anchoredSnapshot, current.fingerprint, Map.of(), true, finalMaxExpiresAt);
+            if (putState(identity, current, anchoredRecord)) {
+                return anchoredSnapshot;
+            }
+            current = readRawStateReconcilingExpiry(identity, clock.instant().truncatedTo(ChronoUnit.MILLIS));
+        }
+        return current.snapshot();
     }
 
     private SharedCircuitSnapshot releaseHoldBlocking(

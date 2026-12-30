@@ -266,24 +266,25 @@ class ExecutionFailureHandler {
     long firstDeferredAt = record.firstCircuitDeferredAtEpochMs() > 0
         ? record.firstCircuitDeferredAtEpochMs()
         : now;
-    if (maximum.isZero() || maximum.isNegative() || now - firstDeferredAt >= maximum.toMillis()) {
+    if (!circuitDeferral.maintenanceHold()
+        && (maximum.isZero() || maximum.isNegative() || now - firstDeferredAt >= maximum.toMillis())) {
       return terminalCircuitDeferral(record, transitionKey, circuitDeferral, executionStateStore, deadLetterPublisher, now);
     }
-    long deadline = firstDeferredAt + maximum.toMillis();
-    long desiredDue;
+    long nextDue;
     if (circuitDeferral.maintenanceHold()) {
       long baseWaitMs = Math.max(100L, circuitDeferral.notBeforeEpochMs() - now);
       long capMs = Math.max(15_000L, baseWaitMs);
       long pacedWaitMs = record.circuitDeferralCount() > 0 && baseWaitMs >= 500L
           ? Math.min(capMs, baseWaitMs * (1L << Math.min(record.circuitDeferralCount(), 3)))
           : baseWaitMs;
-      desiredDue = now + pacedWaitMs;
+      nextDue = now + pacedWaitMs;
     } else {
-      desiredDue = Math.max(
+      long deadline = firstDeferredAt + maximum.toMillis();
+      long desiredDue = Math.max(
           now + retryDelayMillis(Math.max(1, record.attempt() + 1)),
           circuitDeferral.notBeforeEpochMs());
+      nextDue = Math.min(deadline, desiredDue);
     }
-    long nextDue = Math.min(deadline, desiredDue);
     return executionStateStore.deferCircuit(
             record.tenantId(), record.executionId(), record.version(), nextDue, transitionKey,
             circuitDeferral.identity(), circuitDeferral.reason(), circuitDeferral.message(), firstDeferredAt,

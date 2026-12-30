@@ -22,8 +22,6 @@ import org.pipelineframework.orchestrator.PipelineOrchestratorConfig;
 import org.pipelineframework.orchestrator.WorkDispatcher;
 
 class QueueAsyncSweepFlow {
-  private static final int MAX_EXCLUSION_ROUNDS = 3;
-
   private final PipelineOrchestratorConfig orchestratorConfig;
   private final ExecutionStateStore executionStateStore;
   private final WorkDispatcher workDispatcher;
@@ -61,7 +59,7 @@ class QueueAsyncSweepFlow {
     }
     return awaitTimeoutFlow.sweepTimedOut(nowEpochMs, limit)
         .chain(timedOutAwaitCount -> selectEligibleDueExecutions(
-                nowEpochMs, limit, new LinkedHashSet<>(), new HashMap<>(), new LinkedHashMap<>(), 0)
+                nowEpochMs, limit, new LinkedHashSet<>(), new HashMap<>(), new LinkedHashMap<>())
             .onItem().transform(DueExecutionDispatchPlan::from)
             .onItem().transformToUni(plan -> dispatchDueExecutions(plan)
                 .onItem().transform(dispatchedExecutionCount -> new CoordinatorSweepResult(
@@ -79,8 +77,7 @@ class QueueAsyncSweepFlow {
       int limit,
       Set<String> excludedHeldCircuits,
       Map<String, Boolean> holdCache,
-      Map<ExecutionKey, ExecutionRecord<Object, Object>> collectedByKey,
-      int round) {
+      Map<ExecutionKey, ExecutionRecord<Object, Object>> collectedByKey) {
     Uni<List<ExecutionRecord<Object, Object>>> query = excludedHeldCircuits.isEmpty()
         ? executionStateStore.findDueExecutions(nowEpochMs, limit)
         : Uni.createFrom().deferred(() ->
@@ -130,10 +127,9 @@ class QueueAsyncSweepFlow {
         }
         if (newlyExcluded > 0
             && collectedByKey.size() < limit
-            && dueExecutions.size() >= limit
-            && round + 1 < MAX_EXCLUSION_ROUNDS) {
+            && dueExecutions.size() >= limit) {
           return selectEligibleDueExecutions(
-              nowEpochMs, limit, excludedHeldCircuits, holdCache, collectedByKey, round + 1);
+              nowEpochMs, limit, excludedHeldCircuits, holdCache, collectedByKey);
         }
         return Uni.createFrom().item(new ArrayList<>(collectedByKey.values()));
       });

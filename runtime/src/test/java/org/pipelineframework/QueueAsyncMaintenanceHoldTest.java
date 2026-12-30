@@ -596,6 +596,177 @@ class QueueAsyncMaintenanceHoldTest {
     }
 
     @Test
+    void activeMaintenanceHoldDoesNotExhaustExistingReactiveCircuitDeferralBudget() {
+        when(config.maxCircuitDeferral()).thenReturn(Optional.of(Duration.ofMinutes(15)));
+        PipelineTransitionWorker worker = command ->
+            Uni.createFrom().item(TransitionResultEnvelope.completedInProcess(List.of("ok")));
+
+        // Seed an execution that already spent 14m59s waiting on a reactive OPEN circuit.
+        RunAsyncAcceptedDto accepted = coordinator.executePipelineAsync(
+            "pre-deferred", "tenant-a", "pre-def-key", false, "orders", "v1", "1.0.0").await().indefinitely();
+        long now = System.currentTimeMillis();
+        stateStore.deferCircuit(
+            "tenant-a", accepted.executionId(), 0L, now - 1_000L, "reactive-open-1",
+            "execution:tenant-a:orders", "circuit_open", "reactive outage",
+            now - Duration.ofMinutes(16).toMillis(), 2, now - 2_000L).await().indefinitely();
+
+        // Place valid proactive maintenance hold and process due work item -> must stay in WAIT_RETRY, never DLQ.
+        controlPlane.placeMaintenanceHold(new MaintenanceHoldCommand(
+            Optional.empty(), Optional.of("tenant-a"), Optional.of("orders"),
+            "hold-separate-budget", "ops", "cutover", Duration.ofMinutes(4))).await().indefinitely();
+
+        coordinator.processExecutionWorkItem(new ExecutionWorkItem("tenant-a", accepted.executionId()), worker)
+            .await().indefinitely();
+
+        ExecutionRecord<Object, Object> afterHold = stateStore.getExecution("tenant-a", accepted.executionId())
+            .await().indefinitely().orElseThrow();
+        assertEquals(ExecutionStatus.WAIT_RETRY, afterHold.status());
+        assertEquals("circuit_maintenance_hold", afterHold.errorCode());
+        assertTrue(afterHold.nextDueEpochMs() > now, "Deferred retry must be scheduled in the future");
+        verify(dlq, never()).publish(any());
+    }
+
+    @Test
+    void postClaimBarrierDoesNotConsumeTransitionBudgetUnderMaxStepsPerExecutionOne() throws Exception {
+        when(usageRecorder.effectiveMaxStepsPerExecutionAsync("tenant-a"))
+            .thenReturn(Uni.createFrom().item(java.util.OptionalInt.of(1)));
+        AtomicInteger workerCalls = new AtomicInteger();
+        PipelineTransitionWorker worker = command -> {
+            workerCalls.incrementAndGet();
+            return Uni.createFrom().item(TransitionResultEnvelope.completedInProcess(List.of("done")));
+        };
+        org.pipelineframework.orchestrator.ControlPlaneAdmissionPolicy racingPolicy =
+            new org.pipelineframework.orchestrator.ControlPlaneAdmissionPolicy() {
+                private final LocalControlPlaneAdmissionPolicy delegate = new LocalControlPlaneAdmissionPolicy(config);
+                private boolean holdPlaced;
+
+                @Override
+                public org.pipelineframework.orchestrator.ControlPlaneAdmissionDecision admit(
+                    org.pipelineframework.orchestrator.ControlPlaneAdmissionRequest request
+                ) {
+                    return delegate.admit(request);
+                }
+
+                @Override
+                public Uni<org.pipelineframework.orchestrator.ControlPlaneTransitionAdmission> admitTransitionAsync(
+                    org.pipelineframework.orchestrator.ControlPlaneAdmissionRequest request
+                ) {
+                    if (!holdPlaced) {
+                        holdPlaced = true;
+                        controlPlane.placeMaintenanceHold(new MaintenanceHoldCommand(
+                            Optional.empty(), Optional.of("tenant-a"), Optional.of("orders"),
+                            "hold-budget-1", "ops", "cutover", Duration.ofSeconds(60))).await().indefinitely();
+                    }
+                    return delegate.admitTransitionAsync(request);
+                }
+            };
+        coordinator.controlPlaneAdmissionPolicy = racingPolicy;
+        coordinator.initializeQueueMode();
+
+        RunAsyncAcceptedDto accepted = coordinator.executePipelineAsync(
+            "budget-payload", "tenant-a", "budget-key", false, "orders", "v1", "1.0.0").await().indefinitely();
+        coordinator.processExecutionWorkItem(new ExecutionWorkItem("tenant-a", accepted.executionId()), worker)
+            .await().indefinitely();
+
+        ExecutionRecord<Object, Object> parked = stateStore.getExecution("tenant-a", accepted.executionId())
+            .await().indefinitely().orElseThrow();
+        assertEquals(ExecutionStatus.WAIT_RETRY, parked.status());
+        assertEquals(0, parked.executedTransitions(),
+            "Post-claim maintenance hold deferral must reverse the unused transition charge");
+        assertEquals(0, workerCalls.get());
+
+        // Release hold and run again -> succeeds cleanly within maxStepsPerExecution=1!
+        controlPlane.releaseMaintenanceHold(new MaintenanceHoldReleaseCommand(
+            Optional.empty(), Optional.of("tenant-a"), Optional.of("orders"), Optional.of("hold-budget-1")))
+            .await().indefinitely();
+        long waitMs = parked.nextDueEpochMs() - System.currentTimeMillis() + 50L;
+        if (waitMs > 0L) {
+            Thread.sleep(waitMs);
+        }
+        coordinator.processExecutionWorkItem(new ExecutionWorkItem("tenant-a", accepted.executionId()), worker)
+            .await().indefinitely();
+        ExecutionRecord<Object, Object> completed = stateStore.getExecution("tenant-a", accepted.executionId())
+            .await().indefinitely().orElseThrow();
+        assertEquals(ExecutionStatus.SUCCEEDED, completed.status());
+        assertEquals(1, workerCalls.get());
+        assertEquals(1, completed.executedTransitions());
+    }
+
+    @Test
+    void drainObservationCannotReportDrainedTrueWhenHoldIsReleasedDuringInFlightQuery() {
+        controlPlane.placeMaintenanceHold(new MaintenanceHoldCommand(
+            Optional.empty(), Optional.of("tenant-a"), Optional.of("orders"),
+            "hold-race-release", "ops", "cutover", Duration.ofSeconds(60))).await().indefinitely();
+        clock.advance(Duration.ofSeconds(2)); // past propagation fence
+
+        org.pipelineframework.orchestrator.ExecutionStateStore releasingStore =
+            mock(org.pipelineframework.orchestrator.ExecutionStateStore.class);
+        when(releasingStore.observeInFlightExecutions(any(), any(), any(Long.class))).thenAnswer(call -> {
+            // Concurrent release happens right before/during the in-flight query returning 0 active leases.
+            circuitStore.releaseMaintenanceHold(
+                org.pipelineframework.runtime.core.resilience.CircuitIdentity.forExecutionScope("tenant-a", "orders"),
+                Optional.of("hold-race-release"),
+                clock.instant()).toCompletableFuture().join();
+            return Uni.createFrom().item(org.pipelineframework.orchestrator.InFlightExecutionObservation.empty());
+        });
+
+        QueueAsyncMaintenanceHoldFlow flow = new QueueAsyncMaintenanceHoldFlow(
+            config,
+            Optional.of(resilienceConfig),
+            Optional.of(circuitStore),
+            Optional.of(new ScopeRoutingCircuitBreaker(new InMemoryCircuitBreaker(clock), sharedBreaker)),
+            Optional.of(new PipelineInvocationRuntime()),
+            releasingStore,
+            clock);
+
+        MaintenanceHoldObservation observation = flow.observeMaintenanceHold(
+            new MaintenanceHoldQuery(Optional.empty(), Optional.of("tenant-a"), Optional.of("orders")))
+            .await().indefinitely();
+        assertEquals(SharedCircuitStatus.CLOSED, observation.status());
+        assertFalse(observation.drained(),
+            "Concurrent release during in-flight query must never produce status=HELD, drained=true");
+    }
+
+    @Test
+    void sweepReachesEligibleExecutionsBehindMoreThanThreeHeldCircuitBatches() {
+        when(config.sweepLimit()).thenReturn(5);
+        PipelineTransitionWorker worker = command ->
+            Uni.createFrom().item(TransitionResultEnvelope.completedInProcess(List.of("ok")));
+
+        // 4 distinct held circuits (exceeding the old 3-round ceiling), each with 5 older due WAIT_RETRY records.
+        long latestDue = 0L;
+        for (int c = 0; c < 4; c++) {
+            String tenant = "held-tenant-" + c;
+            controlPlane.placeMaintenanceHold(new MaintenanceHoldCommand(
+                Optional.empty(), Optional.of(tenant), Optional.of("orders"),
+                "hold-" + c, "ops", "cutover", Duration.ofSeconds(60))).await().indefinitely();
+            for (int i = 0; i < 5; i++) {
+                RunAsyncAcceptedDto accepted = coordinator.executePipelineAsync(
+                    "held-" + c + "-" + i, tenant, "k-" + c + "-" + i, false, "orders", "v1", "1.0.0")
+                    .await().indefinitely();
+                coordinator.processExecutionWorkItem(new ExecutionWorkItem(tenant, accepted.executionId()), worker)
+                    .await().indefinitely();
+                latestDue = Math.max(latestDue,
+                    stateStore.getExecution(tenant, accepted.executionId()).await().indefinitely().orElseThrow().nextDueEpochMs());
+            }
+        }
+
+        // Followed by 2 eligible unheld executions.
+        List<String> eligibleIds = new ArrayList<>();
+        for (int i = 0; i < 2; i++) {
+            RunAsyncAcceptedDto ok = coordinator.executePipelineAsync(
+                "eligible-" + i, "healthy-tenant", "elig-" + i, false, "billing", "v1", "1.0.0")
+                .await().indefinitely();
+            eligibleIds.add(ok.executionId());
+        }
+
+        dispatcher.enqueuedNow.clear();
+        CoordinatorSweepResult sweep = coordinator.sweepOnce(latestDue + 10_000L).await().indefinitely();
+        assertEquals(2, sweep.dispatchedExecutionCount());
+        assertTrue(dispatcher.enqueuedNow.stream().map(ExecutionWorkItem::executionId).toList().containsAll(eligibleIds));
+    }
+
+    @Test
     void unconfiguredMaxCircuitDeferralDoesNotDlqHealthyWorkOnTransientStoreOutage() {
         when(config.maxCircuitDeferral()).thenReturn(Optional.empty());
         org.pipelineframework.runtime.core.resilience.SharedCircuitStateStore failingStore =

@@ -159,6 +159,9 @@ class DynamoSharedCircuitStateStoreTest {
             @Override public Optional<String> dynamoTable() { return Optional.empty(); }
             @Override public Duration maxStateStaleness() { return Duration.ofSeconds(1); }
             @Override public Duration backendRetryDelay() { return Duration.ofSeconds(1); }
+            @Override public Duration maintenanceRetryDelay() { return Duration.ofSeconds(3); }
+            @Override public Duration maxMaintenanceHoldTtl() { return Duration.ofMinutes(5); }
+            @Override public Duration drainClockSkewMargin() { return Duration.ofMillis(500); }
             @Override public Optional<String> region() { return Optional.empty(); }
             @Override public Optional<String> endpointOverride() { return Optional.empty(); }
         };
@@ -170,6 +173,60 @@ class DynamoSharedCircuitStateStoreTest {
                 .toCompletableFuture().join());
         assertFalse(store.isSharedCircuitStoreConfigured(),
             "Failed read on unconfigured store must never construct client or latch readiness to true");
+    }
+
+    @Test
+    void delayedFreshHoldWriteAnchorsHeldAtToCommitTimestampSoPreCommitCacheExpiresBeforeDrainFence() {
+        MutableClock clock = new MutableClock(Instant.parse("2026-12-30T15:00:00Z"));
+        DynamoDbClient client = mock(DynamoDbClient.class);
+        AtomicReference<Map<String, AttributeValue>> storedItem = new AtomicReference<>(Map.of());
+        java.util.concurrent.atomic.AtomicInteger putCount = new java.util.concurrent.atomic.AtomicInteger();
+        when(client.getItem(any(GetItemRequest.class))).thenAnswer(call ->
+            GetItemResponse.builder().item(storedItem.get()).build());
+        when(client.putItem(any(PutItemRequest.class))).thenAnswer(call -> {
+            PutItemRequest req = call.getArgument(0);
+            if (putCount.incrementAndGet() == 1) {
+                // Simulate 800ms write/retry latency (> 500ms drain clock skew margin) before commit completes.
+                clock.advance(Duration.ofMillis(800));
+            }
+            storedItem.set(req.item());
+            return PutItemResponse.builder().build();
+        });
+
+        DynamoSharedCircuitStateStore store = new DynamoSharedCircuitStateStore(client, sharedConfig(), clock);
+        CircuitIdentity id = new CircuitIdentity("orders-db");
+        Instant t0 = clock.instant();
+
+        SharedCircuitSnapshot held = store.placeMaintenanceHold(
+            id,
+            new SharedCircuitHoldRequest("hold-slow-write", "ops", "cutover", Duration.ofSeconds(60),
+                Optional.of(Duration.ofSeconds(90))),
+            t0).toCompletableFuture().join();
+
+        assertEquals(2, putCount.get(), "Delayed fresh hold write must anchor heldAt after commit");
+        Instant commitTime = t0.plusMillis(800);
+        assertEquals(commitTime, held.hold().orElseThrow().heldAt());
+        assertEquals(commitTime.plusSeconds(60), held.openUntil());
+
+        // Replica A read CLOSED at t0 + 700ms (just before commit) with 1s staleness -> cache expires at t0 + 1700ms.
+        Instant replicaClosedCacheExpiresAt = t0.plusMillis(700).plusSeconds(1);
+        // Drain fence starts at commitTime (t0 + 800ms) + 1s staleness + 500ms skew = t0 + 2300ms.
+        Instant drainFenceExpiresAt = held.hold().orElseThrow().heldAt().plusSeconds(1).plusMillis(500);
+        assertTrue(drainFenceExpiresAt.isAfter(replicaClosedCacheExpiresAt),
+            "Drain fence must not elapse while a pre-commit CLOSED replica cache entry can still be fresh");
+    }
+
+    private static final class MutableClock extends Clock {
+        private Instant instant;
+
+        private MutableClock(Instant instant) {
+            this.instant = instant;
+        }
+
+        @Override public java.time.ZoneId getZone() { return ZoneOffset.UTC; }
+        @Override public Clock withZone(java.time.ZoneId zone) { return this; }
+        @Override public Instant instant() { return instant; }
+        private void advance(Duration duration) { instant = instant.plus(duration); }
     }
 
     private static PipelineResilienceConfig.SharedConfig sharedConfig() {
@@ -187,6 +244,21 @@ class DynamoSharedCircuitStateStoreTest {
             @Override
             public Duration backendRetryDelay() {
                 return Duration.ofSeconds(1);
+            }
+
+            @Override
+            public Duration maintenanceRetryDelay() {
+                return Duration.ofSeconds(3);
+            }
+
+            @Override
+            public Duration maxMaintenanceHoldTtl() {
+                return Duration.ofMinutes(5);
+            }
+
+            @Override
+            public Duration drainClockSkewMargin() {
+                return Duration.ofMillis(500);
             }
 
             @Override

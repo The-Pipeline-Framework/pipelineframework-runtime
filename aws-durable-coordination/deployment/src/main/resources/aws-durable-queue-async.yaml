@@ -788,6 +788,12 @@ Resources:
                   Action: [dynamodb:GetItem, dynamodb:PutItem, dynamodb:DeleteItem, dynamodb:ConditionCheckItem]
                   Resource: !Sub 'arn:${AWS::Partition}:dynamodb:${AWS::Region}:${AWS::AccountId}:table/${SharedCircuitTable}'
                 - !Ref 'AWS::NoValue'
+              - !If
+                - HasSharedCircuitTable
+                - Effect: Allow
+                  Action: dynamodb:Scan
+                  Resource: !Sub 'arn:${AWS::Partition}:dynamodb:${AWS::Region}:${AWS::AccountId}:table/${ExecutionTable}'
+                - !Ref 'AWS::NoValue'
               - Effect: Allow
                 Action: sqs:SendMessage
                 Resource: [!GetAtt WorkQueue.Arn, !If [TransitionQueues, !GetAtt TransitionRequestQueue.Arn, !Ref 'AWS::NoValue']]
@@ -865,6 +871,12 @@ Resources:
                 - Effect: Allow
                   Action: [dynamodb:GetItem, dynamodb:PutItem, dynamodb:DeleteItem, dynamodb:ConditionCheckItem]
                   Resource: !Sub 'arn:${AWS::Partition}:dynamodb:${AWS::Region}:${AWS::AccountId}:table/${SharedCircuitTable}'
+                - !Ref 'AWS::NoValue'
+              - !If
+                - HasSharedCircuitTable
+                - Effect: Allow
+                  Action: dynamodb:Scan
+                  Resource: !Sub 'arn:${AWS::Partition}:dynamodb:${AWS::Region}:${AWS::AccountId}:table/${ExecutionTable}'
                 - !Ref 'AWS::NoValue'
               - Effect: Allow
                 Action: [sqs:SendMessage, sqs:GetQueueAttributes]

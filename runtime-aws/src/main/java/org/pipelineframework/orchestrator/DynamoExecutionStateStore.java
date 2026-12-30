@@ -1713,7 +1713,42 @@ public class DynamoExecutionStateStore
         int circuitDeferralCount,
         long nowEpochMs
     ) {
-        Map<String, String> names = Map.ofEntries(
+        String normalizedReason = reason == null ? "circuit_open" : reason;
+        if ("circuit_maintenance_hold".equals(normalizedReason)) {
+            Optional<ExecutionRecord<Object, Object>> preClaimDeferred = executeDeferCircuitUpdate(
+                tenantId, executionId, expectedVersion, nextDueEpochMs, transitionKey, circuitIdentity,
+                normalizedReason, errorMessage, firstCircuitDeferredAtEpochMs, circuitDeferralCount, nowEpochMs,
+                false, true);
+            if (preClaimDeferred.isPresent()) {
+                return preClaimDeferred;
+            }
+            return executeDeferCircuitUpdate(
+                tenantId, executionId, expectedVersion, nextDueEpochMs, transitionKey, circuitIdentity,
+                normalizedReason, errorMessage, firstCircuitDeferredAtEpochMs, circuitDeferralCount, nowEpochMs,
+                true, true);
+        }
+        return executeDeferCircuitUpdate(
+            tenantId, executionId, expectedVersion, nextDueEpochMs, transitionKey, circuitIdentity,
+            normalizedReason, errorMessage, firstCircuitDeferredAtEpochMs, circuitDeferralCount, nowEpochMs,
+            false, false);
+    }
+
+    private Optional<ExecutionRecord<Object, Object>> executeDeferCircuitUpdate(
+        String tenantId,
+        String executionId,
+        long expectedVersion,
+        long nextDueEpochMs,
+        String transitionKey,
+        String circuitIdentity,
+        String normalizedReason,
+        String errorMessage,
+        long firstCircuitDeferredAtEpochMs,
+        int circuitDeferralCount,
+        long nowEpochMs,
+        boolean decrementRunningTransition,
+        boolean fenceRunningStatus
+    ) {
+        Map<String, String> names = new HashMap<>(Map.ofEntries(
             Map.entry("#status", STATUS), Map.entry("#version", VERSION), Map.entry("#nextDue", NEXT_DUE_EPOCH_MS),
             Map.entry("#transition", LAST_TRANSITION_KEY), Map.entry("#errorCode", ERROR_CODE),
             Map.entry("#errorMessage", ERROR_MESSAGE), Map.entry("#firstDeferred", FIRST_CIRCUIT_DEFERRED_AT_EPOCH_MS),
@@ -1721,24 +1756,38 @@ public class DynamoExecutionStateStore
             Map.entry("#leaseOwner", LEASE_OWNER), Map.entry("#leaseExpires", LEASE_EXPIRES_EPOCH_MS),
             Map.entry("#result", RESULT_PAYLOAD_JSON), Map.entry("#resultReference", RESULT_PAYLOAD_REFERENCE),
             Map.entry("#updated", UPDATED_AT_EPOCH_MS),
-            Map.entry("#ttl", TTL_EPOCH_S));
-        Map<String, AttributeValue> values = Map.ofEntries(
+            Map.entry("#ttl", TTL_EPOCH_S)));
+        Map<String, AttributeValue> values = new HashMap<>(Map.ofEntries(
             Map.entry(":expected", avN(expectedVersion)), Map.entry(":retry", avS(ExecutionStatus.WAIT_RETRY.name())),
             Map.entry(":nextDue", avN(nextDueEpochMs)), Map.entry(":transition", avS(transitionKey == null ? "" : transitionKey)),
-            Map.entry(":errorCode", avS(reason == null ? "circuit_open" : reason)),
+            Map.entry(":errorCode", avS(normalizedReason)),
             Map.entry(":errorMessage", avS(truncate(errorMessage))),
             Map.entry(":firstDeferred", avN(firstCircuitDeferredAtEpochMs)),
             Map.entry(":deferrals", avN(circuitDeferralCount)),
             Map.entry(":identity", avS(circuitIdentity == null ? "" : circuitIdentity)),
             Map.entry(":zero", avN(0)), Map.entry(":now", avN(nowEpochMs)), Map.entry(":one", avN(1)),
-            Map.entry(":nowSec", avN(Instant.ofEpochMilli(nowEpochMs).getEpochSecond())));
+            Map.entry(":nowSec", avN(Instant.ofEpochMilli(nowEpochMs).getEpochSecond()))));
+        String condition = "#version = :expected AND (attribute_not_exists(#ttl) OR #ttl > :nowSec)";
+        String update = "SET #status = :retry, #version = #version + :one, #nextDue = :nextDue, "
+            + "#transition = :transition, #errorCode = :errorCode, #errorMessage = :errorMessage, "
+            + "#firstDeferred = :firstDeferred, #deferrals = :deferrals, #identity = :identity, "
+            + "#leaseExpires = :zero, #updated = :now";
+        if (fenceRunningStatus) {
+            names.put("#executedTransitions", EXECUTED_TRANSITIONS);
+            values.put(":running", avS(ExecutionStatus.RUNNING.name()));
+            if (decrementRunningTransition) {
+                condition = condition + " AND #status = :running AND #executedTransitions >= :one";
+                update = update + ", #executedTransitions = #executedTransitions - :one";
+            } else {
+                condition = condition
+                    + " AND (#status <> :running OR attribute_not_exists(#executedTransitions) OR #executedTransitions = :zero)";
+            }
+        }
+        update = update + " REMOVE #result, #resultReference, #leaseOwner";
         UpdateItemRequest request = UpdateItemRequest.builder().tableName(executionTable())
             .key(executionPrimaryKey(tenantId, executionId))
-            .conditionExpression("#version = :expected AND (attribute_not_exists(#ttl) OR #ttl > :nowSec)")
-            .updateExpression("SET #status = :retry, #version = #version + :one, #nextDue = :nextDue, "
-                + "#transition = :transition, #errorCode = :errorCode, #errorMessage = :errorMessage, "
-                + "#firstDeferred = :firstDeferred, #deferrals = :deferrals, #identity = :identity, "
-                + "#leaseExpires = :zero, #updated = :now REMOVE #result, #resultReference, #leaseOwner")
+            .conditionExpression(condition)
+            .updateExpression(update)
             .expressionAttributeNames(names).expressionAttributeValues(values).returnValues(ReturnValue.ALL_NEW).build();
         try {
             Map<String, AttributeValue> attributes = dynamoClient().updateItem(request).attributes();

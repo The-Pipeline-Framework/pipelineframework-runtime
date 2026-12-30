@@ -347,6 +347,27 @@ class AwsDurableControlPlaneActionsTest {
         assertThat(releaseView.status()).isEqualTo("CLOSED");
         assertThat(releaseView.drained()).isFalse();
 
+        // Verify exact request mapping passed to PipelineControlPlane (not only response serialisation).
+        var placeCaptor = org.mockito.ArgumentCaptor.forClass(org.pipelineframework.orchestrator.MaintenanceHoldCommand.class);
+        verify(controlPlane).placeMaintenanceHold(placeCaptor.capture());
+        assertThat(placeCaptor.getValue().targetCircuitIdentity().value()).isEqualTo("execution:tenant-1:orders");
+        assertThat(placeCaptor.getValue().holdId()).isEqualTo("hold-1");
+        assertThat(placeCaptor.getValue().owner()).isEqualTo("cutover-bot");
+        assertThat(placeCaptor.getValue().reason()).isEqualTo("pg-upgrade");
+        assertThat(placeCaptor.getValue().ttl()).isEqualTo(Duration.ofSeconds(60));
+
+        var queryCaptor = org.mockito.ArgumentCaptor.forClass(org.pipelineframework.orchestrator.MaintenanceHoldQuery.class);
+        verify(controlPlane, org.mockito.Mockito.times(2)).observeMaintenanceHold(queryCaptor.capture());
+        assertThat(queryCaptor.getAllValues())
+            .extracting(query -> query.targetCircuitIdentity().value())
+            .containsExactly("execution:tenant-1:orders", "execution:tenant-1:orders");
+
+        var releaseCaptor = org.mockito.ArgumentCaptor.forClass(
+            org.pipelineframework.orchestrator.MaintenanceHoldReleaseCommand.class);
+        verify(controlPlane).releaseMaintenanceHold(releaseCaptor.capture());
+        assertThat(releaseCaptor.getValue().targetCircuitIdentity().value()).isEqualTo("execution:tenant-1:orders");
+        assertThat(releaseCaptor.getValue().expectedHoldId()).contains("hold-1");
+
         // Malformed JSON on READ_MAINTENANCE_HOLD fails closed.
         assertThatThrownBy(() -> actions(controlPlane).invoke(AwsDurableActionRequest.readMaintenanceHold(
             "tenant-1", Optional.empty(), Optional.of("not-json"))))

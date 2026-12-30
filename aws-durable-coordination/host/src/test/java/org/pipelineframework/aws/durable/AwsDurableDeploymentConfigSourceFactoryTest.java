@@ -704,8 +704,13 @@ class AwsDurableDeploymentConfigSourceFactoryTest {
 
         // Read-only host mode forbids shared-circuit-table before any provider read.
         var readOnly = new HashMap<String, String>();
-        readOnly.put("tpf.aws.durable.read-only-host", "true");
+        readOnly.put("pipeline.host.read-only", "true");
         readOnly.put("tpf.aws.durable.shared-circuit-table", "tpf-r4-ohio-shared-circuits");
+        var readOnlyRequests = new ArrayList<GetSecretValueRequest>();
+        assertThatThrownBy(() -> build(readOnly, readOnlyRequests))
+            .isInstanceOf(IllegalArgumentException.class)
+            .hasMessage("Read-only host mode forbids tpf.aws.durable.shared-circuit-table");
+        assertThat(readOnlyRequests).isEmpty();
         assertNoProviderRead(readOnly);
     }
 

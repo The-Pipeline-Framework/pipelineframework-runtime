@@ -840,6 +840,11 @@ public class InMemoryExecutionStateStore
                 if (current == null || current.version() != expectedVersion) {
                     return Optional.empty();
                 }
+                int adjustedExecutedTransitions = current.status() == ExecutionStatus.RUNNING
+                    && "circuit_maintenance_hold".equals(reason)
+                    && current.executedTransitions() > 0
+                    ? current.executedTransitions() - 1
+                    : current.executedTransitions();
                 ExecutionRecord<Object, Object> updated = new ExecutionRecord<>(
                     current.tenantId(), current.executionId(), current.executionKey(), current.pipelineId(),
                     current.contractVersion(), current.releaseVersion(), current.resultShape(), ExecutionStatus.WAIT_RETRY,
@@ -849,7 +854,7 @@ public class InMemoryExecutionStateStore
                     circuitDeferralCount, circuitIdentity == null ? "" : circuitIdentity,
                     current.redriveIntent(), current.failedStepIndex(), current.failedCommandId(),
                     current.redriveTargetCommandId(), current.redriveReason(), current.pagingState(), current.awaitOccurrenceCause(), current.dispatchPin(),
-                    current.executedTransitions());
+                    adjustedExecutedTransitions);
                 executionsByScopedId.put(scopedId, updated);
                 return Optional.of(updated);
             }

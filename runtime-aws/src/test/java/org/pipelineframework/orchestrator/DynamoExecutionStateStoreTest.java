@@ -1900,6 +1900,43 @@ class DynamoExecutionStateStoreTest {
         assertEquals("execution:tenant-a:orders", scanCaptor.getValue().expressionAttributeValues().get(":exclCircuit0").s());
     }
 
+    @Test
+    void deferCircuitMaintenanceHoldReversesExecutedTransitionsOnlyWhenRunning() {
+        DynamoDbClient client = mock(DynamoDbClient.class);
+        PipelineOrchestratorConfig config = mockConfig("tpf_execution", "tpf_execution_key");
+        long now = System.currentTimeMillis();
+        long ttl = now / 1000L + 3600L;
+
+        Map<String, AttributeValue> updatedItem = new HashMap<>(executionItem("tenant-a", "exec-1", "key-1", ttl));
+        updatedItem.put("status", AttributeValue.builder().s(ExecutionStatus.WAIT_RETRY.name()).build());
+        updatedItem.put("version", AttributeValue.builder().n("2").build());
+        updatedItem.put("executed_transitions", AttributeValue.builder().n("0").build());
+
+        java.util.List<UpdateItemRequest> captured = new java.util.ArrayList<>();
+        when(client.updateItem(any(UpdateItemRequest.class))).thenAnswer(call -> {
+            UpdateItemRequest req = call.getArgument(0);
+            captured.add(req);
+            if (captured.size() == 1) {
+                // First (non-RUNNING) conditional update fails because row is RUNNING with executed_transitions=1.
+                throw ConditionalCheckFailedException.builder().message("status is RUNNING").build();
+            }
+            return UpdateItemResponse.builder().attributes(updatedItem).build();
+        });
+
+        DynamoExecutionStateStore store = new DynamoExecutionStateStore(client, config, null);
+        Optional<ExecutionRecord<Object, Object>> deferred = store.deferCircuit(
+            "tenant-a", "exec-1", 1L, now + 3_000L, "t1", "execution:tenant-a:orders",
+            "circuit_maintenance_hold", "held", now, 1, now).await().indefinitely();
+
+        assertTrue(deferred.isPresent());
+        assertEquals(0, deferred.orElseThrow().executedTransitions());
+        assertEquals(2, captured.size());
+        assertTrue(captured.get(0).conditionExpression().contains("#status <> :running"));
+        assertFalse(captured.get(0).updateExpression().contains("#executedTransitions = #executedTransitions - :one"));
+        assertTrue(captured.get(1).conditionExpression().contains("#status = :running AND #executedTransitions >= :one"));
+        assertTrue(captured.get(1).updateExpression().contains("#executedTransitions = #executedTransitions - :one"));
+    }
+
     private static Map<String, AttributeValue> executionItemWithInputPayload(
         String tenantId,
         String executionId,

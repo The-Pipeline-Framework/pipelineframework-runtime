@@ -170,6 +170,20 @@ def legacy_deployment_contract(template):
         statements = template['Resources'][role_name]['Properties']['Policies'][0]['PolicyDocument']['Statement']
         assert statements.count(expected_shared_circuit_stmt) == 1, role_name
         statements.remove(expected_shared_circuit_stmt)
+    expected_execution_scan_stmt = {
+        'Fn::If': [
+            'HasSharedCircuitTable',
+            {
+                'Effect': 'Allow',
+                'Action': 'dynamodb:Scan',
+                'Resource': {'Fn::Sub': 'arn:${AWS::Partition}:dynamodb:${AWS::Region}:${AWS::AccountId}:table/${ExecutionTable}'},
+            },
+            {'Ref': 'AWS::NoValue'},
+        ]
+    }
+    action_statements = template['Resources']['ActionRole']['Properties']['Policies'][0]['PolicyDocument']['Statement']
+    assert action_statements.count(expected_execution_scan_stmt) == 1
+    action_statements.remove(expected_execution_scan_stmt)
     for resource in template['Resources'].values():
         env = resource.get('Properties', {}).get('Environment', {}).get('Variables', {})
         if 'TPF_AWS_DURABLE_QUERY_CAPTURE_TABLE' in env:
@@ -338,6 +352,10 @@ class Profiles(unittest.TestCase):
                        if stmt.get('Action') == expected_actions
                        and stmt.get('Resource') == {'Fn::Sub': 'arn:${AWS::Partition}:dynamodb:${AWS::Region}:${AWS::AccountId}:table/${SharedCircuitTable}'}]
             self.assertEqual(1, len(matched), role_name)
+            scan_matched = [stmt for stmt in statements
+                            if stmt.get('Action') == 'dynamodb:Scan'
+                            and stmt.get('Resource') == {'Fn::Sub': 'arn:${AWS::Partition}:dynamodb:${AWS::Region}:${AWS::AccountId}:table/${ExecutionTable}'}]
+            self.assertEqual(1 if role_name == 'ActionRole' else 0, len(scan_matched), role_name)
         values['SharedCircuitTable'] = ''
         active = p.resources(self.template, p.check(self.template, values, inventory, guard))
         self.assertTrue(all('TPF_AWS_DURABLE_SHARED_CIRCUIT_TABLE' not in r['Properties'].get('Environment', {}).get('Variables', {}) for r in active.values()))

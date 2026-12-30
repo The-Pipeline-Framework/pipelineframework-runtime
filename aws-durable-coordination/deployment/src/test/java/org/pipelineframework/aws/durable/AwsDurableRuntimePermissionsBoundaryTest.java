@@ -76,20 +76,35 @@ class AwsDurableRuntimePermissionsBoundaryTest {
         for (String role : Set.of("DueWorkRole", "ActionRole", "HttpRole", "WorkerRole")) {
             JsonNode statements = template.path("Resources").path(role).path("Properties")
                 .path("Policies").get(0).path("PolicyDocument").path("Statement");
-            var matched = new java.util.ArrayList<JsonNode>();
+            var circuitStatements = new java.util.ArrayList<JsonNode>();
+            var executionScanStatements = new java.util.ArrayList<JsonNode>();
             statements.forEach(stmt -> {
                 if (stmt.isArray() && stmt.size() == 3 && "HasSharedCircuitTable".equals(stmt.get(0).asText())) {
-                    matched.add(stmt.get(1));
+                    JsonNode body = stmt.get(1);
+                    String resource = body.path("Resource").asText();
+                    if (resource.contains("${SharedCircuitTable}")) {
+                        circuitStatements.add(body);
+                    } else if (resource.contains("${ExecutionTable}")) {
+                        executionScanStatements.add(body);
+                    }
                 }
             });
-            assertEquals(1, matched.size(), role + " must declare conditional HasSharedCircuitTable statement");
+            assertEquals(1, circuitStatements.size(), role + " must declare conditional SharedCircuitTable statement");
             var actions = new HashSet<String>();
-            matched.getFirst().path("Action").forEach(action -> actions.add(action.asText()));
+            circuitStatements.getFirst().path("Action").forEach(action -> actions.add(action.asText()));
             assertEquals(Set.of(
                 "dynamodb:GetItem",
                 "dynamodb:PutItem",
                 "dynamodb:DeleteItem",
                 "dynamodb:ConditionCheckItem"), actions, role);
+            if ("ActionRole".equals(role) || "HttpRole".equals(role)) {
+                assertEquals(1, executionScanStatements.size(),
+                    role + " must declare conditional ExecutionTable Scan statement for named circuit drain observation");
+                assertEquals("dynamodb:Scan", executionScanStatements.getFirst().path("Action").asText(), role);
+            } else {
+                assertEquals(0, executionScanStatements.size(),
+                    role + " must not grant ExecutionTable Scan");
+            }
         }
     }
 }
