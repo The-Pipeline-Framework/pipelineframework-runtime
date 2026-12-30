@@ -67,6 +67,7 @@ final class DynamoSharedCircuitStateStore implements SharedCircuitStateStore, Sh
     private static final String HOLD_REASON = "hold_reason";
     private static final String HELD_AT = "held_at_ms";
     private static final String HOLD_EXPIRES = "hold_expires_ms";
+    private static final String HOLD_MAX_EXPIRES = "hold_max_expires_ms";
     private static final String LEASE_TOKEN = "lease_token";
     private static final String LEASE_EXPIRES = "lease_expires_ms";
     private static final String LEASE_OWNER = "lease_owner";
@@ -206,14 +207,13 @@ final class DynamoSharedCircuitStateStore implements SharedCircuitStateStore, Sh
                         "Circuit '" + identity.value() + "' is already under maintenance hold '" + active.holdId() + "'");
                 }
                 Instant renewedExpiry = expiresAt.isAfter(active.expiresAt()) ? expiresAt : active.expiresAt();
-                if (request.maxCumulativeDuration().isPresent()) {
-                    Instant ceiling = active.heldAt().plus(request.maxCumulativeDuration().orElseThrow())
-                        .truncatedTo(ChronoUnit.MILLIS);
-                    if (renewedExpiry.isAfter(ceiling)) {
-                        throw new IllegalArgumentException(
-                            "Maintenance hold renewal for '" + identity.value()
-                                + "' exceeds maximum cumulative hold duration");
-                    }
+                Optional<Instant> requestedCeiling = request.maxCumulativeDuration()
+                    .map(limit -> active.heldAt().plus(limit).truncatedTo(ChronoUnit.MILLIS));
+                Optional<Instant> effectiveCeiling = tighterCeiling(current.holdMaxExpiresAt, requestedCeiling);
+                if (effectiveCeiling.isPresent() && renewedExpiry.isAfter(effectiveCeiling.orElseThrow())) {
+                    throw new IllegalArgumentException(
+                        "Maintenance hold renewal for '" + identity.value()
+                            + "' exceeds maximum cumulative hold duration");
                 }
                 SharedCircuitHold renewed = new SharedCircuitHold(
                     active.holdId(),
@@ -227,7 +227,7 @@ final class DynamoSharedCircuitStateStore implements SharedCircuitStateStore, Sh
                     current.snapshot.version() + 1L,
                     renewedExpiry,
                     Optional.of(renewed));
-                updated = new StateRecord(renewedSnapshot, current.fingerprint, Map.of(), true);
+                updated = new StateRecord(renewedSnapshot, current.fingerprint, Map.of(), true, effectiveCeiling);
             } else {
                 SharedCircuitHold hold = new SharedCircuitHold(
                     request.holdId(),
@@ -235,13 +235,15 @@ final class DynamoSharedCircuitStateStore implements SharedCircuitStateStore, Sh
                     request.reason(),
                     nowMillis,
                     expiresAt);
+                Optional<Instant> holdMaxExpiresAt = request.maxCumulativeDuration()
+                    .map(limit -> nowMillis.plus(limit).truncatedTo(ChronoUnit.MILLIS));
                 SharedCircuitSnapshot heldSnapshot = new SharedCircuitSnapshot(
                     SharedCircuitStatus.HELD,
                     current.snapshot.epoch() + 1L,
                     current.snapshot.version() + 1L,
                     expiresAt,
                     Optional.of(hold));
-                updated = new StateRecord(heldSnapshot, current.fingerprint, Map.of(), true);
+                updated = new StateRecord(heldSnapshot, current.fingerprint, Map.of(), true, holdMaxExpiresAt);
             }
             if (putState(identity, current, updated)) {
                 return updated.snapshot();
@@ -601,6 +603,7 @@ final class DynamoSharedCircuitStateStore implements SharedCircuitStateStore, Sh
             item.put(HELD_AT, number(hold.heldAt().toEpochMilli()));
             item.put(HOLD_EXPIRES, number(hold.expiresAt().toEpochMilli()));
         });
+        state.holdMaxExpiresAt.ifPresent(ceiling -> item.put(HOLD_MAX_EXPIRES, number(ceiling.toEpochMilli())));
         Map<String, AttributeValue> buckets = new HashMap<>();
         state.buckets.forEach((start, count) -> buckets.put(Long.toString(start), number(count)));
         item.put(BUCKETS, AttributeValue.builder().m(buckets).build());
@@ -620,6 +623,7 @@ final class DynamoSharedCircuitStateStore implements SharedCircuitStateStore, Sh
         long version = numeric(item.get(VERSION));
         long openUntilMs = numeric(item.get(OPEN_UNTIL));
         Optional<SharedCircuitHold> hold = Optional.empty();
+        Optional<Instant> holdMaxExpiresAt = Optional.empty();
         Instant openUntil;
         if (status == SharedCircuitStatus.HELD) {
             long expiresMs = item.containsKey(HOLD_EXPIRES) ? numeric(item.get(HOLD_EXPIRES)) : openUntilMs;
@@ -631,6 +635,9 @@ final class DynamoSharedCircuitStateStore implements SharedCircuitStateStore, Sh
                 text(item.get(HOLD_REASON)),
                 heldAt,
                 expiresAt));
+            if (item.containsKey(HOLD_MAX_EXPIRES)) {
+                holdMaxExpiresAt = Optional.of(Instant.ofEpochMilli(numeric(item.get(HOLD_MAX_EXPIRES))));
+            }
             openUntil = expiresAt;
         } else {
             openUntil = openUntilMs == 0L ? Instant.MIN : Instant.ofEpochMilli(openUntilMs);
@@ -639,7 +646,7 @@ final class DynamoSharedCircuitStateStore implements SharedCircuitStateStore, Sh
         Map<Long, Integer> buckets = new HashMap<>();
         Optional.ofNullable(item.get(BUCKETS)).map(AttributeValue::m).orElse(Map.of()).forEach((start, count) ->
             buckets.put(Long.parseLong(start), Math.toIntExact(numeric(count))));
-        return new StateRecord(snapshot, text(item.get(POLICY)), Map.copyOf(buckets), true);
+        return new StateRecord(snapshot, text(item.get(POLICY)), Map.copyOf(buckets), true, holdMaxExpiresAt);
     }
 
     private DynamoDbClient dynamoClient() {
@@ -726,16 +733,39 @@ final class DynamoSharedCircuitStateStore implements SharedCircuitStateStore, Sh
         return Instant.MIN.equals(openUntil) ? 0L : openUntil.toEpochMilli();
     }
 
+    private static Optional<Instant> tighterCeiling(Optional<Instant> first, Optional<Instant> second) {
+        if (first.isEmpty()) {
+            return second;
+        }
+        if (second.isEmpty()) {
+            return first;
+        }
+        Instant firstInstant = first.orElseThrow();
+        Instant secondInstant = second.orElseThrow();
+        return Optional.of(firstInstant.isBefore(secondInstant) ? firstInstant : secondInstant);
+    }
+
     private record StateRecord(
         SharedCircuitSnapshot snapshot,
         String fingerprint,
         Map<Long, Integer> buckets,
-        boolean exists
+        boolean exists,
+        Optional<Instant> holdMaxExpiresAt
     ) {
+        private StateRecord(
+            SharedCircuitSnapshot snapshot,
+            String fingerprint,
+            Map<Long, Integer> buckets,
+            boolean exists
+        ) {
+            this(snapshot, fingerprint, buckets, exists, Optional.empty());
+        }
+
         private StateRecord {
             Objects.requireNonNull(snapshot, "snapshot must not be null");
             Objects.requireNonNull(fingerprint, "fingerprint must not be null");
             buckets = Map.copyOf(Objects.requireNonNull(buckets, "buckets must not be null"));
+            Objects.requireNonNull(holdMaxExpiresAt, "holdMaxExpiresAt must not be null");
         }
     }
 }

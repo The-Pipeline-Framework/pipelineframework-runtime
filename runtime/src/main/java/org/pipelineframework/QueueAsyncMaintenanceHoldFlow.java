@@ -387,6 +387,13 @@ class QueueAsyncMaintenanceHoldFlow {
     }
 
     private Duration validateHoldBoundsAndMaxCumulative(Duration requestedTtl) {
+        Duration propagationFence = cachePropagationFence();
+        if (requestedTtl.compareTo(propagationFence) <= 0) {
+            throw new IllegalArgumentException(
+                "Maintenance hold TTL " + requestedTtl
+                    + " must be strictly greater than cache propagation fence " + propagationFence
+                    + " (max-state-staleness + drain-clock-skew-margin)");
+        }
         Duration maxHoldTtl = maxMaintenanceHoldTtl();
         if (requestedTtl.compareTo(maxHoldTtl) > 0) {
             throw new IllegalArgumentException(

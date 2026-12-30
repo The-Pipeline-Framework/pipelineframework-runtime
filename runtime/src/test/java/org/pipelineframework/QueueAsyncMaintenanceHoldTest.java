@@ -421,6 +421,12 @@ class QueueAsyncMaintenanceHoldTest {
 
     @Test
     void rejectsHoldWhenDeferralGuardrailWouldExhaustBeforeLeaseExpiry() {
+        // TTL <= cache propagation fence (1s staleness + 500ms skew = 1.5s) fails closed so hold can drain.
+        assertThrows(IllegalArgumentException.class, () -> controlPlane.placeMaintenanceHold(
+            new MaintenanceHoldCommand(
+                Optional.empty(), Optional.of("tenant-a"), Optional.of("orders"),
+                "too-short", "ops", "upgrade", Duration.ofMillis(1_500))).await().indefinitely());
+
         // TTL exceeding max-maintenance-hold-ttl (PT5M) fails closed.
         assertThrows(IllegalArgumentException.class, () -> controlPlane.placeMaintenanceHold(
             new MaintenanceHoldCommand(
@@ -544,6 +550,49 @@ class QueueAsyncMaintenanceHoldTest {
             "Unheld tenant-b executions must not be starved behind 12 held tenant-a WAIT_RETRY records");
         List<String> dispatchedIds = dispatcher.enqueuedNow.stream().map(ExecutionWorkItem::executionId).toList();
         assertTrue(dispatchedIds.containsAll(tenantBIds));
+    }
+
+    @Test
+    void sweepFallsBackCleanlyWhenCustomStoreDoesNotSupportExclusionQuery() {
+        controlPlane.placeMaintenanceHold(new MaintenanceHoldCommand(
+            Optional.empty(), Optional.of("tenant-a"), Optional.of("orders"),
+            "hold-fallback", "ops", "upgrade", Duration.ofSeconds(60))).await().indefinitely();
+
+        PipelineTransitionWorker worker = command ->
+            Uni.createFrom().item(TransitionResultEnvelope.completedInProcess(List.of("ok")));
+
+        when(config.sweepLimit()).thenReturn(2);
+        RunAsyncAcceptedDto held = coordinator.executePipelineAsync(
+            "held-item", "tenant-a", "fb-held", false, "orders", "v1", "1.0.0").await().indefinitely();
+        coordinator.processExecutionWorkItem(new ExecutionWorkItem("tenant-a", held.executionId()), worker)
+            .await().indefinitely();
+        long heldDue = stateStore.getExecution("tenant-a", held.executionId())
+            .await().indefinitely().orElseThrow().nextDueEpochMs();
+
+        RunAsyncAcceptedDto ok = coordinator.executePipelineAsync(
+            "ok-item", "tenant-b", "fb-ok", false, "billing", "v1", "1.0.0").await().indefinitely();
+
+        org.pipelineframework.orchestrator.ExecutionStateStore legacyStore =
+            mock(org.pipelineframework.orchestrator.ExecutionStateStore.class);
+        when(legacyStore.findDueExecutions(any(Long.class), any(Integer.class)))
+            .thenAnswer(call -> stateStore.findDueExecutions(call.getArgument(0), call.getArgument(1)));
+        when(legacyStore.findDueExecutionsExcludingCircuits(any(Long.class), any(Integer.class), any()))
+            .thenReturn(Uni.createFrom().failure(new UnsupportedOperationException("legacy provider")));
+
+        AwaitTimeoutFlow timeoutFlow = mock(AwaitTimeoutFlow.class);
+        when(timeoutFlow.sweepTimedOut(any(Long.class), any(Integer.class))).thenReturn(Uni.createFrom().item(0));
+        QueueAsyncSweepFlow sweepFlow = new QueueAsyncSweepFlow(
+            config,
+            legacyStore,
+            dispatcher,
+            timeoutFlow,
+            coordinator.maintenanceHoldFlow);
+        dispatcher.enqueuedNow.clear();
+
+        CoordinatorSweepResult result = sweepFlow.sweepOnce(heldDue + 10_000L).await().indefinitely();
+        assertEquals(1, result.dispatchedExecutionCount());
+        assertEquals(List.of(ok.executionId()),
+            dispatcher.enqueuedNow.stream().map(ExecutionWorkItem::executionId).toList());
     }
 
     @Test

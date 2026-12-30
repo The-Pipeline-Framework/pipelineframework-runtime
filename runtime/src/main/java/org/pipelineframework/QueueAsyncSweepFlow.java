@@ -83,7 +83,11 @@ class QueueAsyncSweepFlow {
       int round) {
     Uni<List<ExecutionRecord<Object, Object>>> query = excludedHeldCircuits.isEmpty()
         ? executionStateStore.findDueExecutions(nowEpochMs, limit)
-        : executionStateStore.findDueExecutionsExcludingCircuits(nowEpochMs, limit, Set.copyOf(excludedHeldCircuits));
+        : Uni.createFrom().deferred(() ->
+                executionStateStore.findDueExecutionsExcludingCircuits(
+                    nowEpochMs, limit, Set.copyOf(excludedHeldCircuits)))
+            .onFailure(UnsupportedOperationException.class)
+            .recoverWithItem(ignored -> List.of());
     return query.chain(dueExecutions -> {
       if (maintenanceHoldFlow == null || !maintenanceHoldFlow.isSharedStoreConfigured() || dueExecutions.isEmpty()) {
         for (ExecutionRecord<Object, Object> record : dueExecutions) {

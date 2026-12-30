@@ -138,6 +138,14 @@ class DynamoSharedCircuitStateStoreTest {
         assertTrue(capturedPuts.getLast().hasExpressionAttributeValues(),
             "Version-fenced conditional PutItem must include :expected ExpressionAttributeValues");
 
+        // 4b. Subsequent 4-arg renewal (omitting maxCumulativeDuration) MUST still honour persisted t0+90s ceiling.
+        CompletionException uncappedOverCap = assertThrows(CompletionException.class, () ->
+            store.placeMaintenanceHold(
+                id, new SharedCircuitHoldRequest("hold-1", "automation", "uncapped", Duration.ofSeconds(70)),
+                t0.plusSeconds(30))
+                .toCompletableFuture().join());
+        assertInstanceOf(IllegalArgumentException.class, uncappedOverCap.getCause());
+
         // 5. After fail-safe TTL expires, readState atomically reconciles HELD -> CLOSED via conditional PutItem.
         SharedCircuitSnapshot expired = store.readState(id, t0.plusSeconds(81)).toCompletableFuture().join();
         assertEquals(SharedCircuitStatus.CLOSED, expired.status());
