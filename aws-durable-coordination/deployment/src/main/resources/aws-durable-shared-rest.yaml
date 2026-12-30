@@ -37,6 +37,7 @@ Parameters:
   MaxTransitionPayloadBytes: {Type: Number, Default: 65536, MinValue: 0}
   WorkerDispatchMode: {Type: String, Default: SYNC_REST, AllowedValues: [SYNC_REST, ASYNC_LAMBDA_CALLBACK]}
   TenantUsageTable: {Type: String, Default: ''}
+  SharedCircuitTable: {Type: String, Default: '', AllowedPattern: '^$|[A-Za-z0-9_.-]{3,255}', Description: Optional externally owned shared circuit and proactive maintenance hold table}
   ResumeTokenSecretArn: {Type: String, Default: ''}
   ResumeTokenSecretVersion: {Type: String, Default: ''}
   ResumeTokenParameterArn: {Type: String, Default: ''}
@@ -105,6 +106,7 @@ Conditions:
   HasWorkerTargets: !And [!Not [!Condition RefreshableTargets], !Not [!Equals [!Join ['', !Ref WorkerAliasArns], '']]]
   HasRetainedWorkerTargets: !And [!Not [!Condition RefreshableTargets], !Not [!Equals [!Join ['', !Ref RetainedWorkerTargetGrants], '']]]
   HasTenantUsageTable: !Not [!Equals [!Ref TenantUsageTable, '']]
+  HasSharedCircuitTable: !Not [!Equals [!Ref SharedCircuitTable, '']]
   AsyncWorkerDispatch: !Equals [!Ref WorkerDispatchMode, 'ASYNC_LAMBDA_CALLBACK']
   HasStaticAsyncWorkerTargets: !And [!Condition AsyncWorkerDispatch, !Condition HasWorkerTargets]
   HasRefreshableAsyncWorkerTargets: !And [!Condition AsyncWorkerDispatch, !Condition RefreshableTargets]
@@ -352,6 +354,12 @@ Resources:
                   Action: [dynamodb:GetItem, dynamodb:PutItem, dynamodb:UpdateItem, dynamodb:DeleteItem, dynamodb:ConditionCheckItem]
                   Resource: !Sub 'arn:${AWS::Partition}:dynamodb:${AWS::Region}:${AWS::AccountId}:table/${TenantUsageTable}'
                 - !Ref 'AWS::NoValue'
+              - !If
+                - HasSharedCircuitTable
+                - Effect: Allow
+                  Action: [dynamodb:GetItem, dynamodb:PutItem, dynamodb:DeleteItem, dynamodb:ConditionCheckItem]
+                  Resource: !Sub 'arn:${AWS::Partition}:dynamodb:${AWS::Region}:${AWS::AccountId}:table/${SharedCircuitTable}'
+                - !Ref 'AWS::NoValue'
               - Effect: Allow
                 Action: [dynamodb:GetItem, dynamodb:PutItem, dynamodb:ConditionCheckItem, dynamodb:Query]
                 Resource: [!GetAtt CallbackBindingTable.Arn, !Sub '${CallbackBindingTable.Arn}/index/*']
@@ -565,6 +573,7 @@ Resources:
           PIPELINE_ORCHESTRATOR_BUDGETS_MAX_TRANSITION_PAYLOAD_BYTES: !Sub '${MaxTransitionPayloadBytes}'
           PIPELINE_ORCHESTRATOR_BUDGETS_USAGE_STORE: !If [HasTenantUsageTable, dynamo, in-memory]
           PIPELINE_ORCHESTRATOR_DYNAMO_TENANT_USAGE_TABLE: !If [HasTenantUsageTable, !Ref TenantUsageTable, !Ref 'AWS::NoValue']
+          TPF_AWS_DURABLE_SHARED_CIRCUIT_TABLE: !If [HasSharedCircuitTable, !Ref SharedCircuitTable, !Ref 'AWS::NoValue']
           TPF_AWS_DURABLE_CONFIGURATION: !Sub >-
             {"mode":"QUEUE_ASYNC","strict-startup":"true","idempotency-policy":"CLIENT_KEY_REQUIRED","state-provider":"dynamo","dispatcher-provider":"sqs","sqs.local-loopback":"false","dlq-provider":"sqs","coordination-host":"AWS_DURABLE","process-loops-disabled":"true","queue-url":"${WorkQueue}","dlq-url":"${WorkDlq}","dynamo.execution-table":"${ExecutionTable}","dynamo.execution-key-table":"${ExecutionKeyTable}","dynamo.execution-payload-table":"${ExecutionPayloadTable}","dynamo.await-interaction-table":"${AwaitInteractionTable}","dynamo.await-interaction-key-table":"${AwaitInteractionKeyTable}","dynamo.await-completion-lifecycle-table":"${AwaitCompletionLifecycleTable}","dynamo.await-unit-table":"${AwaitUnitTable}","dynamo.await-admission-table":"${AwaitAdmissionTable}","dynamo.release-table":"${ReleaseTable}","dynamo.worker-table":"${WorkerTable}","dynamo.region":"${AWS::Region}","releases.registry.provider":"dynamo","releases.storage.provider":"s3","releases.storage.s3.bucket":"${ReleaseArtifactBucket}"}
   ActionVersion:
@@ -633,6 +642,7 @@ Resources:
           PIPELINE_ORCHESTRATOR_BUDGETS_MAX_TRANSITION_PAYLOAD_BYTES: !Sub '${MaxTransitionPayloadBytes}'
           PIPELINE_ORCHESTRATOR_BUDGETS_USAGE_STORE: !If [HasTenantUsageTable, dynamo, in-memory]
           PIPELINE_ORCHESTRATOR_DYNAMO_TENANT_USAGE_TABLE: !If [HasTenantUsageTable, !Ref TenantUsageTable, !Ref 'AWS::NoValue']
+          TPF_AWS_DURABLE_SHARED_CIRCUIT_TABLE: !If [HasSharedCircuitTable, !Ref SharedCircuitTable, !Ref 'AWS::NoValue']
           PIPELINE_ORCHESTRATOR_WORKER_DISPATCH_MODE: !Ref WorkerDispatchMode
           PIPELINE_ORCHESTRATOR_WORKER_ASYNC_CALLBACK_URL: !Sub '${LifecycleUrl.FunctionUrl}pipeline/coordinator/transitions/callback'
           TPF_AWS_DURABLE_CONFIGURATION: !Sub >-
@@ -700,6 +710,7 @@ Resources:
           PIPELINE_ORCHESTRATOR_BUDGETS_MAX_TRANSITION_PAYLOAD_BYTES: !Sub '${MaxTransitionPayloadBytes}'
           PIPELINE_ORCHESTRATOR_BUDGETS_USAGE_STORE: !If [HasTenantUsageTable, dynamo, in-memory]
           PIPELINE_ORCHESTRATOR_DYNAMO_TENANT_USAGE_TABLE: !If [HasTenantUsageTable, !Ref TenantUsageTable, !Ref 'AWS::NoValue']
+          TPF_AWS_DURABLE_SHARED_CIRCUIT_TABLE: !If [HasSharedCircuitTable, !Ref SharedCircuitTable, !Ref 'AWS::NoValue']
           TPF_AWS_DURABLE_CONFIGURATION: !Sub >-
             {"mode":"QUEUE_ASYNC","strict-startup":"true","idempotency-policy":"CLIENT_KEY_REQUIRED","state-provider":"dynamo","dispatcher-provider":"sqs","sqs.local-loopback":"false","dlq-provider":"sqs","coordination-host":"AWS_DURABLE","process-loops-disabled":"true","queue-url":"${WorkQueue}","dlq-url":"${WorkDlq}","dynamo.execution-table":"${ExecutionTable}","dynamo.execution-key-table":"${ExecutionKeyTable}","dynamo.execution-payload-table":"${ExecutionPayloadTable}","dynamo.await-interaction-table":"${AwaitInteractionTable}","dynamo.await-interaction-key-table":"${AwaitInteractionKeyTable}","dynamo.await-completion-lifecycle-table":"${AwaitCompletionLifecycleTable}","dynamo.await-unit-table":"${AwaitUnitTable}","dynamo.await-admission-table":"${AwaitAdmissionTable}","dynamo.release-table":"${ReleaseTable}","dynamo.worker-table":"${WorkerTable}","dynamo.region":"${AWS::Region}","releases.registry.provider":"dynamo","releases.storage.provider":"s3","releases.storage.s3.bucket":"${ReleaseArtifactBucket}"}
   AwaitCompletionVersion:
@@ -765,6 +776,7 @@ Resources:
           PIPELINE_ORCHESTRATOR_BUDGETS_MAX_TRANSITION_PAYLOAD_BYTES: !Sub '${MaxTransitionPayloadBytes}'
           PIPELINE_ORCHESTRATOR_BUDGETS_USAGE_STORE: !If [HasTenantUsageTable, dynamo, in-memory]
           PIPELINE_ORCHESTRATOR_DYNAMO_TENANT_USAGE_TABLE: !If [HasTenantUsageTable, !Ref TenantUsageTable, !Ref 'AWS::NoValue']
+          TPF_AWS_DURABLE_SHARED_CIRCUIT_TABLE: !If [HasSharedCircuitTable, !Ref SharedCircuitTable, !Ref 'AWS::NoValue']
           TPF_AWS_DURABLE_CONFIGURATION: !Sub >-
             {"mode":"QUEUE_ASYNC","strict-startup":"true","idempotency-policy":"CLIENT_KEY_REQUIRED","state-provider":"dynamo","dispatcher-provider":"sqs","sqs.local-loopback":"false","dlq-provider":"sqs","coordination-host":"AWS_DURABLE","process-loops-disabled":"true","queue-url":"${WorkQueue}","dlq-url":"${WorkDlq}","dynamo.execution-table":"${ExecutionTable}","dynamo.execution-key-table":"${ExecutionKeyTable}","dynamo.execution-payload-table":"${ExecutionPayloadTable}","dynamo.await-interaction-table":"${AwaitInteractionTable}","dynamo.await-interaction-key-table":"${AwaitInteractionKeyTable}","dynamo.await-completion-lifecycle-table":"${AwaitCompletionLifecycleTable}","dynamo.await-unit-table":"${AwaitUnitTable}","dynamo.await-admission-table":"${AwaitAdmissionTable}","dynamo.release-table":"${ReleaseTable}","dynamo.worker-table":"${WorkerTable}","dynamo.region":"${AWS::Region}","releases.registry.provider":"dynamo","releases.storage.provider":"s3","releases.storage.s3.bucket":"${ReleaseArtifactBucket}"}
   AwaitWakeupVersion:
@@ -830,6 +842,7 @@ Resources:
           PIPELINE_ORCHESTRATOR_BUDGETS_MAX_TRANSITION_PAYLOAD_BYTES: !Sub '${MaxTransitionPayloadBytes}'
           PIPELINE_ORCHESTRATOR_BUDGETS_USAGE_STORE: !If [HasTenantUsageTable, dynamo, in-memory]
           PIPELINE_ORCHESTRATOR_DYNAMO_TENANT_USAGE_TABLE: !If [HasTenantUsageTable, !Ref TenantUsageTable, !Ref 'AWS::NoValue']
+          TPF_AWS_DURABLE_SHARED_CIRCUIT_TABLE: !If [HasSharedCircuitTable, !Ref SharedCircuitTable, !Ref 'AWS::NoValue']
           TPF_AWS_DURABLE_CONFIGURATION: !Sub >-
             {"mode":"QUEUE_ASYNC","strict-startup":"true","idempotency-policy":"CLIENT_KEY_REQUIRED","state-provider":"dynamo","dispatcher-provider":"sqs","sqs.local-loopback":"false","dlq-provider":"sqs","coordination-host":"AWS_DURABLE","process-loops-disabled":"true","queue-url":"${WorkQueue}","dlq-url":"${WorkDlq}","dynamo.execution-table":"${ExecutionTable}","dynamo.execution-key-table":"${ExecutionKeyTable}","dynamo.execution-payload-table":"${ExecutionPayloadTable}","dynamo.await-interaction-table":"${AwaitInteractionTable}","dynamo.await-interaction-key-table":"${AwaitInteractionKeyTable}","dynamo.await-completion-lifecycle-table":"${AwaitCompletionLifecycleTable}","dynamo.await-unit-table":"${AwaitUnitTable}","dynamo.await-admission-table":"${AwaitAdmissionTable}","dynamo.release-table":"${ReleaseTable}","dynamo.worker-table":"${WorkerTable}","dynamo.region":"${AWS::Region}","releases.registry.provider":"dynamo","releases.storage.provider":"s3","releases.storage.s3.bucket":"${ReleaseArtifactBucket}"}
   ExecutionWakeupVersion:
@@ -895,6 +908,7 @@ Resources:
           PIPELINE_ORCHESTRATOR_BUDGETS_MAX_TRANSITION_PAYLOAD_BYTES: !Sub '${MaxTransitionPayloadBytes}'
           PIPELINE_ORCHESTRATOR_BUDGETS_USAGE_STORE: !If [HasTenantUsageTable, dynamo, in-memory]
           PIPELINE_ORCHESTRATOR_DYNAMO_TENANT_USAGE_TABLE: !If [HasTenantUsageTable, !Ref TenantUsageTable, !Ref 'AWS::NoValue']
+          TPF_AWS_DURABLE_SHARED_CIRCUIT_TABLE: !If [HasSharedCircuitTable, !Ref SharedCircuitTable, !Ref 'AWS::NoValue']
           TPF_AWS_DURABLE_CONFIGURATION: !Sub >-
             {"mode":"QUEUE_ASYNC","strict-startup":"true","idempotency-policy":"CLIENT_KEY_REQUIRED","state-provider":"dynamo","dispatcher-provider":"sqs","sqs.local-loopback":"false","dlq-provider":"sqs","coordination-host":"AWS_DURABLE","process-loops-disabled":"true","queue-url":"${WorkQueue}","dlq-url":"${WorkDlq}","dynamo.execution-table":"${ExecutionTable}","dynamo.execution-key-table":"${ExecutionKeyTable}","dynamo.execution-payload-table":"${ExecutionPayloadTable}","dynamo.await-interaction-table":"${AwaitInteractionTable}","dynamo.await-interaction-key-table":"${AwaitInteractionKeyTable}","dynamo.await-completion-lifecycle-table":"${AwaitCompletionLifecycleTable}","dynamo.await-unit-table":"${AwaitUnitTable}","dynamo.await-admission-table":"${AwaitAdmissionTable}","dynamo.release-table":"${ReleaseTable}","dynamo.worker-table":"${WorkerTable}","dynamo.region":"${AWS::Region}","releases.registry.provider":"dynamo","releases.storage.provider":"s3","releases.storage.s3.bucket":"${ReleaseArtifactBucket}"}
   DueWorkVersion:
@@ -960,6 +974,7 @@ Resources:
           PIPELINE_ORCHESTRATOR_BUDGETS_MAX_TRANSITION_PAYLOAD_BYTES: !Sub '${MaxTransitionPayloadBytes}'
           PIPELINE_ORCHESTRATOR_BUDGETS_USAGE_STORE: !If [HasTenantUsageTable, dynamo, in-memory]
           PIPELINE_ORCHESTRATOR_DYNAMO_TENANT_USAGE_TABLE: !If [HasTenantUsageTable, !Ref TenantUsageTable, !Ref 'AWS::NoValue']
+          TPF_AWS_DURABLE_SHARED_CIRCUIT_TABLE: !If [HasSharedCircuitTable, !Ref SharedCircuitTable, !Ref 'AWS::NoValue']
           TPF_AWS_DURABLE_CONFIGURATION: !Sub >-
             {"mode":"QUEUE_ASYNC","strict-startup":"true","idempotency-policy":"CLIENT_KEY_REQUIRED","state-provider":"dynamo","dispatcher-provider":"sqs","sqs.local-loopback":"false","dlq-provider":"sqs","coordination-host":"AWS_DURABLE","process-loops-disabled":"true","queue-url":"${WorkQueue}","dlq-url":"${WorkDlq}","dynamo.execution-table":"${ExecutionTable}","dynamo.execution-key-table":"${ExecutionKeyTable}","dynamo.execution-payload-table":"${ExecutionPayloadTable}","dynamo.await-interaction-table":"${AwaitInteractionTable}","dynamo.await-interaction-key-table":"${AwaitInteractionKeyTable}","dynamo.await-completion-lifecycle-table":"${AwaitCompletionLifecycleTable}","dynamo.await-unit-table":"${AwaitUnitTable}","dynamo.await-admission-table":"${AwaitAdmissionTable}","dynamo.release-table":"${ReleaseTable}","dynamo.worker-table":"${WorkerTable}","dynamo.region":"${AWS::Region}","releases.registry.provider":"dynamo","releases.storage.provider":"s3","releases.storage.s3.bucket":"${ReleaseArtifactBucket}"}
   ReconciliationVersion:
@@ -1025,6 +1040,7 @@ Resources:
           PIPELINE_ORCHESTRATOR_BUDGETS_MAX_TRANSITION_PAYLOAD_BYTES: !Sub '${MaxTransitionPayloadBytes}'
           PIPELINE_ORCHESTRATOR_BUDGETS_USAGE_STORE: !If [HasTenantUsageTable, dynamo, in-memory]
           PIPELINE_ORCHESTRATOR_DYNAMO_TENANT_USAGE_TABLE: !If [HasTenantUsageTable, !Ref TenantUsageTable, !Ref 'AWS::NoValue']
+          TPF_AWS_DURABLE_SHARED_CIRCUIT_TABLE: !If [HasSharedCircuitTable, !Ref SharedCircuitTable, !Ref 'AWS::NoValue']
           TPF_AWS_DURABLE_CONFIGURATION: !Sub >-
             {"mode":"QUEUE_ASYNC","strict-startup":"true","idempotency-policy":"CLIENT_KEY_REQUIRED","state-provider":"dynamo","dispatcher-provider":"sqs","sqs.local-loopback":"false","dlq-provider":"sqs","coordination-host":"AWS_DURABLE","process-loops-disabled":"true","queue-url":"${WorkQueue}","dlq-url":"${WorkDlq}","dynamo.execution-table":"${ExecutionTable}","dynamo.execution-key-table":"${ExecutionKeyTable}","dynamo.execution-payload-table":"${ExecutionPayloadTable}","dynamo.await-interaction-table":"${AwaitInteractionTable}","dynamo.await-interaction-key-table":"${AwaitInteractionKeyTable}","dynamo.await-completion-lifecycle-table":"${AwaitCompletionLifecycleTable}","dynamo.await-unit-table":"${AwaitUnitTable}","dynamo.await-admission-table":"${AwaitAdmissionTable}","dynamo.release-table":"${ReleaseTable}","dynamo.worker-table":"${WorkerTable}","dynamo.region":"${AWS::Region}","releases.registry.provider":"dynamo","releases.storage.provider":"s3","releases.storage.s3.bucket":"${ReleaseArtifactBucket}"}
   LifecycleVersion:

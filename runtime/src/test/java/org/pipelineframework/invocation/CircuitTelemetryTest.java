@@ -14,6 +14,7 @@ import io.opentelemetry.sdk.testing.exporter.InMemoryMetricReader;
 import org.junit.jupiter.api.Test;
 import org.pipelineframework.runtime.core.resilience.CircuitIdentity;
 import org.pipelineframework.runtime.core.resilience.CircuitOpen;
+import org.pipelineframework.runtime.core.resilience.CircuitOpenReason;
 import org.pipelineframework.runtime.core.resilience.CircuitPolicy;
 import org.pipelineframework.runtime.core.resilience.CircuitScope;
 import org.pipelineframework.runtime.core.resilience.CircuitStateTransition;
@@ -41,8 +42,15 @@ class CircuitTelemetryTest {
             telemetry.permitted(boundary, resolved);
             telemetry.rejected(boundary, resolved, new CircuitOpen(
                 identity, CircuitScope.LOCAL_PROCESS, Instant.now().plusSeconds(30)));
+            telemetry.rejected(boundary, resolved, new CircuitOpen(
+                identity, CircuitScope.SHARED_DEPENDENCY, Instant.now().plusSeconds(60),
+                CircuitOpenReason.MAINTENANCE_HOLD));
             telemetry.onTransition(
                 identity, CircuitScope.LOCAL_PROCESS, CircuitStateTransition.CLOSED_TO_OPEN);
+            telemetry.onTransition(
+                identity, CircuitScope.SHARED_DEPENDENCY, CircuitStateTransition.CLOSED_TO_HELD);
+            telemetry.onTransition(
+                identity, CircuitScope.SHARED_DEPENDENCY, CircuitStateTransition.HELD_TO_CLOSED);
 
             Collection<MetricData> metrics = reader.collectAllMetrics();
             assertTrue(hasPoint(metrics, "tpf.circuit.admissions", Attributes.builder()
@@ -59,12 +67,32 @@ class CircuitTelemetryTest {
                 .put("tpf.transport.protocol", "grpc")
                 .put("tpf.transport.target", "pricing.remoteProcess")
                 .put("tpf.circuit.admission", "rejected")
+                .put("tpf.circuit.reason", "reactive_open")
+                .put("tpf.circuit.policy.source", "GLOBAL_DEFAULT")
+                .build()));
+            assertTrue(hasPoint(metrics, "tpf.circuit.admissions", Attributes.builder()
+                .put("tpf.circuit.identity", "pricing-service")
+                .put("tpf.circuit.scope", "SHARED_DEPENDENCY")
+                .put("tpf.transport.protocol", "grpc")
+                .put("tpf.transport.target", "pricing.remoteProcess")
+                .put("tpf.circuit.admission", "rejected")
+                .put("tpf.circuit.reason", "maintenance_hold")
                 .put("tpf.circuit.policy.source", "GLOBAL_DEFAULT")
                 .build()));
             assertTrue(hasPoint(metrics, "tpf.circuit.transitions", Attributes.builder()
                 .put("tpf.circuit.identity", "pricing-service")
                 .put("tpf.circuit.scope", "LOCAL_PROCESS")
                 .put("tpf.circuit.transition", "CLOSED_TO_OPEN")
+                .build()));
+            assertTrue(hasPoint(metrics, "tpf.circuit.transitions", Attributes.builder()
+                .put("tpf.circuit.identity", "pricing-service")
+                .put("tpf.circuit.scope", "SHARED_DEPENDENCY")
+                .put("tpf.circuit.transition", "CLOSED_TO_HELD")
+                .build()));
+            assertTrue(hasPoint(metrics, "tpf.circuit.transitions", Attributes.builder()
+                .put("tpf.circuit.identity", "pricing-service")
+                .put("tpf.circuit.scope", "SHARED_DEPENDENCY")
+                .put("tpf.circuit.transition", "HELD_TO_CLOSED")
                 .build()));
         }
     }

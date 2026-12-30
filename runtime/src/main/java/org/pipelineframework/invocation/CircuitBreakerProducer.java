@@ -43,6 +43,7 @@ final class CircuitBreakerProducer {
             clock,
             resilienceConfig.shared().maxStateStaleness(),
             resilienceConfig.shared().backendRetryDelay(),
+            resilienceConfig.shared().maintenanceRetryDelay(),
             telemetry);
         return new ScopeRoutingCircuitBreaker(local, shared);
     }
@@ -57,8 +58,13 @@ final class CircuitBreakerProducer {
         return sharedStores.get();
     }
 
-    private enum UnsupportedSharedCircuitStateStore implements SharedCircuitStateStore {
+    private enum UnsupportedSharedCircuitStateStore implements SharedCircuitStateStore, SharedCircuitStoreReadiness {
         INSTANCE;
+
+        @Override
+        public boolean isSharedCircuitStoreConfigured() {
+            return false;
+        }
 
         private static <T> CompletionStage<T> unsupported() {
             return CompletableFuture.failedStage(new IllegalStateException(

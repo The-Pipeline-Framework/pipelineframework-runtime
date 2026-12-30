@@ -144,6 +144,7 @@ Parameters:
   ReleaseTable: {Type: String, AllowedPattern: '[A-Za-z0-9_.-]{3,255}'}
   CommandEffectTable: {Type: String, Default: '', AllowedPattern: '^$|[A-Za-z0-9_.-]{3,255}', Description: Optional externally owned append-only Command effect table; selected durable store must be present in the packaged runtime}
   QueryCaptureTable: {Type: String, Default: '', AllowedPattern: '^$|[A-Za-z0-9_.-]{3,255}', Description: Optional externally owned append-only Query capture table; selected durable store must be present in the packaged runtime}
+  SharedCircuitTable: {Type: String, Default: '', AllowedPattern: '^$|[A-Za-z0-9_.-]{3,255}', Description: Optional externally owned DynamoDB table for shared circuit protection and proactive maintenance holds}
   WorkerTable: {Type: String, AllowedPattern: '[A-Za-z0-9_.-]{3,255}'}
   DurableArtifactBucket: {Type: String}
   DurableArtifactKey: {Type: String}
@@ -235,6 +236,7 @@ Parameters:
 Conditions:
   HasCommandEffectTable: !Not [!Equals [!Ref CommandEffectTable, '']]
   HasQueryCaptureTable: !Not [!Equals [!Ref QueryCaptureTable, '']]
+  HasSharedCircuitTable: !Not [!Equals [!Ref SharedCircuitTable, '']]
   HttpIngressSelected: !Not [!Equals [!Ref HttpEntryId, '']]
   RetainedReleaseMode: !Equals [!Ref ReleaseIsolationMode, RETAINED_RELEASE_VERSIONS]
   HasRetainedWorkerVersions: !Not [!Equals [!Join ['', !Ref RetainedWorkerVersionArns], '']]
@@ -351,6 +353,8 @@ Rules:
         AssertDescription: Unreserved serial smoke has no optional Command effect store
       - Assert: !Equals [!Ref QueryCaptureTable, '']
         AssertDescription: Unreserved serial smoke has no optional Query capture store
+      - Assert: !Equals [!Ref SharedCircuitTable, '']
+        AssertDescription: Unreserved serial smoke has no optional shared circuit table
       - Assert: !EachMemberEquals [!Ref RetainedWorkerVersionArns, '']
         AssertDescription: Unreserved serial smoke has no previously published worker versions
       - Assert: !EachMemberEquals [!Ref RetainedActionVersionArns, '']
@@ -649,6 +653,12 @@ Resources:
                   dynamodb:BatchGetItem, dynamodb:ConditionCheckItem, dynamodb:TransactWriteItems,
                   dynamodb:Query, dynamodb:DescribeTable]
                 Resource: !Ref SemanticDynamoResourceArns
+              - !If
+                - HasSharedCircuitTable
+                - Effect: Allow
+                  Action: [dynamodb:GetItem, dynamodb:PutItem, dynamodb:DeleteItem, dynamodb:ConditionCheckItem]
+                  Resource: !Sub 'arn:${AWS::Partition}:dynamodb:${AWS::Region}:${AWS::AccountId}:table/${SharedCircuitTable}'
+                - !Ref 'AWS::NoValue'
               - Effect: Allow
                 Action: sqs:SendMessage
                 Resource: [!GetAtt WorkQueue.Arn, !If [TransitionQueues, !GetAtt TransitionRequestQueue.Arn, !Ref 'AWS::NoValue'], !GetAtt WorkDlq.Arn]
@@ -772,6 +782,18 @@ Resources:
               - Effect: Allow
                 Action: [dynamodb:GetItem, dynamodb:PutItem, dynamodb:ConditionCheckItem, dynamodb:Query]
                 Resource: !GetAtt CallbackBindingTable.Arn
+              - !If
+                - HasSharedCircuitTable
+                - Effect: Allow
+                  Action: [dynamodb:GetItem, dynamodb:PutItem, dynamodb:DeleteItem, dynamodb:ConditionCheckItem]
+                  Resource: !Sub 'arn:${AWS::Partition}:dynamodb:${AWS::Region}:${AWS::AccountId}:table/${SharedCircuitTable}'
+                - !Ref 'AWS::NoValue'
+              - !If
+                - HasSharedCircuitTable
+                - Effect: Allow
+                  Action: dynamodb:Scan
+                  Resource: !Sub 'arn:${AWS::Partition}:dynamodb:${AWS::Region}:${AWS::AccountId}:table/${ExecutionTable}'
+                - !Ref 'AWS::NoValue'
               - Effect: Allow
                 Action: sqs:SendMessage
                 Resource: [!GetAtt WorkQueue.Arn, !If [TransitionQueues, !GetAtt TransitionRequestQueue.Arn, !Ref 'AWS::NoValue']]
@@ -844,6 +866,18 @@ Resources:
                   - !Sub 'arn:${AWS::Partition}:dynamodb:${AWS::Region}:${AWS::AccountId}:table/${AwaitCompletionLifecycleTable}'
                   - !Sub 'arn:${AWS::Partition}:dynamodb:${AWS::Region}:${AWS::AccountId}:table/${AwaitUnitTable}'
                   - !Sub 'arn:${AWS::Partition}:dynamodb:${AWS::Region}:${AWS::AccountId}:table/${AwaitAdmissionTable}'
+              - !If
+                - HasSharedCircuitTable
+                - Effect: Allow
+                  Action: [dynamodb:GetItem, dynamodb:PutItem, dynamodb:DeleteItem, dynamodb:ConditionCheckItem]
+                  Resource: !Sub 'arn:${AWS::Partition}:dynamodb:${AWS::Region}:${AWS::AccountId}:table/${SharedCircuitTable}'
+                - !Ref 'AWS::NoValue'
+              - !If
+                - HasSharedCircuitTable
+                - Effect: Allow
+                  Action: dynamodb:Scan
+                  Resource: !Sub 'arn:${AWS::Partition}:dynamodb:${AWS::Region}:${AWS::AccountId}:table/${ExecutionTable}'
+                - !Ref 'AWS::NoValue'
               - Effect: Allow
                 Action: [sqs:SendMessage, sqs:GetQueueAttributes]
                 Resource: [!GetAtt WorkQueue.Arn, !GetAtt WorkDlq.Arn]
@@ -911,6 +945,12 @@ Resources:
                   dynamodb:BatchGetItem, dynamodb:ConditionCheckItem, dynamodb:TransactWriteItems,
                   dynamodb:Query, dynamodb:DescribeTable]
                 Resource: !Ref SemanticDynamoResourceArns
+              - !If
+                - HasSharedCircuitTable
+                - Effect: Allow
+                  Action: [dynamodb:GetItem, dynamodb:PutItem, dynamodb:DeleteItem, dynamodb:ConditionCheckItem]
+                  Resource: !Sub 'arn:${AWS::Partition}:dynamodb:${AWS::Region}:${AWS::AccountId}:table/${SharedCircuitTable}'
+                - !Ref 'AWS::NoValue'
 
   WakeupRole:
     DeletionPolicy: Retain
@@ -1059,6 +1099,7 @@ Resources:
           TPF_AWS_DURABLE_DEPLOYMENT_VALIDATION: !Ref DeploymentPreflightValidation
           TPF_AWS_DURABLE_COMMAND_EFFECT_TABLE: !If [HasCommandEffectTable, !Ref CommandEffectTable, !Ref AWS::NoValue]
           TPF_AWS_DURABLE_QUERY_CAPTURE_TABLE: !If [HasQueryCaptureTable, !Ref QueryCaptureTable, !Ref AWS::NoValue]
+          TPF_AWS_DURABLE_SHARED_CIRCUIT_TABLE: !If [HasSharedCircuitTable, !Ref SharedCircuitTable, !Ref AWS::NoValue]
           PIPELINE_AWAIT_ADMISSION_STORE: dynamo
           TPF_AWS_DURABLE_ESTIMATED_OPERATIONS: !Ref DurableEstimatedOperations
           TPF_AWS_DURABLE_ESTIMATED_WRITTEN_STATE_BYTES: !Ref DurableEstimatedWrittenStateBytes
@@ -1121,6 +1162,7 @@ Resources:
           TPF_AWS_DURABLE_DEPLOYMENT_VALIDATION: !Ref DeploymentPreflightValidation
           TPF_AWS_DURABLE_COMMAND_EFFECT_TABLE: !If [HasCommandEffectTable, !Ref CommandEffectTable, !Ref AWS::NoValue]
           TPF_AWS_DURABLE_QUERY_CAPTURE_TABLE: !If [HasQueryCaptureTable, !Ref QueryCaptureTable, !Ref AWS::NoValue]
+          TPF_AWS_DURABLE_SHARED_CIRCUIT_TABLE: !If [HasSharedCircuitTable, !Ref SharedCircuitTable, !Ref AWS::NoValue]
           PIPELINE_AWAIT_ADMISSION_STORE: dynamo
           TPF_AWS_DURABLE_ESTIMATED_OPERATIONS: !Ref DurableEstimatedOperations
           TPF_AWS_DURABLE_ESTIMATED_WRITTEN_STATE_BYTES: !Ref DurableEstimatedWrittenStateBytes
@@ -1217,6 +1259,7 @@ Resources:
           TPF_AWS_DURABLE_DEPLOYMENT_VALIDATION: !Ref 'DeploymentPreflightValidation'
           TPF_AWS_DURABLE_COMMAND_EFFECT_TABLE: !If [HasCommandEffectTable, !Ref CommandEffectTable, !Ref AWS::NoValue]
           TPF_AWS_DURABLE_QUERY_CAPTURE_TABLE: !If [HasQueryCaptureTable, !Ref QueryCaptureTable, !Ref AWS::NoValue]
+          TPF_AWS_DURABLE_SHARED_CIRCUIT_TABLE: !If [HasSharedCircuitTable, !Ref SharedCircuitTable, !Ref AWS::NoValue]
           PIPELINE_AWAIT_ADMISSION_STORE: dynamo
           TPF_AWS_DURABLE_ESTIMATED_OPERATIONS: !Ref 'DurableEstimatedOperations'
           TPF_AWS_DURABLE_ESTIMATED_WRITTEN_STATE_BYTES: !Ref 'DurableEstimatedWrittenStateBytes'
@@ -1269,6 +1312,7 @@ Resources:
           TPF_AWS_DURABLE_DEPLOYMENT_VALIDATION: !Ref 'DeploymentPreflightValidation'
           TPF_AWS_DURABLE_COMMAND_EFFECT_TABLE: !If [HasCommandEffectTable, !Ref CommandEffectTable, !Ref AWS::NoValue]
           TPF_AWS_DURABLE_QUERY_CAPTURE_TABLE: !If [HasQueryCaptureTable, !Ref QueryCaptureTable, !Ref AWS::NoValue]
+          TPF_AWS_DURABLE_SHARED_CIRCUIT_TABLE: !If [HasSharedCircuitTable, !Ref SharedCircuitTable, !Ref AWS::NoValue]
           PIPELINE_AWAIT_ADMISSION_STORE: dynamo
           TPF_AWS_DURABLE_ESTIMATED_OPERATIONS: !Ref 'DurableEstimatedOperations'
           TPF_AWS_DURABLE_ESTIMATED_WRITTEN_STATE_BYTES: !Ref 'DurableEstimatedWrittenStateBytes'
@@ -1321,6 +1365,7 @@ Resources:
           TPF_AWS_DURABLE_DEPLOYMENT_VALIDATION: !Ref 'DeploymentPreflightValidation'
           TPF_AWS_DURABLE_COMMAND_EFFECT_TABLE: !If [HasCommandEffectTable, !Ref CommandEffectTable, !Ref AWS::NoValue]
           TPF_AWS_DURABLE_QUERY_CAPTURE_TABLE: !If [HasQueryCaptureTable, !Ref QueryCaptureTable, !Ref AWS::NoValue]
+          TPF_AWS_DURABLE_SHARED_CIRCUIT_TABLE: !If [HasSharedCircuitTable, !Ref SharedCircuitTable, !Ref AWS::NoValue]
           PIPELINE_AWAIT_ADMISSION_STORE: dynamo
           TPF_AWS_DURABLE_ESTIMATED_OPERATIONS: !Ref 'DurableEstimatedOperations'
           TPF_AWS_DURABLE_ESTIMATED_WRITTEN_STATE_BYTES: !Ref 'DurableEstimatedWrittenStateBytes'
@@ -1374,6 +1419,7 @@ Resources:
           TPF_AWS_DURABLE_DEPLOYMENT_VALIDATION: !Ref 'DeploymentPreflightValidation'
           TPF_AWS_DURABLE_COMMAND_EFFECT_TABLE: !If [HasCommandEffectTable, !Ref CommandEffectTable, !Ref AWS::NoValue]
           TPF_AWS_DURABLE_QUERY_CAPTURE_TABLE: !If [HasQueryCaptureTable, !Ref QueryCaptureTable, !Ref AWS::NoValue]
+          TPF_AWS_DURABLE_SHARED_CIRCUIT_TABLE: !If [HasSharedCircuitTable, !Ref SharedCircuitTable, !Ref AWS::NoValue]
           PIPELINE_AWAIT_ADMISSION_STORE: dynamo
           TPF_AWS_DURABLE_ESTIMATED_OPERATIONS: !Ref 'DurableEstimatedOperations'
           TPF_AWS_DURABLE_ESTIMATED_WRITTEN_STATE_BYTES: !Ref 'DurableEstimatedWrittenStateBytes'
@@ -1427,6 +1473,7 @@ Resources:
           TPF_AWS_DURABLE_DEPLOYMENT_VALIDATION: !Ref 'DeploymentPreflightValidation'
           TPF_AWS_DURABLE_COMMAND_EFFECT_TABLE: !If [HasCommandEffectTable, !Ref CommandEffectTable, !Ref AWS::NoValue]
           TPF_AWS_DURABLE_QUERY_CAPTURE_TABLE: !If [HasQueryCaptureTable, !Ref QueryCaptureTable, !Ref AWS::NoValue]
+          TPF_AWS_DURABLE_SHARED_CIRCUIT_TABLE: !If [HasSharedCircuitTable, !Ref SharedCircuitTable, !Ref AWS::NoValue]
           PIPELINE_AWAIT_ADMISSION_STORE: dynamo
           TPF_AWS_DURABLE_ESTIMATED_OPERATIONS: !Ref 'DurableEstimatedOperations'
           TPF_AWS_DURABLE_ESTIMATED_WRITTEN_STATE_BYTES: !Ref 'DurableEstimatedWrittenStateBytes'
@@ -1479,6 +1526,7 @@ Resources:
           TPF_AWS_DURABLE_DEPLOYMENT_VALIDATION: !Ref 'DeploymentPreflightValidation'
           TPF_AWS_DURABLE_COMMAND_EFFECT_TABLE: !If [HasCommandEffectTable, !Ref CommandEffectTable, !Ref AWS::NoValue]
           TPF_AWS_DURABLE_QUERY_CAPTURE_TABLE: !If [HasQueryCaptureTable, !Ref QueryCaptureTable, !Ref AWS::NoValue]
+          TPF_AWS_DURABLE_SHARED_CIRCUIT_TABLE: !If [HasSharedCircuitTable, !Ref SharedCircuitTable, !Ref AWS::NoValue]
           PIPELINE_AWAIT_ADMISSION_STORE: dynamo
           TPF_AWS_DURABLE_ESTIMATED_OPERATIONS: !Ref 'DurableEstimatedOperations'
           TPF_AWS_DURABLE_ESTIMATED_WRITTEN_STATE_BYTES: !Ref 'DurableEstimatedWrittenStateBytes'
@@ -1734,6 +1782,7 @@ Resources:
           TPF_AWS_DURABLE_DEPLOYMENT_VALIDATION: !Ref 'DeploymentPreflightValidation'
           TPF_AWS_DURABLE_COMMAND_EFFECT_TABLE: !If [HasCommandEffectTable, !Ref CommandEffectTable, !Ref AWS::NoValue]
           TPF_AWS_DURABLE_QUERY_CAPTURE_TABLE: !If [HasQueryCaptureTable, !Ref QueryCaptureTable, !Ref AWS::NoValue]
+          TPF_AWS_DURABLE_SHARED_CIRCUIT_TABLE: !If [HasSharedCircuitTable, !Ref SharedCircuitTable, !Ref AWS::NoValue]
           PIPELINE_AWAIT_ADMISSION_STORE: dynamo
           TPF_AWS_DURABLE_ESTIMATED_OPERATIONS: !Ref 'DurableEstimatedOperations'
           TPF_AWS_DURABLE_ESTIMATED_WRITTEN_STATE_BYTES: !Ref 'DurableEstimatedWrittenStateBytes'

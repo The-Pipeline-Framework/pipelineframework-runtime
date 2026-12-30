@@ -141,8 +141,9 @@ class QueueAsyncCoordinator {
   @Inject
   ControlPlaneAdmissionPolicy controlPlaneAdmissionPolicy;
 
-  @Inject
-  SegmentBoundaryLedger segmentBoundaryLedger;
+  @Inject SegmentBoundaryLedger segmentBoundaryLedger;
+  @Inject Instance<QueueAsyncMaintenanceHoldFlow> maintenanceHoldFlows;
+  volatile QueueAsyncMaintenanceHoldFlow maintenanceHoldFlow;
 
   private volatile TransitionPayloadCodec fallbackTransitionPayloadCodec;
   private volatile PipelineReleaseIdentityResolver fallbackReleaseIdentityResolver;
@@ -918,11 +919,27 @@ class QueueAsyncCoordinator {
             orchestratorConfig,
             executionStateStore,
             workDispatcher,
-            new AwaitTimeoutFlow(awaitCoordinator, executionStateStore, this::segmentBoundaryLedger));
+            new AwaitTimeoutFlow(awaitCoordinator, executionStateStore, this::segmentBoundaryLedger),
+            maintenanceHoldFlow());
         sweepFlow = current;
       }
       return current;
     }
+  }
+
+  QueueAsyncMaintenanceHoldFlow maintenanceHoldFlow() {
+    if (maintenanceHoldFlow == null && maintenanceHoldFlows != null
+        && !maintenanceHoldFlows.isUnsatisfied() && !maintenanceHoldFlows.isAmbiguous()) {
+      maintenanceHoldFlow = maintenanceHoldFlows.get();
+    }
+    if (maintenanceHoldFlow != null) maintenanceHoldFlow.bindExecutionStateStore(executionStateStore);
+    return maintenanceHoldFlow;
+  }
+
+  Uni<QueueAsyncMaintenanceHoldFlow> readyMaintenanceHoldFlow() {
+    if (!ensureQueueModeReady()) return Uni.createFrom().failure(queueModeDisabledException());
+    QueueAsyncMaintenanceHoldFlow flow = maintenanceHoldFlow();
+    return flow == null ? Uni.createFrom().failure(new IllegalStateException("Proactive maintenance hold flow is not configured")) : Uni.createFrom().item(flow);
   }
 
   private AwaitContinuations awaitContinuations() {
@@ -951,7 +968,7 @@ class QueueAsyncCoordinator {
             new TerminalPublicationBoundary(checkpointPublicationService, objectPublishCompletionService,
                 this::payloadCodec, this::segmentBoundaryLedger),
             this::recordAwaitLifecycle),
-        queueWorkerId, stepUsageRecorder);
+        queueWorkerId, stepUsageRecorder).withMaintenanceHoldFlow(maintenanceHoldFlow());
   }
 
   /** Local optimization only; the remote worker owns its generated execution order. */

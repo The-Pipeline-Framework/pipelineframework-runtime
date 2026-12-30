@@ -237,8 +237,9 @@ class SamTransform(unittest.TestCase):
                 reference['Transform'] = TRANSFORMS
                 reference = language(reference, values)
                 self.assertEqual(active_graph(reference, values), active_graph(translated, values))
-                self.assertEqual(87, len(translated['Parameters']))
+                self.assertEqual(88, len(translated['Parameters']))
                 self.assertEqual('', translated['Parameters']['CommandEffectTable']['Default'])
+                self.assertEqual('', translated['Parameters']['SharedCircuitTable']['Default'])
                 self.assertEqual('', translated['Parameters']['RetainedDurableVersionArns']['Default'])
                 self.assertEqual(template['Parameters'], translated['Parameters'])
                 self.assertEqual(template['Rules'], translated['Rules'])

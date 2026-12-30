@@ -161,7 +161,7 @@ def check(template, supplied, inventory=None, guard=None, account_id=None):
         if account_id is not None and any(arn.split(':')[4] != account_id for arn in versions):
             raise ValueError(name + ' must belong to the deployment account')
     native_tables = {value for name, value in parameters.items()
-                     if name.endswith('Table') and name not in ('CommandEffectTable', 'QueryCaptureTable')}
+                     if name.endswith('Table') and name not in ('CommandEffectTable', 'QueryCaptureTable', 'SharedCircuitTable')}
     command_table = parameters.get('CommandEffectTable', '')
     if command_table:
         candidates = [arn for arn in parameters['SemanticDynamoResourceArns']
@@ -176,6 +176,10 @@ def check(template, supplied, inventory=None, guard=None, account_id=None):
         if (query_table in native_tables or query_table == command_table or len(candidates) != 1
                 or (account_id is not None and candidates[0].split(':')[4] != account_id)):
             raise ValueError('Query capture table requires its distinct exact owned DynamoDB ARN')
+    shared_circuit_table = parameters.get('SharedCircuitTable', '')
+    if shared_circuit_table and (
+            shared_circuit_table in native_tables or shared_circuit_table in (command_table, query_table)):
+        raise ValueError('Shared circuit table must be distinct from execution, command effect, and query capture tables')
     selected = conditions(template, parameters)
     for name, rule in template['Rules'].items():
         if 'RuleCondition' in rule and not rule_boolean(rule['RuleCondition'], parameters, selected): continue

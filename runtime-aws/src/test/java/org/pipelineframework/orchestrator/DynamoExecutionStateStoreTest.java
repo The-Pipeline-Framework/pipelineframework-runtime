@@ -1044,6 +1044,58 @@ class DynamoExecutionStateStoreTest {
     }
 
     @Test
+    void observeInFlightExecutionsUsesConsistentTenantQueryAndSeparatesExpiredLeases() {
+        DynamoDbClient client = mock(DynamoDbClient.class);
+        PipelineOrchestratorConfig config = mockConfig("tpf_execution", "tpf_execution_key");
+        DynamoExecutionStateStore store = new DynamoExecutionStateStore(client, config);
+        long now = 1_700_000_000_000L;
+        long futureTtl = now / 1000 + 3600;
+
+        Map<String, AttributeValue> activeLease = Map.of(
+            "status", AttributeValue.builder().s("RUNNING").build(),
+            "lease_owner", AttributeValue.builder().s("worker-1").build(),
+            "lease_expires_epoch_ms", AttributeValue.builder().n(Long.toString(now + 10_000L)).build(),
+            "ttl_epoch_s", AttributeValue.builder().n(Long.toString(futureTtl)).build());
+        Map<String, AttributeValue> expiredLease = Map.of(
+            "status", AttributeValue.builder().s("RUNNING").build(),
+            "lease_owner", AttributeValue.builder().s("worker-crashed").build(),
+            "lease_expires_epoch_ms", AttributeValue.builder().n(Long.toString(now - 5_000L)).build(),
+            "ttl_epoch_s", AttributeValue.builder().n(Long.toString(futureTtl)).build());
+        Map<String, AttributeValue> ttlExpired = Map.of(
+            "status", AttributeValue.builder().s("RUNNING").build(),
+            "lease_owner", AttributeValue.builder().s("worker-old").build(),
+            "lease_expires_epoch_ms", AttributeValue.builder().n(Long.toString(now + 10_000L)).build(),
+            "ttl_epoch_s", AttributeValue.builder().n(Long.toString(now / 1000 - 10L)).build());
+
+        Map<String, AttributeValue> pageKey = Map.of(
+            "tenant_id", AttributeValue.builder().s("tenant-a").build(),
+            "execution_id", AttributeValue.builder().s("exec-1").build());
+
+        when(client.query(any(software.amazon.awssdk.services.dynamodb.model.QueryRequest.class)))
+            .thenReturn(software.amazon.awssdk.services.dynamodb.model.QueryResponse.builder()
+                .items(List.of(activeLease, ttlExpired))
+                .lastEvaluatedKey(pageKey)
+                .build())
+            .thenReturn(software.amazon.awssdk.services.dynamodb.model.QueryResponse.builder()
+                .items(List.of(expiredLease))
+                .build());
+
+        InFlightExecutionObservation observed = store.observeInFlightExecutions(
+            Optional.of("tenant-a"), Optional.of("orders"), now).await().indefinitely();
+
+        assertEquals(1, observed.activeLeasedExecutions());
+        assertEquals(1, observed.expiredLeaseExecutions());
+
+        ArgumentCaptor<software.amazon.awssdk.services.dynamodb.model.QueryRequest> captor =
+            ArgumentCaptor.forClass(software.amazon.awssdk.services.dynamodb.model.QueryRequest.class);
+        verify(client, times(2)).query(captor.capture());
+        verify(client, never()).scan(any(software.amazon.awssdk.services.dynamodb.model.ScanRequest.class));
+        assertTrue(captor.getAllValues().getFirst().consistentRead());
+        assertEquals("tenant-a", captor.getAllValues().getFirst().expressionAttributeValues().get(":tenant").s());
+        assertEquals("orders", captor.getAllValues().getFirst().expressionAttributeValues().get(":pipeline").s());
+    }
+
+    @Test
     void marksRemoteOutcomeUnknownWithoutMakingTheExecutionDue() {
         DynamoDbClient client = mock(DynamoDbClient.class);
         PipelineOrchestratorConfig config = mockConfig("tpf_execution", "tpf_execution_key");
@@ -1812,6 +1864,77 @@ class DynamoExecutionStateStoreTest {
         ExecutionInputSnapshot snapshot = assertInstanceOf(ExecutionInputSnapshot.class, result.get().inputPayload());
         assertEquals(ExecutionInputShape.UNI, snapshot.shape());
         assertEquals(payload, snapshot.payload());
+    }
+
+    @Test
+    void findDueExecutionsExcludingCircuitsPushesExclusionIntoFilterAndFiltersHeldWaitRetryItems() {
+        DynamoDbClient client = mock(DynamoDbClient.class);
+        PipelineOrchestratorConfig config = mockConfig("tpf_execution", "tpf_execution_key");
+        long now = 1_750_000_000_000L;
+        long futureTtl = now / 1000L + 3600L;
+
+        Map<String, AttributeValue> heldWaitRetry = new HashMap<>(executionItem("tenant-a", "exec-held", "k-held", futureTtl));
+        heldWaitRetry.put("status", AttributeValue.builder().s(ExecutionStatus.WAIT_RETRY.name()).build());
+        heldWaitRetry.put("circuit_identity", AttributeValue.builder().s("execution:tenant-a:orders").build());
+        heldWaitRetry.put("next_due_epoch_ms", AttributeValue.builder().n(Long.toString(now - 5_000L)).build());
+
+        Map<String, AttributeValue> unheldQueued = new HashMap<>(executionItem("tenant-b", "exec-ok", "k-ok", futureTtl));
+        unheldQueued.put("status", AttributeValue.builder().s(ExecutionStatus.QUEUED.name()).build());
+        unheldQueued.put("next_due_epoch_ms", AttributeValue.builder().n(Long.toString(now - 1_000L)).build());
+
+        ArgumentCaptor<software.amazon.awssdk.services.dynamodb.model.ScanRequest> scanCaptor =
+            ArgumentCaptor.forClass(software.amazon.awssdk.services.dynamodb.model.ScanRequest.class);
+        when(client.scan(scanCaptor.capture())).thenReturn(
+            software.amazon.awssdk.services.dynamodb.model.ScanResponse.builder()
+                .items(List.of(heldWaitRetry, unheldQueued))
+                .build());
+
+        DynamoExecutionStateStore store = new DynamoExecutionStateStore(client, config, null);
+        List<ExecutionRecord<Object, Object>> due = store.findDueExecutionsExcludingCircuits(
+            now, 5, Set.of("execution:tenant-a:orders")).await().indefinitely();
+
+        assertEquals(1, due.size());
+        assertEquals("exec-ok", due.getFirst().executionId());
+        String filter = scanCaptor.getValue().filterExpression();
+        assertTrue(filter.contains("NOT (#status = :waitRetry AND #circuitIdentity IN (:exclCircuit0))"), filter);
+        assertEquals("execution:tenant-a:orders", scanCaptor.getValue().expressionAttributeValues().get(":exclCircuit0").s());
+    }
+
+    @Test
+    void deferCircuitMaintenanceHoldReversesExecutedTransitionsOnlyWhenRunning() {
+        DynamoDbClient client = mock(DynamoDbClient.class);
+        PipelineOrchestratorConfig config = mockConfig("tpf_execution", "tpf_execution_key");
+        long now = System.currentTimeMillis();
+        long ttl = now / 1000L + 3600L;
+
+        Map<String, AttributeValue> updatedItem = new HashMap<>(executionItem("tenant-a", "exec-1", "key-1", ttl));
+        updatedItem.put("status", AttributeValue.builder().s(ExecutionStatus.WAIT_RETRY.name()).build());
+        updatedItem.put("version", AttributeValue.builder().n("2").build());
+        updatedItem.put("executed_transitions", AttributeValue.builder().n("0").build());
+
+        java.util.List<UpdateItemRequest> captured = new java.util.ArrayList<>();
+        when(client.updateItem(any(UpdateItemRequest.class))).thenAnswer(call -> {
+            UpdateItemRequest req = call.getArgument(0);
+            captured.add(req);
+            if (captured.size() == 1) {
+                // First (non-RUNNING) conditional update fails because row is RUNNING with executed_transitions=1.
+                throw ConditionalCheckFailedException.builder().message("status is RUNNING").build();
+            }
+            return UpdateItemResponse.builder().attributes(updatedItem).build();
+        });
+
+        DynamoExecutionStateStore store = new DynamoExecutionStateStore(client, config, null);
+        Optional<ExecutionRecord<Object, Object>> deferred = store.deferCircuit(
+            "tenant-a", "exec-1", 1L, now + 3_000L, "t1", "execution:tenant-a:orders",
+            "circuit_maintenance_hold", "held", now, 1, now).await().indefinitely();
+
+        assertTrue(deferred.isPresent());
+        assertEquals(0, deferred.orElseThrow().executedTransitions());
+        assertEquals(2, captured.size());
+        assertTrue(captured.get(0).conditionExpression().contains("#status <> :running"));
+        assertFalse(captured.get(0).updateExpression().contains("#executedTransitions = #executedTransitions - :one"));
+        assertTrue(captured.get(1).conditionExpression().contains("#status = :running AND #executedTransitions >= :one"));
+        assertTrue(captured.get(1).updateExpression().contains("#executedTransitions = #executedTransitions - :one"));
     }
 
     private static Map<String, AttributeValue> executionItemWithInputPayload(

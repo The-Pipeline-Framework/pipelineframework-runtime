@@ -43,6 +43,24 @@ public interface PipelineResilienceConfig {
         @WithDefault("PT1S")
         Duration backendRetryDelay();
 
+        /** Bounded scheduling delay returned while a circuit is under a proactive maintenance hold. */
+        @WithName("maintenance-retry-delay")
+        @WithDefault("PT3S")
+        Duration maintenanceRetryDelay();
+
+        /** Maximum permitted fail-safe lease TTL for a proactive maintenance hold. */
+        @WithName("max-maintenance-hold-ttl")
+        @WithDefault("PT5M")
+        Duration maxMaintenanceHoldTtl();
+
+        /**
+         * Clock-skew margin added to {@code heldAt + maxStateStaleness} before a proactive
+         * maintenance drain barrier reports {@code cacheFenceSatisfied=true}.
+         */
+        @WithName("drain-clock-skew-margin")
+        @WithDefault("PT0.5S")
+        Duration drainClockSkewMargin();
+
         /** Optional AWS region; the default provider chain is used when omitted. */
         Optional<String> region();
 

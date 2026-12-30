@@ -46,6 +46,8 @@ import software.amazon.awssdk.services.dynamodb.model.GetItemRequest;
 import software.amazon.awssdk.services.dynamodb.model.KeysAndAttributes;
 import software.amazon.awssdk.services.dynamodb.model.Put;
 import software.amazon.awssdk.services.dynamodb.model.PutItemRequest;
+import software.amazon.awssdk.services.dynamodb.model.QueryRequest;
+import software.amazon.awssdk.services.dynamodb.model.QueryResponse;
 import software.amazon.awssdk.services.dynamodb.model.ReturnValue;
 import software.amazon.awssdk.services.dynamodb.model.ScanRequest;
 import software.amazon.awssdk.services.dynamodb.model.ScanResponse;
@@ -697,10 +699,37 @@ public class DynamoExecutionStateStore
 
     @Override
     public Uni<List<ExecutionRecord<Object, Object>>> findDueExecutions(long nowEpochMs, int limit) {
+        return findDueExecutionsExcludingCircuits(nowEpochMs, limit, java.util.Set.of());
+    }
+
+    @Override
+    public Uni<List<ExecutionRecord<Object, Object>>> findDueExecutionsExcludingCircuits(
+        long nowEpochMs,
+        int limit,
+        java.util.Set<String> excludedWaitRetryCircuitIdentities
+    ) {
         if (limit <= 0) {
             return Uni.createFrom().item(List.of());
         }
-        return blocking(() -> findDueExecutionsBlocking(nowEpochMs, limit));
+        java.util.Set<String> excluded = excludedWaitRetryCircuitIdentities == null
+            ? java.util.Set.of()
+            : java.util.Set.copyOf(excludedWaitRetryCircuitIdentities);
+        return blocking(() -> findDueExecutionsBlocking(nowEpochMs, limit, excluded));
+    }
+
+    @Override
+    public Uni<InFlightExecutionObservation> observeInFlightExecutions(
+        Optional<String> tenantId,
+        Optional<String> pipelineId,
+        long nowEpochMs
+    ) {
+        Optional<String> normalizedTenant = Objects.requireNonNull(tenantId, "tenantId must not be null")
+            .map(String::trim)
+            .filter(value -> !value.isEmpty());
+        Optional<String> normalizedPipeline = Objects.requireNonNull(pipelineId, "pipelineId must not be null")
+            .map(String::trim)
+            .filter(value -> !value.isEmpty());
+        return blocking(() -> observeInFlightExecutionsBlocking(normalizedTenant, normalizedPipeline, nowEpochMs));
     }
 
     @PreDestroy
@@ -1684,7 +1713,42 @@ public class DynamoExecutionStateStore
         int circuitDeferralCount,
         long nowEpochMs
     ) {
-        Map<String, String> names = Map.ofEntries(
+        String normalizedReason = reason == null ? "circuit_open" : reason;
+        if ("circuit_maintenance_hold".equals(normalizedReason)) {
+            Optional<ExecutionRecord<Object, Object>> preClaimDeferred = executeDeferCircuitUpdate(
+                tenantId, executionId, expectedVersion, nextDueEpochMs, transitionKey, circuitIdentity,
+                normalizedReason, errorMessage, firstCircuitDeferredAtEpochMs, circuitDeferralCount, nowEpochMs,
+                false, true);
+            if (preClaimDeferred.isPresent()) {
+                return preClaimDeferred;
+            }
+            return executeDeferCircuitUpdate(
+                tenantId, executionId, expectedVersion, nextDueEpochMs, transitionKey, circuitIdentity,
+                normalizedReason, errorMessage, firstCircuitDeferredAtEpochMs, circuitDeferralCount, nowEpochMs,
+                true, true);
+        }
+        return executeDeferCircuitUpdate(
+            tenantId, executionId, expectedVersion, nextDueEpochMs, transitionKey, circuitIdentity,
+            normalizedReason, errorMessage, firstCircuitDeferredAtEpochMs, circuitDeferralCount, nowEpochMs,
+            false, false);
+    }
+
+    private Optional<ExecutionRecord<Object, Object>> executeDeferCircuitUpdate(
+        String tenantId,
+        String executionId,
+        long expectedVersion,
+        long nextDueEpochMs,
+        String transitionKey,
+        String circuitIdentity,
+        String normalizedReason,
+        String errorMessage,
+        long firstCircuitDeferredAtEpochMs,
+        int circuitDeferralCount,
+        long nowEpochMs,
+        boolean decrementRunningTransition,
+        boolean fenceRunningStatus
+    ) {
+        Map<String, String> names = new HashMap<>(Map.ofEntries(
             Map.entry("#status", STATUS), Map.entry("#version", VERSION), Map.entry("#nextDue", NEXT_DUE_EPOCH_MS),
             Map.entry("#transition", LAST_TRANSITION_KEY), Map.entry("#errorCode", ERROR_CODE),
             Map.entry("#errorMessage", ERROR_MESSAGE), Map.entry("#firstDeferred", FIRST_CIRCUIT_DEFERRED_AT_EPOCH_MS),
@@ -1692,24 +1756,38 @@ public class DynamoExecutionStateStore
             Map.entry("#leaseOwner", LEASE_OWNER), Map.entry("#leaseExpires", LEASE_EXPIRES_EPOCH_MS),
             Map.entry("#result", RESULT_PAYLOAD_JSON), Map.entry("#resultReference", RESULT_PAYLOAD_REFERENCE),
             Map.entry("#updated", UPDATED_AT_EPOCH_MS),
-            Map.entry("#ttl", TTL_EPOCH_S));
-        Map<String, AttributeValue> values = Map.ofEntries(
+            Map.entry("#ttl", TTL_EPOCH_S)));
+        Map<String, AttributeValue> values = new HashMap<>(Map.ofEntries(
             Map.entry(":expected", avN(expectedVersion)), Map.entry(":retry", avS(ExecutionStatus.WAIT_RETRY.name())),
             Map.entry(":nextDue", avN(nextDueEpochMs)), Map.entry(":transition", avS(transitionKey == null ? "" : transitionKey)),
-            Map.entry(":errorCode", avS(reason == null ? "circuit_open" : reason)),
+            Map.entry(":errorCode", avS(normalizedReason)),
             Map.entry(":errorMessage", avS(truncate(errorMessage))),
             Map.entry(":firstDeferred", avN(firstCircuitDeferredAtEpochMs)),
             Map.entry(":deferrals", avN(circuitDeferralCount)),
             Map.entry(":identity", avS(circuitIdentity == null ? "" : circuitIdentity)),
             Map.entry(":zero", avN(0)), Map.entry(":now", avN(nowEpochMs)), Map.entry(":one", avN(1)),
-            Map.entry(":nowSec", avN(Instant.ofEpochMilli(nowEpochMs).getEpochSecond())));
+            Map.entry(":nowSec", avN(Instant.ofEpochMilli(nowEpochMs).getEpochSecond()))));
+        String condition = "#version = :expected AND (attribute_not_exists(#ttl) OR #ttl > :nowSec)";
+        String update = "SET #status = :retry, #version = #version + :one, #nextDue = :nextDue, "
+            + "#transition = :transition, #errorCode = :errorCode, #errorMessage = :errorMessage, "
+            + "#firstDeferred = :firstDeferred, #deferrals = :deferrals, #identity = :identity, "
+            + "#leaseExpires = :zero, #updated = :now";
+        if (fenceRunningStatus) {
+            names.put("#executedTransitions", EXECUTED_TRANSITIONS);
+            values.put(":running", avS(ExecutionStatus.RUNNING.name()));
+            if (decrementRunningTransition) {
+                condition = condition + " AND #status = :running AND #executedTransitions >= :one";
+                update = update + ", #executedTransitions = #executedTransitions - :one";
+            } else {
+                condition = condition
+                    + " AND (#status <> :running OR attribute_not_exists(#executedTransitions) OR #executedTransitions = :zero)";
+            }
+        }
+        update = update + " REMOVE #result, #resultReference, #leaseOwner";
         UpdateItemRequest request = UpdateItemRequest.builder().tableName(executionTable())
             .key(executionPrimaryKey(tenantId, executionId))
-            .conditionExpression("#version = :expected AND (attribute_not_exists(#ttl) OR #ttl > :nowSec)")
-            .updateExpression("SET #status = :retry, #version = #version + :one, #nextDue = :nextDue, "
-                + "#transition = :transition, #errorCode = :errorCode, #errorMessage = :errorMessage, "
-                + "#firstDeferred = :firstDeferred, #deferrals = :deferrals, #identity = :identity, "
-                + "#leaseExpires = :zero, #updated = :now REMOVE #result, #resultReference, #leaseOwner")
+            .conditionExpression(condition)
+            .updateExpression(update)
             .expressionAttributeNames(names).expressionAttributeValues(values).returnValues(ReturnValue.ALL_NEW).build();
         try {
             Map<String, AttributeValue> attributes = dynamoClient().updateItem(request).attributes();
@@ -2006,14 +2084,18 @@ public class DynamoExecutionStateStore
         }
     }
 
-    private List<ExecutionRecord<Object, Object>> findDueExecutionsBlocking(long nowEpochMs, int limit) {
-        Map<String, String> names = Map.of(
+    private List<ExecutionRecord<Object, Object>> findDueExecutionsBlocking(
+        long nowEpochMs,
+        int limit,
+        java.util.Set<String> excludedWaitRetryCircuitIdentities
+    ) {
+        Map<String, String> names = new HashMap<>(Map.of(
             "#status", STATUS,
             "#nextDue", NEXT_DUE_EPOCH_MS,
             "#leaseOwner", LEASE_OWNER,
             "#leaseExpires", LEASE_EXPIRES_EPOCH_MS,
-            "#ttl", TTL_EPOCH_S);
-        Map<String, AttributeValue> values = Map.of(
+            "#ttl", TTL_EPOCH_S));
+        Map<String, AttributeValue> values = new HashMap<>(Map.of(
             ":now", avN(nowEpochMs),
             ":succeeded", avS(ExecutionStatus.SUCCEEDED.name()),
             ":waitingExternal", avS(ExecutionStatus.WAITING_EXTERNAL.name()),
@@ -2021,7 +2103,27 @@ public class DynamoExecutionStateStore
             ":dlq", avS(ExecutionStatus.DLQ.name()),
             ":cancelled", avS(ExecutionStatus.CANCELLED.name()),
             ":remoteOutcomeUnknown", avS(ExecutionStatus.REMOTE_OUTCOME_UNKNOWN.name()),
-            ":nowSec", avN(Instant.ofEpochMilli(nowEpochMs).getEpochSecond()));
+            ":nowSec", avN(Instant.ofEpochMilli(nowEpochMs).getEpochSecond())));
+        StringBuilder filter = new StringBuilder(
+            "#nextDue <= :now " +
+                "AND (attribute_not_exists(#leaseOwner) OR #leaseExpires <= :now) " +
+                "AND #status <> :succeeded AND #status <> :waitingExternal AND #status <> :failed AND #status <> :dlq " +
+                "AND #status <> :cancelled AND #status <> :remoteOutcomeUnknown " +
+                "AND (attribute_not_exists(#ttl) OR #ttl > :nowSec)");
+        if (!excludedWaitRetryCircuitIdentities.isEmpty() && excludedWaitRetryCircuitIdentities.size() <= 25) {
+            names.put("#circuitIdentity", CIRCUIT_IDENTITY);
+            values.put(":waitRetry", avS(ExecutionStatus.WAIT_RETRY.name()));
+            List<String> placeholders = new ArrayList<>();
+            int idx = 0;
+            for (String circuitId : excludedWaitRetryCircuitIdentities) {
+                String placeholder = ":exclCircuit" + (idx++);
+                placeholders.add(placeholder);
+                values.put(placeholder, avS(circuitId));
+            }
+            filter.append(" AND NOT (#status = :waitRetry AND #circuitIdentity IN (")
+                .append(String.join(", ", placeholders))
+                .append("))");
+        }
 
         int candidateLimit = Math.max(limit * 3, limit);
         List<ExecutionRecord<Object, Object>> due = new ArrayList<>();
@@ -2030,12 +2132,7 @@ public class DynamoExecutionStateStore
         while (true) {
             ScanRequest.Builder requestBuilder = ScanRequest.builder()
                 .tableName(executionTable())
-                .filterExpression(
-                    "#nextDue <= :now " +
-                        "AND (attribute_not_exists(#leaseOwner) OR #leaseExpires <= :now) " +
-                    "AND #status <> :succeeded AND #status <> :waitingExternal AND #status <> :failed AND #status <> :dlq " +
-                    "AND #status <> :cancelled AND #status <> :remoteOutcomeUnknown " +
-                        "AND (attribute_not_exists(#ttl) OR #ttl > :nowSec)")
+                .filterExpression(filter.toString())
                 .expressionAttributeNames(names)
                 .expressionAttributeValues(values)
                 .limit(candidateLimit);
@@ -2047,7 +2144,10 @@ public class DynamoExecutionStateStore
             if (response.items() != null) {
                 for (Map<String, AttributeValue> item : response.items()) {
                     ExecutionRecord<Object, Object> record = toRecord(item);
-                    if (!isExpired(record, nowEpochMs)) {
+                    if (!isExpired(record, nowEpochMs)
+                        && !(record.status() == ExecutionStatus.WAIT_RETRY
+                            && record.circuitIdentity() != null
+                            && excludedWaitRetryCircuitIdentities.contains(record.circuitIdentity()))) {
                         due.add(record);
                     }
                 }
@@ -2067,6 +2167,110 @@ public class DynamoExecutionStateStore
             return List.copyOf(due.subList(0, limit));
         }
         return List.copyOf(due);
+    }
+
+    private InFlightExecutionObservation observeInFlightExecutionsBlocking(
+        Optional<String> tenantId,
+        Optional<String> pipelineId,
+        long nowEpochMs
+    ) {
+        long nowSec = Instant.ofEpochMilli(nowEpochMs).getEpochSecond();
+        Map<String, String> names = new HashMap<>();
+        names.put("#status", STATUS);
+        names.put("#leaseOwner", LEASE_OWNER);
+        names.put("#leaseExpires", LEASE_EXPIRES_EPOCH_MS);
+        names.put("#ttl", TTL_EPOCH_S);
+
+        Map<String, AttributeValue> values = new HashMap<>();
+        values.put(":running", avS(ExecutionStatus.RUNNING.name()));
+        values.put(":nowSec", avN(nowSec));
+
+        StringBuilder filter = new StringBuilder(
+            "#status = :running AND (attribute_not_exists(#ttl) OR #ttl > :nowSec)");
+        if (pipelineId.isPresent()) {
+            names.put("#pipeline", PIPELINE_ID);
+            values.put(":pipeline", avS(pipelineId.orElseThrow()));
+            filter.append(" AND #pipeline = :pipeline");
+        }
+
+        int activeLeased = 0;
+        int expiredLease = 0;
+        Map<String, AttributeValue> exclusiveStartKey = null;
+
+        if (tenantId.isPresent()) {
+            names.put("#tenant", TENANT_ID);
+            values.put(":tenant", avS(tenantId.orElseThrow()));
+            while (true) {
+                QueryRequest.Builder query = QueryRequest.builder()
+                    .tableName(executionTable())
+                    .consistentRead(true)
+                    .keyConditionExpression("#tenant = :tenant")
+                    .filterExpression(filter.toString())
+                    .projectionExpression("#status, #leaseOwner, #leaseExpires, #ttl")
+                    .expressionAttributeNames(names)
+                    .expressionAttributeValues(values);
+                if (exclusiveStartKey != null && !exclusiveStartKey.isEmpty()) {
+                    query.exclusiveStartKey(exclusiveStartKey);
+                }
+                QueryResponse response = dynamoClient().query(query.build());
+                if (response.items() != null) {
+                    for (Map<String, AttributeValue> item : response.items()) {
+                        if (isLiveRunningLeaseItem(item, nowEpochMs, nowSec)) {
+                            activeLeased++;
+                        } else if (!isExpiredItem(item, nowSec)) {
+                            expiredLease++;
+                        }
+                    }
+                }
+                if (response.lastEvaluatedKey() == null || response.lastEvaluatedKey().isEmpty()) {
+                    break;
+                }
+                exclusiveStartKey = response.lastEvaluatedKey();
+            }
+            return new InFlightExecutionObservation(activeLeased, expiredLease);
+        }
+
+        while (true) {
+            ScanRequest.Builder scan = ScanRequest.builder()
+                .tableName(executionTable())
+                .consistentRead(true)
+                .filterExpression(filter.toString())
+                .projectionExpression("#status, #leaseOwner, #leaseExpires, #ttl")
+                .expressionAttributeNames(names)
+                .expressionAttributeValues(values);
+            if (exclusiveStartKey != null && !exclusiveStartKey.isEmpty()) {
+                scan.exclusiveStartKey(exclusiveStartKey);
+            }
+            ScanResponse response = dynamoClient().scan(scan.build());
+            if (response.items() != null) {
+                for (Map<String, AttributeValue> item : response.items()) {
+                    if (isLiveRunningLeaseItem(item, nowEpochMs, nowSec)) {
+                        activeLeased++;
+                    } else if (!isExpiredItem(item, nowSec)) {
+                        expiredLease++;
+                    }
+                }
+            }
+            if (response.lastEvaluatedKey() == null || response.lastEvaluatedKey().isEmpty()) {
+                break;
+            }
+            exclusiveStartKey = response.lastEvaluatedKey();
+        }
+        return new InFlightExecutionObservation(activeLeased, expiredLease);
+    }
+
+    private static boolean isExpiredItem(Map<String, AttributeValue> item, long nowSec) {
+        long ttl = readLong(item, TTL_EPOCH_S);
+        return ttl > 0L && ttl <= nowSec;
+    }
+
+    private static boolean isLiveRunningLeaseItem(Map<String, AttributeValue> item, long nowEpochMs, long nowSec) {
+        if (isExpiredItem(item, nowSec)) {
+            return false;
+        }
+        String leaseOwner = readString(item, LEASE_OWNER);
+        long leaseExpires = readLong(item, LEASE_EXPIRES_EPOCH_MS);
+        return leaseOwner != null && !leaseOwner.isBlank() && leaseExpires > nowEpochMs;
     }
 
     private Optional<ExecutionRecord<Object, Object>> findExistingByScopedExecutionKey(

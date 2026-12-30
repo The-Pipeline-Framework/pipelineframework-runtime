@@ -100,7 +100,8 @@ class AwsDurableCoordinatorHandlerTest {
             case STATUS -> resumed.get() ? AwsDurableActionResponse.status("SUCCEEDED") : waiting(checkpoint, "interaction-a", "correlation-a");
             case RESULT -> AwsDurableActionResponse.result("{\"approved\":true}");
             case SWEEP -> AwsDurableActionResponse.status("SWEEPED");
-            case REDRIVE, CANCEL -> throw new AssertionError("driver must not re-drive or cancel implicitly");
+            case REDRIVE, CANCEL, PLACE_MAINTENANCE_HOLD, RELEASE_MAINTENANCE_HOLD, READ_MAINTENANCE_HOLD ->
+                throw new AssertionError("driver must not re-drive, cancel, or manage maintenance holds implicitly");
             case CHECK_REGISTERED_WORKER, READ_RUNTIME_IDENTITY, PROCESS_AWAIT_CONTINUATION, QUERY_PENDING_AWAIT, READ_AWAIT_CHECKPOINT, READ_EXECUTION_AWAITS, READ_AWAIT_COMPLETION, QUERY_AWAIT_COMPLETIONS, BIND_CALLBACK ->
                 throw new AssertionError("driver must register before resolving the TPF Await identity");
         };
@@ -249,7 +250,7 @@ class AwsDurableCoordinatorHandlerTest {
                 yield AwsDurableActionResponse.result("{}");
             }
             case SWEEP -> AwsDurableActionResponse.status("SWEEPED");
-            case REDRIVE, CANCEL -> { unexpectedAction.set(true); throw new AssertionError("driver must not re-drive or cancel implicitly"); }
+            case REDRIVE, CANCEL, PLACE_MAINTENANCE_HOLD, RELEASE_MAINTENANCE_HOLD, READ_MAINTENANCE_HOLD -> { unexpectedAction.set(true); throw new AssertionError("driver must not re-drive, cancel, or manage maintenance holds implicitly"); }
             case CHECK_REGISTERED_WORKER, READ_RUNTIME_IDENTITY, PROCESS_AWAIT_CONTINUATION, QUERY_PENDING_AWAIT, READ_AWAIT_CHECKPOINT, READ_EXECUTION_AWAITS, READ_AWAIT_COMPLETION, QUERY_AWAIT_COMPLETIONS, BIND_CALLBACK, RECORD_AWAIT_RESUMED -> { unexpectedAction.set(true); throw new AssertionError("driver must register before resolving the TPF Await identity"); }
         };
         AwsDurableCoordinatorHandler handler = new AwsDurableCoordinatorHandler(actions);
@@ -288,7 +289,7 @@ class AwsDurableCoordinatorHandlerTest {
                 : AwsDurableActionResponse.status("SUCCEEDED");
             case RESULT -> AwsDurableActionResponse.result("{\"awaits\":2}");
             case SWEEP -> AwsDurableActionResponse.status("SWEEPED");
-            case CHECK_REGISTERED_WORKER, READ_RUNTIME_IDENTITY, PROCESS_AWAIT_CONTINUATION, REDRIVE, CANCEL, QUERY_PENDING_AWAIT, READ_AWAIT_CHECKPOINT, READ_EXECUTION_AWAITS, READ_AWAIT_COMPLETION, QUERY_AWAIT_COMPLETIONS, BIND_CALLBACK ->
+            case CHECK_REGISTERED_WORKER, READ_RUNTIME_IDENTITY, PROCESS_AWAIT_CONTINUATION, REDRIVE, CANCEL, PLACE_MAINTENANCE_HOLD, RELEASE_MAINTENANCE_HOLD, READ_MAINTENANCE_HOLD, QUERY_PENDING_AWAIT, READ_AWAIT_CHECKPOINT, READ_EXECUTION_AWAITS, READ_AWAIT_COMPLETION, QUERY_AWAIT_COMPLETIONS, BIND_CALLBACK ->
                 throw new AssertionError("unexpected driver action " + request.operation());
         };
         AwsDurableExecutionInput input = new AwsDurableExecutionInput(
@@ -341,7 +342,8 @@ class AwsDurableCoordinatorHandlerTest {
             case CHECK_REGISTERED_WORKER, READ_RUNTIME_IDENTITY, PROCESS_AWAIT_CONTINUATION, QUERY_PENDING_AWAIT, READ_AWAIT_CHECKPOINT, READ_EXECUTION_AWAITS, READ_AWAIT_COMPLETION, QUERY_AWAIT_COMPLETIONS ->
                 throw new AssertionError("terminal TPF state has no pending Await");
             case RECORD_AWAIT_RESUMED -> throw new AssertionError("terminal TPF state has no resumed Await");
-            case REDRIVE, CANCEL -> throw new AssertionError("driver must not re-drive or cancel implicitly");
+            case REDRIVE, CANCEL, PLACE_MAINTENANCE_HOLD, RELEASE_MAINTENANCE_HOLD, READ_MAINTENANCE_HOLD ->
+                throw new AssertionError("driver must not re-drive, cancel, or manage maintenance holds implicitly");
         };
         AwsDurableExecutionInput input = AwsDurableExecutionInput.resume(
             previous, "pipeline-a", "contract-a", "release-a");
@@ -357,5 +359,29 @@ class AwsDurableCoordinatorHandlerTest {
         assertThat(completed.getResult().generation()).isEqualTo(2);
         assertThat(submitted).isFalse();
         assertThat(callbackBound).isFalse();
+    }
+
+    @Test
+    void continuesPollingCleanlyAcrossWaitRetryDuringMaintenanceHoldUntilSucceeded() {
+        var checkpoint = new AwsDurableExecutionCheckpoint("tenant-a", "execution-held", "pipeline-a", "contract-a", "release-a");
+        var polls = new java.util.concurrent.atomic.AtomicInteger();
+        AwsDurableActionInvoker actions = request -> switch (request.operation()) {
+            case REGISTER_EXECUTION -> AwsDurableActionResponse.bound(true);
+            case SUBMIT -> AwsDurableActionResponse.submitted(checkpoint, false);
+            case SWEEP -> AwsDurableActionResponse.status("SWEEPED");
+            case STATUS -> AwsDurableActionResponse.status(polls.getAndIncrement() < 2 ? "WAIT_RETRY" : "SUCCEEDED");
+            case RESULT -> AwsDurableActionResponse.result("{\"resumed\":true}");
+            default -> throw new AssertionError("unexpected action during maintenance deferral: " + request.operation());
+        };
+        var runner = LocalDurableTestRunner.create(AwsDurableExecutionInput.class, new AwsDurableCoordinatorHandler(actions))
+            .withOutputType(AwsDurableExecutionOutput.class);
+        var input = new AwsDurableExecutionInput(
+            "tenant-a", "held-key", "pipeline-a", "contract-a", "release-a", "{}", Optional.empty(), 1);
+
+        var completed = runner.runUntilComplete(input);
+
+        assertThat(completed.isSucceeded()).isTrue();
+        assertThat(completed.getResult().resultJson()).isEqualTo("{\"resumed\":true}");
+        assertThat(polls).hasValue(3);
     }
 }

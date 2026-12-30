@@ -263,15 +263,28 @@ class ExecutionFailureHandler {
       DeadLetterPublisher deadLetterPublisher,
       long now) {
     Duration maximum = orchestratorConfig.maxCircuitDeferral().orElse(Duration.ZERO);
-    long firstDeferredAt = record.firstCircuitDeferredAtEpochMs() > 0
+    long firstDeferredAt = circuitDeferral.maintenanceHold()
         ? record.firstCircuitDeferredAtEpochMs()
-        : now;
-    if (maximum.isZero() || maximum.isNegative() || now - firstDeferredAt >= maximum.toMillis()) {
+        : (record.firstCircuitDeferredAtEpochMs() > 0 ? record.firstCircuitDeferredAtEpochMs() : now);
+    if (!circuitDeferral.maintenanceHold()
+        && (maximum.isZero() || maximum.isNegative() || now - firstDeferredAt >= maximum.toMillis())) {
       return terminalCircuitDeferral(record, transitionKey, circuitDeferral, executionStateStore, deadLetterPublisher, now);
     }
-    long retryDecision = now + retryDelayMillis(Math.max(1, record.attempt() + 1));
-    long deadline = firstDeferredAt + maximum.toMillis();
-    long nextDue = Math.min(deadline, Math.max(retryDecision, circuitDeferral.notBeforeEpochMs()));
+    long nextDue;
+    if (circuitDeferral.maintenanceHold()) {
+      long baseWaitMs = Math.max(100L, circuitDeferral.notBeforeEpochMs() - now);
+      long capMs = Math.max(15_000L, baseWaitMs);
+      long pacedWaitMs = record.circuitDeferralCount() > 0 && baseWaitMs >= 500L
+          ? Math.min(capMs, baseWaitMs * (1L << Math.min(record.circuitDeferralCount(), 3)))
+          : baseWaitMs;
+      nextDue = now + pacedWaitMs;
+    } else {
+      long deadline = firstDeferredAt + maximum.toMillis();
+      long desiredDue = Math.max(
+          now + retryDelayMillis(Math.max(1, record.attempt() + 1)),
+          circuitDeferral.notBeforeEpochMs());
+      nextDue = Math.min(deadline, desiredDue);
+    }
     return executionStateStore.deferCircuit(
             record.tenantId(), record.executionId(), record.version(), nextDue, transitionKey,
             circuitDeferral.identity(), circuitDeferral.reason(), circuitDeferral.message(), firstDeferredAt,
@@ -428,11 +441,13 @@ class ExecutionFailureHandler {
     Optional<CircuitOpenException> open = findThrowable(failure, CircuitOpenException.class);
     if (open.isPresent()) {
       CircuitOpenException circuitOpen = open.orElseThrow();
+      boolean maintenanceHold = circuitOpen.circuitOpen().isMaintenanceHold();
       return Optional.of(new CircuitDeferral(
           circuitOpen.circuitOpen().identity().value(),
-          "circuit_open",
+          maintenanceHold ? "circuit_maintenance_hold" : "circuit_open",
           circuitOpen.getMessage(),
-          circuitOpen.circuitOpen().notBefore().toEpochMilli()));
+          circuitOpen.circuitOpen().notBefore().toEpochMilli(),
+          maintenanceHold));
     }
     Optional<CircuitProtectionUnavailableException> unavailable = findThrowable(
         failure, CircuitProtectionUnavailableException.class);
@@ -442,7 +457,8 @@ class ExecutionFailureHandler {
           protectionUnavailable.protection().identity().value(),
           "circuit_protection_unavailable",
           protectionUnavailable.getMessage(),
-          protectionUnavailable.protection().notBefore().toEpochMilli()));
+          protectionUnavailable.protection().notBefore().toEpochMilli(),
+          false));
     }
     return Optional.empty();
   }
@@ -491,6 +507,11 @@ class ExecutionFailureHandler {
   record FailureClassification(boolean retryable, Throwable classifiedThrowable) {
   }
 
-  private record CircuitDeferral(String identity, String reason, String message, long notBeforeEpochMs) {
+  private record CircuitDeferral(
+      String identity,
+      String reason,
+      String message,
+      long notBeforeEpochMs,
+      boolean maintenanceHold) {
   }
 }

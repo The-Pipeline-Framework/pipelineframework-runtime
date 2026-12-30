@@ -52,7 +52,7 @@ def fixture(profile='RESTRICTED_PILOT'):
 
 
 def graph(template, profile):
-    return p.resources(template, {'HttpEntryId':'', 'QueryCaptureTable':'', 'CommandEffectTable':'', 'RetainedDurableVersionArns':[''], 'RetainedWorkerVersionArns':[''], 'RetainedActionVersionArns':[''], 'ReleaseIsolationMode': 'FRESH_RELEASE_ISOLATED_STACK', 'DeploymentProfile': profile,
+    return p.resources(template, {'HttpEntryId':'', 'QueryCaptureTable':'', 'CommandEffectTable':'', 'SharedCircuitTable':'', 'RetainedDurableVersionArns':[''], 'RetainedWorkerVersionArns':[''], 'RetainedActionVersionArns':[''], 'ReleaseIsolationMode': 'FRESH_RELEASE_ISOLATED_STACK', 'DeploymentProfile': profile,
                        'SigningSource': 'SECRETS_MANAGER' if profile == 'HARDENED' else 'SSM_STANDARD',
                        'TransitionWorkerPlacement': 'FUNCTION', 'RuntimePermissionsBoundaryArn': ''})
 
@@ -153,6 +153,37 @@ def legacy_deployment_contract(template):
     assert template['Conditions'].pop('HasQueryCaptureTable') == {'Fn::Not': [{'Fn::Equals': [{'Ref': 'QueryCaptureTable'}, '']}]}
     assert template['Parameters'].pop('CommandEffectTable')['Default'] == ''
     assert template['Conditions'].pop('HasCommandEffectTable') == {'Fn::Not': [{'Fn::Equals': [{'Ref': 'CommandEffectTable'}, '']}]}
+    assert template['Parameters'].pop('SharedCircuitTable')['Default'] == ''
+    assert template['Conditions'].pop('HasSharedCircuitTable') == {'Fn::Not': [{'Fn::Equals': [{'Ref': 'SharedCircuitTable'}, '']}]}
+    expected_shared_circuit_stmt = {
+        'Fn::If': [
+            'HasSharedCircuitTable',
+            {
+                'Effect': 'Allow',
+                'Action': ['dynamodb:GetItem', 'dynamodb:PutItem', 'dynamodb:DeleteItem', 'dynamodb:ConditionCheckItem'],
+                'Resource': {'Fn::Sub': 'arn:${AWS::Partition}:dynamodb:${AWS::Region}:${AWS::AccountId}:table/${SharedCircuitTable}'},
+            },
+            {'Ref': 'AWS::NoValue'},
+        ]
+    }
+    for role_name in ('DueWorkRole', 'ActionRole', 'WorkerRole'):
+        statements = template['Resources'][role_name]['Properties']['Policies'][0]['PolicyDocument']['Statement']
+        assert statements.count(expected_shared_circuit_stmt) == 1, role_name
+        statements.remove(expected_shared_circuit_stmt)
+    expected_execution_scan_stmt = {
+        'Fn::If': [
+            'HasSharedCircuitTable',
+            {
+                'Effect': 'Allow',
+                'Action': 'dynamodb:Scan',
+                'Resource': {'Fn::Sub': 'arn:${AWS::Partition}:dynamodb:${AWS::Region}:${AWS::AccountId}:table/${ExecutionTable}'},
+            },
+            {'Ref': 'AWS::NoValue'},
+        ]
+    }
+    action_statements = template['Resources']['ActionRole']['Properties']['Policies'][0]['PolicyDocument']['Statement']
+    assert action_statements.count(expected_execution_scan_stmt) == 1
+    action_statements.remove(expected_execution_scan_stmt)
     for resource in template['Resources'].values():
         env = resource.get('Properties', {}).get('Environment', {}).get('Variables', {})
         if 'TPF_AWS_DURABLE_QUERY_CAPTURE_TABLE' in env:
@@ -160,6 +191,8 @@ def legacy_deployment_contract(template):
             assert env.pop('PIPELINE_AWAIT_ADMISSION_STORE') == 'dynamo'
         if 'TPF_AWS_DURABLE_COMMAND_EFFECT_TABLE' in env:
             assert env.pop('TPF_AWS_DURABLE_COMMAND_EFFECT_TABLE') == {'Fn::If': ['HasCommandEffectTable', {'Ref':'CommandEffectTable'}, {'Ref':'AWS::NoValue'}]}
+        if 'TPF_AWS_DURABLE_SHARED_CIRCUIT_TABLE' in env:
+            assert env.pop('TPF_AWS_DURABLE_SHARED_CIRCUIT_TABLE') == {'Fn::If': ['HasSharedCircuitTable', {'Ref':'SharedCircuitTable'}, {'Ref':'AWS::NoValue'}]}
     retained_parameters = ['RetainedReleaseValidation', 'WorkEntryId', 'TransitionEntryId', 'AwaitCompletionEntryId', 'ActionEntryId', 'RetainedWorkerVersionArns', 'RetainedActionVersionArns', 'RetainedDurableVersionArns']
     for name in retained_parameters:
         assert name in template['Parameters']
@@ -300,13 +333,40 @@ class Profiles(unittest.TestCase):
             self.assertEqual('captures', env['TPF_AWS_DURABLE_QUERY_CAPTURE_TABLE'])
             self.assertEqual('dynamo', env['PIPELINE_AWAIT_ADMISSION_STORE'])
 
+    def test_optional_shared_circuit_table_is_distinct_and_grants_least_privilege_iam(self):
+        values, inventory, guard = fixture()
+        values['SharedCircuitTable'] = 'shared-circuits'
+        with self.assertRaisesRegex(ValueError, 'Shared circuit table must be distinct'):
+            p.check(self.template, values | {'ExecutionTable': 'shared-circuits'}, inventory, guard)
+        checked = p.check(self.template, values, inventory, guard)
+        active = p.resources(self.template, checked)
+        functions = [r for r in active.values() if r['Type'] == 'AWS::Serverless::Function']
+        self.assertEqual(
+            8,
+            sum(r['Properties'].get('Environment', {}).get('Variables', {}).get('TPF_AWS_DURABLE_SHARED_CIRCUIT_TABLE') == 'shared-circuits'
+                for r in functions))
+        expected_actions = ['dynamodb:GetItem', 'dynamodb:PutItem', 'dynamodb:DeleteItem', 'dynamodb:ConditionCheckItem']
+        for role_name in ('DueWorkRole', 'ActionRole', 'WorkerRole'):
+            statements = active[role_name]['Properties']['Policies'][0]['PolicyDocument']['Statement']
+            matched = [stmt for stmt in statements
+                       if stmt.get('Action') == expected_actions
+                       and stmt.get('Resource') == {'Fn::Sub': 'arn:${AWS::Partition}:dynamodb:${AWS::Region}:${AWS::AccountId}:table/${SharedCircuitTable}'}]
+            self.assertEqual(1, len(matched), role_name)
+            scan_matched = [stmt for stmt in statements
+                            if stmt.get('Action') == 'dynamodb:Scan'
+                            and stmt.get('Resource') == {'Fn::Sub': 'arn:${AWS::Partition}:dynamodb:${AWS::Region}:${AWS::AccountId}:table/${ExecutionTable}'}]
+            self.assertEqual(1 if role_name == 'ActionRole' else 0, len(scan_matched), role_name)
+        values['SharedCircuitTable'] = ''
+        active = p.resources(self.template, p.check(self.template, values, inventory, guard))
+        self.assertTrue(all('TPF_AWS_DURABLE_SHARED_CIRCUIT_TABLE' not in r['Properties'].get('Environment', {}).get('Variables', {}) for r in active.values()))
+
     def test_default_hardened_resource_graph_matches_published_runtime63(self):
         self.assertEqual('HARDENED', self.template['Parameters']['DeploymentProfile']['Default'])
         digest = hashlib.sha256(json.dumps(normalized_hardened(self.template), sort_keys=True).encode()).hexdigest()
         self.assertEqual('af88bff8b42a5696793faee2356ae8610f031a0d1159afcabeb632d6b80ba222', digest)
 
     def test_optional_boundary_default_preserves_all_existing_parameters(self):
-        self.assertEqual(87, len(self.template['Parameters']))
+        self.assertEqual(88, len(self.template['Parameters']))
         spec = self.template['Parameters']['RuntimePermissionsBoundaryArn']
         self.assertEqual('', spec['Default'])
         for profile in ['HARDENED', 'RESTRICTED_PILOT']:

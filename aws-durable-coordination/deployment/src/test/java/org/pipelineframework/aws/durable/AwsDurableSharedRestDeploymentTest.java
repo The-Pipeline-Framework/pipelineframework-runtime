@@ -305,6 +305,35 @@ class AwsDurableSharedRestDeploymentTest {
         }
     }
 
+    @Test
+    void sharedRestWiresOptionalSharedCircuitTableWithLeastPrivilegeIam() throws Exception {
+        JsonNode shared = template("aws-durable-shared-rest.yaml");
+        JsonNode param = shared.required("Parameters").required("SharedCircuitTable");
+        assertEquals("String", param.required("Type").asText());
+        assertEquals("", param.required("Default").asText());
+        assertTrue(shared.required("Conditions").has("HasSharedCircuitTable"));
+
+        JsonNode statements = shared.required("Resources").required("CoordinationRole").required("Properties")
+            .required("Policies").get(0).required("PolicyDocument").required("Statement");
+        var matched = new java.util.ArrayList<JsonNode>();
+        statements.forEach(stmt -> {
+            if (stmt.isArray() && stmt.size() == 3 && "HasSharedCircuitTable".equals(stmt.get(0).asText())) {
+                matched.add(stmt.get(1));
+            }
+        });
+        assertEquals(1, matched.size(), "Expected conditional least-privilege SharedCircuitTable IAM statement");
+        var actions = new java.util.HashSet<String>();
+        matched.getFirst().required("Action").forEach(a -> actions.add(a.asText()));
+        assertEquals(java.util.Set.of(
+            "dynamodb:GetItem",
+            "dynamodb:PutItem",
+            "dynamodb:DeleteItem",
+            "dynamodb:ConditionCheckItem"), actions);
+        assertFalse(actions.contains("dynamodb:UpdateItem"));
+        assertFalse(actions.contains("dynamodb:Scan"));
+        assertFalse(actions.contains("dynamodb:TransactWriteItems"));
+    }
+
     private static Node navigate(Node node, String... path) {
         Node current = node;
         for (String key : path) {

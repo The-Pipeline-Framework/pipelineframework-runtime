@@ -269,6 +269,7 @@ public final class AwsDurablePinnedWorkerConfigSourceFactory implements ConfigSo
             PREFIX + "http.coordinator-function-family",
             PREFIX + "command-effect-table",
             PREFIX + "query-capture-table",
+            PREFIX + "shared-circuit-table",
             PREFIX + "signing-source",
             PREFIX + "resume-token-secret-arn",
             PREFIX + "resume-token-secret-version",
@@ -459,7 +460,8 @@ public final class AwsDurablePinnedWorkerConfigSourceFactory implements ConfigSo
         requireEqual(context, "pipeline.orchestrator.releases.registry.provider", "memory");
         requireEqual(context, "pipeline.orchestrator.releases.storage.provider", "local");
         rejectConfigured(context, "resume-token-secret-arn", "resume-token-secret-version",
-            "resume-token-parameter-arn", "resume-token-parameter-version", "binding-table", "entry-id");
+            "resume-token-parameter-arn", "resume-token-parameter-version", "binding-table", "entry-id",
+            "shared-circuit-table");
         for (String property : List.of("pipeline.orchestrator.resume-token-secret",
             "pipeline.orchestrator.worker.sqs.shared-secret", "pipeline.orchestrator.worker.sqs.shared-secret-ref",
             "pipeline.orchestrator.releases.storage.s3.bucket")) {

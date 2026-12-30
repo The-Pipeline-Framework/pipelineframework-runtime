@@ -6,12 +6,14 @@ import java.security.MessageDigest;
 import java.security.NoSuchAlgorithmException;
 import java.time.Clock;
 import java.time.Instant;
+import java.time.temporal.ChronoUnit;
 import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Objects;
 import java.util.Optional;
 import java.util.UUID;
+import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.CompletionStage;
 import jakarta.annotation.PreDestroy;
 
@@ -21,6 +23,9 @@ import org.pipelineframework.config.PipelineResilienceConfig;
 import org.pipelineframework.runtime.core.resilience.CircuitIdentity;
 import org.pipelineframework.runtime.core.resilience.CircuitOutcome;
 import org.pipelineframework.runtime.core.resilience.CircuitPolicy;
+import org.pipelineframework.runtime.core.resilience.SharedCircuitHold;
+import org.pipelineframework.runtime.core.resilience.SharedCircuitHoldConflictException;
+import org.pipelineframework.runtime.core.resilience.SharedCircuitHoldRequest;
 import org.pipelineframework.runtime.core.resilience.SharedCircuitProbe;
 import org.pipelineframework.runtime.core.resilience.SharedCircuitProbeDecision;
 import org.pipelineframework.runtime.core.resilience.SharedCircuitSnapshot;
@@ -47,7 +52,7 @@ import software.amazon.awssdk.services.dynamodb.model.TransactionCanceledExcepti
  * this deliberately avoids update/upsert expressions. Dynamo TTL attributes are cleanup only:
  * every lease condition checks its logical expiry.</p>
  */
-final class DynamoSharedCircuitStateStore implements SharedCircuitStateStore {
+final class DynamoSharedCircuitStateStore implements SharedCircuitStateStore, SharedCircuitStoreReadiness {
     private static final String PK = "PK";
     private static final String SK = "SK";
     private static final String STATE_SK = "STATE";
@@ -57,6 +62,12 @@ final class DynamoSharedCircuitStateStore implements SharedCircuitStateStore {
     private static final String VERSION = "version";
     private static final String OPEN_UNTIL = "open_until_ms";
     private static final String BUCKETS = "failure_buckets";
+    private static final String HOLD_ID = "hold_id";
+    private static final String HOLD_OWNER = "hold_owner";
+    private static final String HOLD_REASON = "hold_reason";
+    private static final String HELD_AT = "held_at_ms";
+    private static final String HOLD_EXPIRES = "hold_expires_ms";
+    private static final String HOLD_MAX_EXPIRES = "hold_max_expires_ms";
     private static final String LEASE_TOKEN = "lease_token";
     private static final String LEASE_EXPIRES = "lease_expires_ms";
     private static final String LEASE_OWNER = "lease_owner";
@@ -79,8 +90,67 @@ final class DynamoSharedCircuitStateStore implements SharedCircuitStateStore {
     }
 
     @Override
+    public boolean isSharedCircuitStoreConfigured() {
+        return config.dynamoTable().map(String::trim).filter(value -> !value.isEmpty()).isPresent();
+    }
+
+    @Override
     public CompletionStage<SharedCircuitSnapshot> read(CircuitIdentity identity, CircuitPolicy policy) {
-        return blocking(() -> readState(identity, policy).snapshot());
+        return read(identity, policy, clock.instant());
+    }
+
+    @Override
+    public CompletionStage<SharedCircuitSnapshot> read(
+        CircuitIdentity identity,
+        CircuitPolicy policy,
+        Instant now
+    ) {
+        Objects.requireNonNull(identity, "identity must not be null");
+        Objects.requireNonNull(policy, "policy must not be null");
+        Objects.requireNonNull(now, "now must not be null");
+        return blocking(() -> readState(identity, policy, now).snapshot());
+    }
+
+    @Override
+    public CompletionStage<SharedCircuitSnapshot> readState(CircuitIdentity identity, Instant now) {
+        Objects.requireNonNull(identity, "identity must not be null");
+        Objects.requireNonNull(now, "now must not be null");
+        return blocking(() -> readRawStateReconcilingExpiry(identity, now).snapshot());
+    }
+
+    @Override
+    public CompletionStage<SharedCircuitSnapshot> placeMaintenanceHold(
+        CircuitIdentity identity,
+        SharedCircuitHoldRequest request,
+        Instant now
+    ) {
+        Objects.requireNonNull(identity, "identity must not be null");
+        Objects.requireNonNull(request, "request must not be null");
+        Objects.requireNonNull(now, "now must not be null");
+        return blocking(() -> placeHoldBlocking(identity, request, now));
+    }
+
+    @Override
+    public CompletionStage<SharedCircuitSnapshot> releaseMaintenanceHold(
+        CircuitIdentity identity,
+        Optional<String> expectedHoldId,
+        Instant now
+    ) {
+        Objects.requireNonNull(identity, "identity must not be null");
+        Objects.requireNonNull(expectedHoldId, "expectedHoldId must not be null");
+        Optional<String> normalizedExpected;
+        if (expectedHoldId.isPresent()) {
+            String trimmed = expectedHoldId.orElseThrow().trim();
+            if (trimmed.isEmpty()) {
+                return CompletableFuture.failedFuture(
+                    new IllegalArgumentException("expectedHoldId must not be blank when present"));
+            }
+            normalizedExpected = Optional.of(trimmed);
+        } else {
+            normalizedExpected = Optional.empty();
+        }
+        Objects.requireNonNull(now, "now must not be null");
+        return blocking(() -> releaseHoldBlocking(identity, normalizedExpected, now));
     }
 
     @Override
@@ -91,7 +161,7 @@ final class DynamoSharedCircuitStateStore implements SharedCircuitStateStore {
         Instant observedAt
     ) {
         if (failures < 1) {
-            return read(identity, policy);
+            return read(identity, policy, observedAt);
         }
         return blocking(() -> recordFailures(identity, policy, failures, observedAt));
     }
@@ -117,6 +187,165 @@ final class DynamoSharedCircuitStateStore implements SharedCircuitStateStore {
         return blockingVoid(() -> completeProbeBlocking(identity, policy, probe, outcome, completedAt));
     }
 
+    private SharedCircuitSnapshot placeHoldBlocking(
+        CircuitIdentity identity,
+        SharedCircuitHoldRequest request,
+        Instant now
+    ) {
+        Instant floorMillis = now.truncatedTo(ChronoUnit.MILLIS);
+        for (int retry = 0; retry < MAX_CAS_RETRIES; retry++) {
+            Instant clockNow = clock.instant().truncatedTo(ChronoUnit.MILLIS);
+            Instant attemptNow = clockNow.isAfter(floorMillis) ? clockNow : floorMillis;
+            StateRecord current = readRawStateReconcilingExpiry(identity, attemptNow);
+            Instant expiresAt = attemptNow.plus(request.ttl()).truncatedTo(ChronoUnit.MILLIS);
+            if (!expiresAt.isAfter(attemptNow)) {
+                expiresAt = attemptNow.plusMillis(1L);
+            }
+            boolean freshHold = current.snapshot.status() != SharedCircuitStatus.HELD;
+            StateRecord updated;
+            if (!freshHold) {
+                SharedCircuitHold active = current.snapshot.hold().orElseThrow();
+                if (!active.holdId().equals(request.holdId())) {
+                    throw new SharedCircuitHoldConflictException(
+                        "Circuit '" + identity.value() + "' is already under maintenance hold '" + active.holdId() + "'");
+                }
+                Instant renewedExpiry = expiresAt.isAfter(active.expiresAt()) ? expiresAt : active.expiresAt();
+                Optional<Instant> requestedCeiling = request.maxCumulativeDuration()
+                    .map(limit -> active.heldAt().plus(limit).truncatedTo(ChronoUnit.MILLIS));
+                Optional<Instant> effectiveCeiling = tighterCeiling(current.holdMaxExpiresAt, requestedCeiling);
+                if (effectiveCeiling.isPresent() && renewedExpiry.isAfter(effectiveCeiling.orElseThrow())) {
+                    throw new IllegalArgumentException(
+                        "Maintenance hold renewal for '" + identity.value()
+                            + "' exceeds maximum cumulative hold duration");
+                }
+                SharedCircuitHold renewed = new SharedCircuitHold(
+                    active.holdId(),
+                    request.owner(),
+                    request.reason(),
+                    active.heldAt(),
+                    renewedExpiry);
+                SharedCircuitSnapshot renewedSnapshot = new SharedCircuitSnapshot(
+                    SharedCircuitStatus.HELD,
+                    current.snapshot.epoch(),
+                    current.snapshot.version() + 1L,
+                    renewedExpiry,
+                    Optional.of(renewed));
+                updated = new StateRecord(renewedSnapshot, current.fingerprint, Map.of(), true, effectiveCeiling);
+            } else {
+                SharedCircuitHold hold = new SharedCircuitHold(
+                    request.holdId(),
+                    request.owner(),
+                    request.reason(),
+                    attemptNow,
+                    expiresAt);
+                Optional<Instant> holdMaxExpiresAt = request.maxCumulativeDuration()
+                    .map(limit -> attemptNow.plus(limit).truncatedTo(ChronoUnit.MILLIS));
+                SharedCircuitSnapshot heldSnapshot = new SharedCircuitSnapshot(
+                    SharedCircuitStatus.HELD,
+                    current.snapshot.epoch() + 1L,
+                    current.snapshot.version() + 1L,
+                    expiresAt,
+                    Optional.of(hold));
+                updated = new StateRecord(heldSnapshot, current.fingerprint, Map.of(), true, holdMaxExpiresAt);
+            }
+            if (putState(identity, current, updated)) {
+                if (freshHold) {
+                    Instant committedAt = clock.instant().truncatedTo(ChronoUnit.MILLIS);
+                    if (committedAt.isAfter(attemptNow)) {
+                        return anchorFreshHoldCommitTimestamp(identity, updated, request, committedAt);
+                    }
+                }
+                return updated.snapshot();
+            }
+        }
+        throw new IllegalStateException("Shared circuit state changed too frequently for " + identity.value());
+    }
+
+    /**
+     * Advances a freshly committed hold's {@code heldAt} to the post-commit timestamp when the
+     * initial conditional {@code PutItem} experienced wall-clock latency or SDK retries, ensuring
+     * the cross-replica drain propagation fence starts no earlier than the actual DynamoDB commit.
+     */
+    private SharedCircuitSnapshot anchorFreshHoldCommitTimestamp(
+        CircuitIdentity identity,
+        StateRecord committedRecord,
+        SharedCircuitHoldRequest request,
+        Instant committedAt
+    ) {
+        StateRecord current = committedRecord;
+        for (int retry = 0; retry < MAX_CAS_RETRIES; retry++) {
+            if (current.snapshot.status() != SharedCircuitStatus.HELD || current.snapshot.hold().isEmpty()) {
+                return current.snapshot();
+            }
+            SharedCircuitHold active = current.snapshot.hold().orElseThrow();
+            if (!active.holdId().equals(request.holdId()) || !active.heldAt().isBefore(committedAt)) {
+                return current.snapshot();
+            }
+            Instant adjustedExpiry = committedAt.plus(request.ttl()).truncatedTo(ChronoUnit.MILLIS);
+            if (!adjustedExpiry.isAfter(committedAt)) {
+                adjustedExpiry = committedAt.plusMillis(1L);
+            }
+            Instant newExpiry = adjustedExpiry.isAfter(active.expiresAt()) ? adjustedExpiry : active.expiresAt();
+            Optional<Instant> adjustedMaxExpiresAt = request.maxCumulativeDuration()
+                .map(limit -> committedAt.plus(limit).truncatedTo(ChronoUnit.MILLIS));
+            Optional<Instant> finalMaxExpiresAt = current.holdMaxExpiresAt.equals(committedRecord.holdMaxExpiresAt)
+                ? (adjustedMaxExpiresAt.isPresent() ? adjustedMaxExpiresAt : current.holdMaxExpiresAt)
+                : tighterCeiling(current.holdMaxExpiresAt, adjustedMaxExpiresAt);
+            if (finalMaxExpiresAt.isPresent() && newExpiry.isAfter(finalMaxExpiresAt.orElseThrow())) {
+                newExpiry = finalMaxExpiresAt.orElseThrow();
+            }
+            SharedCircuitHold anchoredHold = new SharedCircuitHold(
+                active.holdId(),
+                active.owner(),
+                active.reason(),
+                committedAt,
+                newExpiry);
+            SharedCircuitSnapshot anchoredSnapshot = new SharedCircuitSnapshot(
+                SharedCircuitStatus.HELD,
+                current.snapshot.epoch(),
+                current.snapshot.version() + 1L,
+                newExpiry,
+                Optional.of(anchoredHold));
+            StateRecord anchoredRecord = new StateRecord(
+                anchoredSnapshot, current.fingerprint, Map.of(), true, finalMaxExpiresAt);
+            if (putState(identity, current, anchoredRecord)) {
+                return anchoredSnapshot;
+            }
+            current = readRawStateReconcilingExpiry(identity, clock.instant().truncatedTo(ChronoUnit.MILLIS));
+        }
+        return current.snapshot();
+    }
+
+    private SharedCircuitSnapshot releaseHoldBlocking(
+        CircuitIdentity identity,
+        Optional<String> expectedHoldId,
+        Instant now
+    ) {
+        for (int retry = 0; retry < MAX_CAS_RETRIES; retry++) {
+            StateRecord current = readRawStateReconcilingExpiry(identity, now);
+            if (!current.exists || current.snapshot.status() != SharedCircuitStatus.HELD) {
+                return current.snapshot();
+            }
+            SharedCircuitHold active = current.snapshot.hold().orElseThrow();
+            if (expectedHoldId.isPresent() && !active.holdId().equals(expectedHoldId.orElseThrow())) {
+                throw new SharedCircuitHoldConflictException(
+                    "Circuit '" + identity.value() + "' is held by '" + active.holdId()
+                        + "', not '" + expectedHoldId.orElseThrow() + "'");
+            }
+            SharedCircuitSnapshot closed = new SharedCircuitSnapshot(
+                SharedCircuitStatus.CLOSED,
+                current.snapshot.epoch() + 1L,
+                current.snapshot.version() + 1L,
+                Instant.MIN,
+                Optional.empty());
+            StateRecord updated = new StateRecord(closed, current.fingerprint, Map.of(), true);
+            if (putState(identity, current, updated)) {
+                return closed;
+            }
+        }
+        throw new IllegalStateException("Shared circuit state changed too frequently for " + identity.value());
+    }
+
     private SharedCircuitSnapshot recordFailures(
         CircuitIdentity identity,
         CircuitPolicy policy,
@@ -124,7 +353,7 @@ final class DynamoSharedCircuitStateStore implements SharedCircuitStateStore {
         Instant observedAt
     ) {
         for (int retry = 0; retry < MAX_CAS_RETRIES; retry++) {
-            StateRecord current = readState(identity, policy);
+            StateRecord current = readState(identity, policy, observedAt);
             if (current.snapshot.status() != SharedCircuitStatus.CLOSED) {
                 return current.snapshot;
             }
@@ -137,7 +366,7 @@ final class DynamoSharedCircuitStateStore implements SharedCircuitStateStore {
                     current.snapshot.version() + 1, observedAt.plus(policy.openDuration()))
                 : new SharedCircuitSnapshot(SharedCircuitStatus.CLOSED, current.snapshot.epoch(),
                     current.snapshot.version() + 1, Instant.MIN);
-            StateRecord updated = new StateRecord(updatedSnapshot, fingerprint(policy), buckets);
+            StateRecord updated = new StateRecord(updatedSnapshot, fingerprint(policy), buckets, true);
             if (putState(identity, current, updated)) {
                 return updatedSnapshot;
             }
@@ -152,7 +381,10 @@ final class DynamoSharedCircuitStateStore implements SharedCircuitStateStore {
         Instant now
     ) {
         for (int retry = 0; retry < MAX_CAS_RETRIES; retry++) {
-            StateRecord current = readState(identity, policy);
+            StateRecord current = readState(identity, policy, now);
+            if (current.snapshot.status() == SharedCircuitStatus.HELD) {
+                return new SharedCircuitProbeDecision(current.snapshot, Optional.empty(), current.snapshot.openUntil());
+            }
             if (current.snapshot.status() == SharedCircuitStatus.CLOSED) {
                 return new SharedCircuitProbeDecision(current.snapshot, Optional.empty(), now);
             }
@@ -163,7 +395,8 @@ final class DynamoSharedCircuitStateStore implements SharedCircuitStateStore {
             if (current.snapshot.status() == SharedCircuitStatus.OPEN) {
                 SharedCircuitSnapshot snapshot = new SharedCircuitSnapshot(SharedCircuitStatus.HALF_OPEN,
                     current.snapshot.epoch() + 1, current.snapshot.version() + 1, Instant.MIN);
-                halfOpen = new StateRecord(snapshot, current.fingerprint, current.buckets);
+                String boundFingerprint = current.fingerprint.isEmpty() ? fingerprint(policy) : current.fingerprint;
+                halfOpen = new StateRecord(snapshot, boundFingerprint, current.buckets, true);
                 Optional<SharedCircuitProbe> first = firstAvailableProbe(identity, policy, owner, now, halfOpen, current);
                 if (first.isPresent()) {
                     return new SharedCircuitProbeDecision(halfOpen.snapshot, first, now);
@@ -174,7 +407,7 @@ final class DynamoSharedCircuitStateStore implements SharedCircuitStateStore {
             if (probe.isPresent()) {
                 return new SharedCircuitProbeDecision(halfOpen.snapshot, probe, now);
             }
-            if (readState(identity, policy).snapshot.version() != halfOpen.snapshot.version()) {
+            if (readState(identity, policy, now).snapshot.version() != halfOpen.snapshot.version()) {
                 continue;
             }
             return new SharedCircuitProbeDecision(halfOpen.snapshot, Optional.empty(), earliestProbeExpiry(identity,
@@ -191,12 +424,13 @@ final class DynamoSharedCircuitStateStore implements SharedCircuitStateStore {
         StateRecord halfOpen,
         StateRecord expected
     ) {
+        String tableName = table();
         for (int slot = 0; slot < policy.halfOpenMaxPermits(); slot++) {
             SharedCircuitProbe probe = newProbe(halfOpen.snapshot.epoch(), slot, policy, now);
             try {
                 dynamoClient().transactWriteItems(TransactWriteItemsRequest.builder().transactItems(List.of(
                     TransactWriteItem.builder().put(Put.builder()
-                        .tableName(table()).item(stateItem(identity, halfOpen))
+                        .tableName(tableName).item(stateItem(identity, halfOpen))
                         .conditionExpression("#version = :expected")
                         .expressionAttributeNames(Map.of("#version", VERSION))
                         .expressionAttributeValues(Map.of(":expected", number(expected.snapshot.version())))
@@ -217,11 +451,12 @@ final class DynamoSharedCircuitStateStore implements SharedCircuitStateStore {
         Instant now,
         StateRecord state
     ) {
+        String tableName = table();
         for (int slot = 0; slot < policy.halfOpenMaxPermits(); slot++) {
             SharedCircuitProbe probe = newProbe(state.snapshot.epoch(), slot, policy, now);
             try {
                 dynamoClient().transactWriteItems(TransactWriteItemsRequest.builder().transactItems(List.of(
-                    TransactWriteItem.builder().conditionCheck(ConditionCheck.builder().tableName(table())
+                    TransactWriteItem.builder().conditionCheck(ConditionCheck.builder().tableName(tableName)
                         .key(stateKey(identity))
                         .conditionExpression("#status = :half AND #epoch = :epoch AND #version = :version")
                         .expressionAttributeNames(Map.of("#status", STATUS, "#epoch", EPOCH, "#version", VERSION))
@@ -244,7 +479,7 @@ final class DynamoSharedCircuitStateStore implements SharedCircuitStateStore {
         CircuitOutcome outcome,
         Instant completedAt
     ) {
-        StateRecord current = readState(identity, policy);
+        StateRecord current = readState(identity, policy, completedAt);
         if (current.snapshot.status() != SharedCircuitStatus.HALF_OPEN || current.snapshot.epoch() != probe.epoch()) {
             return;
         }
@@ -257,17 +492,19 @@ final class DynamoSharedCircuitStateStore implements SharedCircuitStateStore {
                 current.snapshot.version() + 1, Instant.MIN)
             : new SharedCircuitSnapshot(SharedCircuitStatus.OPEN, current.snapshot.epoch() + 1,
                 current.snapshot.version() + 1, completedAt.plus(policy.openDuration()));
-        StateRecord updated = new StateRecord(next, current.fingerprint,
-            outcome == CircuitOutcome.SUCCESS ? Map.of() : current.buckets);
+        String boundFingerprint = current.fingerprint.isEmpty() ? fingerprint(policy) : current.fingerprint;
+        StateRecord updated = new StateRecord(next, boundFingerprint,
+            outcome == CircuitOutcome.SUCCESS ? Map.of() : current.buckets, true);
+        String tableName = table();
         try {
             dynamoClient().transactWriteItems(TransactWriteItemsRequest.builder().transactItems(List.of(
-                TransactWriteItem.builder().put(Put.builder().tableName(table()).item(stateItem(identity, updated))
+                TransactWriteItem.builder().put(Put.builder().tableName(tableName).item(stateItem(identity, updated))
                     .conditionExpression("#version = :version AND #epoch = :epoch AND #status = :half")
                     .expressionAttributeNames(Map.of("#version", VERSION, "#epoch", EPOCH, "#status", STATUS))
                     .expressionAttributeValues(Map.of(":version", number(current.snapshot.version()),
                         ":epoch", number(probe.epoch()), ":half", string(SharedCircuitStatus.HALF_OPEN.name())))
                     .build()).build(),
-                TransactWriteItem.builder().delete(Delete.builder().tableName(table()).key(probeKey(identity, probe))
+                TransactWriteItem.builder().delete(Delete.builder().tableName(tableName).key(probeKey(identity, probe))
                     .conditionExpression("#token = :token AND #expires >= :now")
                     .expressionAttributeNames(Map.of("#token", LEASE_TOKEN, "#expires", LEASE_EXPIRES))
                     .expressionAttributeValues(Map.of(":token", string(probe.leaseToken()),
@@ -279,9 +516,10 @@ final class DynamoSharedCircuitStateStore implements SharedCircuitStateStore {
     }
 
     private void deleteProbe(CircuitIdentity identity, SharedCircuitProbe probe) {
+        String tableName = table();
         try {
             dynamoClient().deleteItem(software.amazon.awssdk.services.dynamodb.model.DeleteItemRequest.builder()
-                .tableName(table()).key(probeKey(identity, probe))
+                .tableName(tableName).key(probeKey(identity, probe))
                 .conditionExpression("#token = :token")
                 .expressionAttributeNames(Map.of("#token", LEASE_TOKEN))
                 .expressionAttributeValues(Map.of(":token", string(probe.leaseToken())))
@@ -297,9 +535,10 @@ final class DynamoSharedCircuitStateStore implements SharedCircuitStateStore {
         Instant now,
         CircuitPolicy policy
     ) {
+        String tableName = table();
         Optional<Instant> earliestLeaseExpiry = Optional.empty();
         for (int slot = 0; slot < policy.halfOpenMaxPermits(); slot++) {
-            Map<String, AttributeValue> item = dynamoClient().getItem(GetItemRequest.builder().tableName(table())
+            Map<String, AttributeValue> item = dynamoClient().getItem(GetItemRequest.builder().tableName(tableName)
                 .key(Map.of(PK, string(partitionKey(identity)), SK, string(probeSortKey(epoch, slot))))
                 .consistentRead(true).build()).item();
             long expiry = numeric(item.get(LEASE_EXPIRES));
@@ -317,28 +556,62 @@ final class DynamoSharedCircuitStateStore implements SharedCircuitStateStore {
         return earliestLeaseExpiry.orElseThrow();
     }
 
-    private StateRecord readState(CircuitIdentity identity, CircuitPolicy policy) {
-        Map<String, AttributeValue> item = dynamoClient().getItem(GetItemRequest.builder().tableName(table())
-            .key(stateKey(identity)).consistentRead(true).build()).item();
-        if (item == null || item.isEmpty()) {
-            return new StateRecord(SharedCircuitSnapshot.closed(), fingerprint(policy), Map.of());
+    private StateRecord readState(CircuitIdentity identity, CircuitPolicy policy, Instant now) {
+        StateRecord state = readRawStateReconcilingExpiry(identity, now);
+        if (!state.exists) {
+            return new StateRecord(SharedCircuitSnapshot.closed(), fingerprint(policy), Map.of(), false);
         }
-        StateRecord state = fromStateItem(item);
-        if (!state.fingerprint.equals(fingerprint(policy))) {
+        if (!state.fingerprint.isEmpty() && !state.fingerprint.equals(fingerprint(policy))) {
             throw new IllegalStateException("Shared circuit policy fingerprint mismatch for " + identity.value());
         }
         return state;
     }
 
+    private StateRecord readRawStateReconcilingExpiry(CircuitIdentity identity, Instant now) {
+        for (int retry = 0; retry < MAX_CAS_RETRIES; retry++) {
+            StateRecord current = readRawState(identity);
+            if (current.snapshot.status() != SharedCircuitStatus.HELD || now.isBefore(current.snapshot.openUntil())) {
+                return current;
+            }
+            SharedCircuitSnapshot closed = new SharedCircuitSnapshot(
+                SharedCircuitStatus.CLOSED,
+                current.snapshot.epoch() + 1L,
+                current.snapshot.version() + 1L,
+                Instant.MIN,
+                Optional.empty());
+            StateRecord updated = new StateRecord(closed, current.fingerprint, Map.of(), true);
+            if (putState(identity, current, updated)) {
+                return updated;
+            }
+        }
+        throw new IllegalStateException("Shared circuit state changed too frequently for " + identity.value());
+    }
+
+    private StateRecord readRawState(CircuitIdentity identity) {
+        String tableName = table();
+        Map<String, AttributeValue> item = dynamoClient().getItem(GetItemRequest.builder().tableName(tableName)
+            .key(stateKey(identity)).consistentRead(true).build()).item();
+        if (item == null || item.isEmpty()) {
+            return new StateRecord(SharedCircuitSnapshot.closed(), "", Map.of(), false);
+        }
+        return fromStateItem(item);
+    }
+
     private boolean putState(CircuitIdentity identity, StateRecord expected, StateRecord updated) {
-        boolean initial = expected.snapshot.version() == 0 && expected.snapshot.status() == SharedCircuitStatus.CLOSED
-            && expected.buckets.isEmpty();
+        String tableName = table();
+        boolean initial = !expected.exists;
         String condition = initial ? "attribute_not_exists(#pk)" : "#version = :expected";
         Map<String, String> names = initial ? Map.of("#pk", PK) : Map.of("#version", VERSION);
-        Map<String, AttributeValue> values = initial ? Map.of() : Map.of(":expected", number(expected.snapshot.version()));
+        PutItemRequest.Builder request = PutItemRequest.builder()
+            .tableName(tableName)
+            .item(stateItem(identity, updated))
+            .conditionExpression(condition)
+            .expressionAttributeNames(names);
+        if (!initial) {
+            request.expressionAttributeValues(Map.of(":expected", number(expected.snapshot.version())));
+        }
         try {
-            dynamoClient().putItem(PutItemRequest.builder().tableName(table()).item(stateItem(identity, updated))
-                .conditionExpression(condition).expressionAttributeNames(names).expressionAttributeValues(values).build());
+            dynamoClient().putItem(request.build());
             return true;
         } catch (ConditionalCheckFailedException ignored) {
             return false;
@@ -387,6 +660,14 @@ final class DynamoSharedCircuitStateStore implements SharedCircuitStateStore {
         item.put(EPOCH, number(state.snapshot.epoch()));
         item.put(VERSION, number(state.snapshot.version()));
         item.put(OPEN_UNTIL, number(openUntilEpochMs(state.snapshot.openUntil())));
+        state.snapshot.hold().ifPresent(hold -> {
+            item.put(HOLD_ID, string(hold.holdId()));
+            item.put(HOLD_OWNER, string(hold.owner()));
+            item.put(HOLD_REASON, string(hold.reason()));
+            item.put(HELD_AT, number(hold.heldAt().toEpochMilli()));
+            item.put(HOLD_EXPIRES, number(hold.expiresAt().toEpochMilli()));
+        });
+        state.holdMaxExpiresAt.ifPresent(ceiling -> item.put(HOLD_MAX_EXPIRES, number(ceiling.toEpochMilli())));
         Map<String, AttributeValue> buckets = new HashMap<>();
         state.buckets.forEach((start, count) -> buckets.put(Long.toString(start), number(count)));
         item.put(BUCKETS, AttributeValue.builder().m(buckets).build());
@@ -401,13 +682,35 @@ final class DynamoSharedCircuitStateStore implements SharedCircuitStateStore {
     }
 
     private static StateRecord fromStateItem(Map<String, AttributeValue> item) {
-        SharedCircuitSnapshot snapshot = new SharedCircuitSnapshot(
-            SharedCircuitStatus.valueOf(text(item.get(STATUS))), numeric(item.get(EPOCH)), numeric(item.get(VERSION)),
-            Instant.ofEpochMilli(numeric(item.get(OPEN_UNTIL))));
+        SharedCircuitStatus status = SharedCircuitStatus.valueOf(text(item.get(STATUS)));
+        long epoch = numeric(item.get(EPOCH));
+        long version = numeric(item.get(VERSION));
+        long openUntilMs = numeric(item.get(OPEN_UNTIL));
+        Optional<SharedCircuitHold> hold = Optional.empty();
+        Optional<Instant> holdMaxExpiresAt = Optional.empty();
+        Instant openUntil;
+        if (status == SharedCircuitStatus.HELD) {
+            long expiresMs = item.containsKey(HOLD_EXPIRES) ? numeric(item.get(HOLD_EXPIRES)) : openUntilMs;
+            Instant expiresAt = Instant.ofEpochMilli(expiresMs);
+            Instant heldAt = Instant.ofEpochMilli(numeric(item.get(HELD_AT)));
+            hold = Optional.of(new SharedCircuitHold(
+                text(item.get(HOLD_ID)),
+                text(item.get(HOLD_OWNER)),
+                text(item.get(HOLD_REASON)),
+                heldAt,
+                expiresAt));
+            if (item.containsKey(HOLD_MAX_EXPIRES)) {
+                holdMaxExpiresAt = Optional.of(Instant.ofEpochMilli(numeric(item.get(HOLD_MAX_EXPIRES))));
+            }
+            openUntil = expiresAt;
+        } else {
+            openUntil = openUntilMs == 0L ? Instant.MIN : Instant.ofEpochMilli(openUntilMs);
+        }
+        SharedCircuitSnapshot snapshot = new SharedCircuitSnapshot(status, epoch, version, openUntil, hold);
         Map<Long, Integer> buckets = new HashMap<>();
         Optional.ofNullable(item.get(BUCKETS)).map(AttributeValue::m).orElse(Map.of()).forEach((start, count) ->
             buckets.put(Long.parseLong(start), Math.toIntExact(numeric(count))));
-        return new StateRecord(snapshot, text(item.get(POLICY)), Map.copyOf(buckets));
+        return new StateRecord(snapshot, text(item.get(POLICY)), Map.copyOf(buckets), true, holdMaxExpiresAt);
     }
 
     private DynamoDbClient dynamoClient() {
@@ -494,11 +797,39 @@ final class DynamoSharedCircuitStateStore implements SharedCircuitStateStore {
         return Instant.MIN.equals(openUntil) ? 0L : openUntil.toEpochMilli();
     }
 
-    private record StateRecord(SharedCircuitSnapshot snapshot, String fingerprint, Map<Long, Integer> buckets) {
+    private static Optional<Instant> tighterCeiling(Optional<Instant> first, Optional<Instant> second) {
+        if (first.isEmpty()) {
+            return second;
+        }
+        if (second.isEmpty()) {
+            return first;
+        }
+        Instant firstInstant = first.orElseThrow();
+        Instant secondInstant = second.orElseThrow();
+        return Optional.of(firstInstant.isBefore(secondInstant) ? firstInstant : secondInstant);
+    }
+
+    private record StateRecord(
+        SharedCircuitSnapshot snapshot,
+        String fingerprint,
+        Map<Long, Integer> buckets,
+        boolean exists,
+        Optional<Instant> holdMaxExpiresAt
+    ) {
+        private StateRecord(
+            SharedCircuitSnapshot snapshot,
+            String fingerprint,
+            Map<Long, Integer> buckets,
+            boolean exists
+        ) {
+            this(snapshot, fingerprint, buckets, exists, Optional.empty());
+        }
+
         private StateRecord {
             Objects.requireNonNull(snapshot, "snapshot must not be null");
             Objects.requireNonNull(fingerprint, "fingerprint must not be null");
             buckets = Map.copyOf(Objects.requireNonNull(buckets, "buckets must not be null"));
+            Objects.requireNonNull(holdMaxExpiresAt, "holdMaxExpiresAt must not be null");
         }
     }
 }

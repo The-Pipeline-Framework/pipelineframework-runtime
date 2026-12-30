@@ -16,6 +16,7 @@ import org.pipelineframework.awaitable.AwaitExecutionContext;
 import org.pipelineframework.context.PipelineContext;
 import org.pipelineframework.runtime.core.resilience.CircuitBreaker;
 import org.pipelineframework.runtime.core.resilience.CircuitDecision;
+import org.pipelineframework.runtime.core.resilience.CircuitIdentity;
 import org.pipelineframework.runtime.core.resilience.CircuitOpenException;
 import org.pipelineframework.runtime.core.resilience.CircuitProtectionUnavailableException;
 import org.pipelineframework.runtime.core.resilience.CircuitOutcome;
@@ -132,10 +133,30 @@ public class PipelineInvocationRuntime {
         TransportBoundaryInvocation boundary,
         Supplier<Uni<T>> supplier
     ) {
+        TransportBoundaryInvocation effective = boundary instanceof ScopedTransportBoundaryInvocation scoped
+            ? scoped.delegate()
+            : boundary;
+        Optional<CircuitIdentity> explicitIdentity = boundary instanceof ScopedTransportBoundaryInvocation scoped
+            ? Optional.of(scoped.circuitIdentity())
+            : Optional.empty();
         return invokeTransportUni(
-            boundary,
-            new TransportBoundaryInvocationStrategy(boundary, transportBoundaryDiagnostics),
+            effective,
+            explicitIdentity,
+            new TransportBoundaryInvocationStrategy(effective, transportBoundaryDiagnostics),
             supplier);
+    }
+
+    public <T> Uni<T> invokeTransportUni(
+        TransportBoundaryInvocation boundary,
+        Optional<CircuitIdentity> explicitIdentity,
+        Supplier<Uni<T>> supplier
+    ) {
+        Objects.requireNonNull(boundary, "boundary must not be null");
+        Objects.requireNonNull(explicitIdentity, "explicitIdentity must not be null");
+        TransportBoundaryInvocation scoped = explicitIdentity
+            .<TransportBoundaryInvocation>map(id -> new ScopedTransportBoundaryInvocation(boundary, id))
+            .orElse(boundary);
+        return invokeTransportUni(scoped, supplier);
     }
 
     public <T> Multi<T> invokeTransportMulti(
@@ -204,15 +225,17 @@ public class PipelineInvocationRuntime {
 
     private <T> Uni<T> invokeTransportUni(
         TransportBoundaryInvocation boundary,
+        Optional<CircuitIdentity> explicitIdentity,
         TransportBoundaryInvocationStrategy strategy,
         Supplier<Uni<T>> supplier
     ) {
         Objects.requireNonNull(boundary, "boundary must not be null");
+        Objects.requireNonNull(explicitIdentity, "explicitIdentity must not be null");
         Objects.requireNonNull(strategy, "strategy must not be null");
         Objects.requireNonNull(supplier, "supplier must not be null");
         return Uni.createFrom().deferred(() -> {
             long startNanos = System.nanoTime();
-            return Uni.createFrom().completionStage(acquirePermit(boundary))
+            return Uni.createFrom().completionStage(acquirePermit(boundary, explicitIdentity))
                 .onFailure().invoke(failure -> strategy.recordTermination(startNanos, failure, false))
                 .onItem().transformToUni(permit -> {
                     try {
@@ -272,13 +295,33 @@ public class PipelineInvocationRuntime {
         });
     }
 
+    public Optional<CircuitIdentity> resolveBoundaryCircuitIdentity(TransportBoundaryInvocation boundary) {
+        Objects.requireNonNull(boundary, "boundary must not be null");
+        TransportBoundaryDescriptor descriptor = boundary.transportBoundary();
+        return circuitPolicyResolver.resolve(descriptor)
+            .map(ResolvedCircuitPolicy::identity)
+            .or(() -> Optional.of(new CircuitIdentity(CircuitPolicyResolver.boundaryKey(descriptor))));
+    }
+
     private CompletionStage<CircuitPermit> acquirePermit(TransportBoundaryInvocation boundary) {
+        return acquirePermit(boundary, Optional.empty());
+    }
+
+    private CompletionStage<CircuitPermit> acquirePermit(
+        TransportBoundaryInvocation boundary,
+        Optional<CircuitIdentity> explicitIdentity
+    ) {
         TransportBoundaryDescriptor descriptor = boundary.transportBoundary();
         Optional<ResolvedCircuitPolicy> resolved = circuitPolicyResolver.resolve(descriptor);
         if (resolved.isEmpty()) {
             return CompletableFuture.completedFuture(NoopCircuitPermit.INSTANCE);
         }
-        ResolvedCircuitPolicy policy = resolved.orElseThrow();
+        ResolvedCircuitPolicy basePolicy = resolved.orElseThrow();
+        ResolvedCircuitPolicy policy = basePolicy.source() == CircuitPolicySource.BOUNDARY_OVERRIDE
+            ? basePolicy
+            : explicitIdentity
+                .map(identity -> new ResolvedCircuitPolicy(identity, basePolicy.policy(), basePolicy.source()))
+                .orElse(basePolicy);
         return circuitBreaker.acquire(policy.identity(), policy.policy()).thenApply(decision -> switch (decision) {
             case CircuitDecision.Permitted permitted -> {
                 circuitTelemetry.permitted(descriptor, policy);
@@ -327,6 +370,16 @@ public class PipelineInvocationRuntime {
         @Override
         public CompletionStage<Void> complete(CircuitOutcome outcome) {
             return CompletableFuture.completedFuture(null);
+        }
+    }
+
+    private record ScopedTransportBoundaryInvocation(
+        TransportBoundaryInvocation delegate,
+        CircuitIdentity circuitIdentity
+    ) implements TransportBoundaryInvocation {
+        @Override
+        public TransportBoundaryDescriptor transportBoundary() {
+            return delegate.transportBoundary();
         }
     }
 

@@ -27,6 +27,7 @@ final class CircuitTelemetry implements CircuitBreakerListener {
     private static final AttributeKey<String> PROTOCOL = AttributeKey.stringKey("tpf.transport.protocol");
     private static final AttributeKey<String> TARGET = AttributeKey.stringKey("tpf.transport.target");
     private static final AttributeKey<String> ADMISSION = AttributeKey.stringKey("tpf.circuit.admission");
+    private static final AttributeKey<String> REASON = AttributeKey.stringKey("tpf.circuit.reason");
     private static final AttributeKey<String> POLICY_SOURCE =
         AttributeKey.stringKey("tpf.circuit.policy.source");
     private static final AttributeKey<String> TRANSITION = AttributeKey.stringKey("tpf.circuit.transition");
@@ -56,8 +57,15 @@ final class CircuitTelemetry implements CircuitBreakerListener {
     }
 
     void rejected(TransportBoundaryDescriptor descriptor, ResolvedCircuitPolicy circuit, CircuitOpen open) {
-        admissions.add(1, admissionAttributes(
-            descriptor, open.identity(), open.scope(), "rejected", circuit.source()));
+        admissions.add(1, Attributes.builder()
+            .put(IDENTITY, open.identity().value())
+            .put(SCOPE, open.scope().name())
+            .put(PROTOCOL, descriptor.protocol())
+            .put(TARGET, descriptor.target())
+            .put(ADMISSION, "rejected")
+            .put(REASON, open.reason().name().toLowerCase(java.util.Locale.ROOT))
+            .put(POLICY_SOURCE, circuit.source().name())
+            .build());
     }
 
     @Override

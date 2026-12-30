@@ -16,6 +16,8 @@ import java.util.stream.Collectors;
 import jakarta.enterprise.context.ApplicationScoped;
 import jakarta.inject.Inject;
 import io.smallrye.mutiny.Uni;
+import org.pipelineframework.invocation.TransportBoundaryDescriptor;
+import org.pipelineframework.invocation.TransportBoundaryInvocation;
 import org.pipelineframework.orchestrator.release.PipelineContractDescriptorLoader;
 import org.pipelineframework.orchestrator.release.PipelineReleaseArtifactDescriptor;
 import org.pipelineframework.orchestrator.release.PipelineReleaseEntryBinding;
@@ -25,7 +27,9 @@ import org.pipelineframework.orchestrator.worker.*;
 
 /** Environment-owned REST bindings shared by admission checks and command-time routing. */
 @ApplicationScoped
-public class RegisteredRestWorkerTargets implements PipelineTransitionWorker {
+public class RegisteredRestWorkerTargets implements PipelineTransitionWorker, TransportBoundaryInvocation {
+    private static final TransportBoundaryDescriptor DEFAULT_BOUNDARY =
+        new TransportBoundaryDescriptor("rest", "transition-worker.execute");
     private static final org.jboss.logging.Logger LOG = org.jboss.logging.Logger.getLogger(RegisteredRestWorkerTargets.class);
     static final long RELEASE_CACHE_TTL_NANOS = Duration.ofMinutes(5).toNanos();
     static final long VERIFIED_TARGET_TTL_NANOS = Duration.ofMinutes(5).toNanos();
@@ -45,6 +49,11 @@ public class RegisteredRestWorkerTargets implements PipelineTransitionWorker {
     LongSupplier clock = System::nanoTime;
     private final ConcurrentMap<ReleaseCacheKey, CachedRelease> releaseCache = new ConcurrentHashMap<>();
     private final ConcurrentMap<VerifiedPinnedTargetKey, VerifiedPinnedTarget> verifiedTargets = new ConcurrentHashMap<>();
+
+    @Override
+    public TransportBoundaryDescriptor transportBoundary() {
+        return rest != null ? rest.transportBoundary() : DEFAULT_BOUNDARY;
+    }
 
     public static boolean enabled(PipelineOrchestratorConfig config) {
         return Optional.ofNullable(config).map(PipelineOrchestratorConfig::worker)

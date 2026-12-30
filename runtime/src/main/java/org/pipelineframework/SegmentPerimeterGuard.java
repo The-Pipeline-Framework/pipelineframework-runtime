@@ -264,11 +264,49 @@ final class SegmentPerimeterGuard {
       Long startNanos,
       Long workerEndNanos,
       long requestBytes) {
+    if (isMaintenanceHoldDeferral(failure)) {
+      return Uni.createFrom().voidItem();
+    }
     long wallMs = measuredWorkerWallMs(startNanos, workerEndNanos, nanoClock);
     return record(segment.record(), segment.transitionKey(), "step-return",
         wallMs, declaredMemoryMb(worker, segment.record()),
         requestBytes, payloadTooLargeBytes(failure), usageStatusForFailure(failure), 0L,
         System.currentTimeMillis());
+  }
+
+  private static boolean isMaintenanceHoldDeferral(Throwable failure) {
+    if (failure == null) {
+      return false;
+    }
+    java.util.ArrayDeque<Throwable> queue = new java.util.ArrayDeque<>();
+    java.util.Set<Throwable> visited = java.util.Collections.newSetFromMap(new java.util.IdentityHashMap<>());
+    queue.add(failure);
+    while (!queue.isEmpty()) {
+      Throwable current = queue.poll();
+      if (current == null || !visited.add(current)) {
+        continue;
+      }
+      if (current instanceof org.pipelineframework.runtime.core.resilience.CircuitOpenException open
+          && open.circuitOpen().isMaintenanceHold()) {
+        return true;
+      }
+      if (current instanceof io.smallrye.mutiny.CompositeException composite) {
+        for (Throwable cause : composite.getCauses()) {
+          if (cause != null) {
+            queue.add(cause);
+          }
+        }
+      }
+      for (Throwable suppressed : current.getSuppressed()) {
+        if (suppressed != null) {
+          queue.add(suppressed);
+        }
+      }
+      if (current.getCause() != null) {
+        queue.add(current.getCause());
+      }
+    }
+    return false;
   }
 
   static long measuredWorkerWallMs(Long workerStartNanos, Long workerEndNanos, LongSupplier nanoClock) {

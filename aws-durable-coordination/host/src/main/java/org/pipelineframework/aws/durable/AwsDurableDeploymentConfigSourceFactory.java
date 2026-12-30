@@ -158,7 +158,7 @@ public final class AwsDurableDeploymentConfigSourceFactory implements ConfigSour
         boolean http = value(context, PREFIX + "http.enabled").filter("true"::equals).isPresent();
         if (value(context, PREFIX + "deployment-validation").isEmpty()) {
             if (http || !settings.isEmpty() || List.of(PREFIX + "configuration", PREFIX + "shared-rest-coordination", PREFIX + "transition-worker-placement", PREFIX + "http.coordinator-function-family",
-                PREFIX + "command-effect-table", PREFIX + "query-capture-table", PREFIX + "signing-source", PREFIX + "resume-token-parameter-arn", PREFIX + "worker-parameter-arn",
+                PREFIX + "command-effect-table", PREFIX + "query-capture-table", PREFIX + "shared-circuit-table", PREFIX + "signing-source", PREFIX + "resume-token-parameter-arn", PREFIX + "worker-parameter-arn",
                 PREFIX + "resume-token-parameter-version", PREFIX + "worker-parameter-version",
                 PREFIX + "app-config-parameter-arn", PREFIX + "app-config-parameter-version",
                 PREFIX + "app-secrets-parameter-arn", PREFIX + "app-secrets-parameter-version",
@@ -265,6 +265,7 @@ public final class AwsDurableDeploymentConfigSourceFactory implements ConfigSour
             originalContext, "command-effect-table", "pipeline.command.effect-store");
         var querySettings = AwsDurablePinnedWorkerConfigSourceFactory.storeSettings(
             originalContext, "query-capture-table", "pipeline.query.capture-store");
+        var sharedCircuitSettings = sharedCircuitTableSettings(context);
         // Validate both references before the first network call; absent or floating versions fail closed.
         String signingSource = value(context, PREFIX + "signing-source").orElse("SECRETS_MANAGER");
         String resume;
@@ -292,6 +293,7 @@ public final class AwsDurableDeploymentConfigSourceFactory implements ConfigSour
         var resolved = new java.util.HashMap<>(settings);
         resolved.putAll(commandSettings);
         resolved.putAll(querySettings);
+        resolved.putAll(sharedCircuitSettings);
         resolved.put("pipeline.orchestrator.resume-token-secret", resume);
         resolved.put("pipeline.orchestrator.worker.sqs.shared-secret", worker);
         return List.of(new PinnedSecrets(resolved));
@@ -309,7 +311,7 @@ public final class AwsDurableDeploymentConfigSourceFactory implements ConfigSour
             "shared-rest-coordination", "pinned-rest-worker",
             "http.enabled", "http.coordinator-function-family", "entry-id", "release-isolation-mode",
             "retained-validation", "binding-table", "action-function-family", "continuation-entry-id",
-            "command-effect-table", "query-capture-table", "signing-source", "resume-token-secret-arn",
+            "command-effect-table", "query-capture-table", "shared-circuit-table", "signing-source", "resume-token-secret-arn",
             "resume-token-secret-version", "resume-token-parameter-arn", "resume-token-parameter-version",
             "worker-secret-arn", "worker-secret-version", "worker-parameter-arn", "worker-parameter-version",
             "app-config-parameter-arn", "app-config-parameter-version",
@@ -355,6 +357,7 @@ public final class AwsDurableDeploymentConfigSourceFactory implements ConfigSour
         rejectDependencyBindings(context);
         var resolved = new java.util.HashMap<>(settings);
         resolved.putAll(coordinatorCommandEffectTableSettings(context));
+        resolved.putAll(sharedCircuitTableSettings(context));
         resolved.putAll(coordinatorForeignDispatchIntentTableSettings(context));
         if (value(context, PREFIX + "refreshable-rest-targets").isPresent()) {
             requireEqual(context, PREFIX + "refreshable-rest-targets", "true");
@@ -474,6 +477,31 @@ public final class AwsDurableDeploymentConfigSourceFactory implements ConfigSour
                 "Coordinator command-effect table conflicts with effective runtime configuration");
         }
         return Map.of(key, tableName);
+    }
+
+    private Map<String, String> sharedCircuitTableSettings(ConfigSourceContext context) {
+        var table = value(context, PREFIX + "shared-circuit-table").filter(v -> !v.isBlank());
+        if (table.isEmpty()) {
+            return Map.of();
+        }
+        String tableName = table.orElseThrow();
+        if (!tableName.matches("[A-Za-z0-9_.-]{3,255}")) {
+            throw new IllegalArgumentException("Invalid durable table binding: shared-circuit-table");
+        }
+        String key = "pipeline.resilience.shared.dynamo-table";
+        ConfigValue actual = context.getValue(key);
+        if (actual != null && actual.getConfigSourceOrdinal() >= PINNED_SOURCE_ORDINAL
+            && !tableName.equals(actual.getValue())) {
+            throw new IllegalArgumentException(
+                "Shared circuit table conflicts with effective runtime configuration");
+        }
+        var resolved = new java.util.HashMap<String, String>();
+        resolved.put(key, tableName);
+        String deferralKey = ORCHESTRATOR + "max-circuit-deferral";
+        if (value(context, deferralKey).filter(v -> !v.isBlank()).isEmpty()) {
+            resolved.put(deferralKey, "PT15M");
+        }
+        return Map.copyOf(resolved);
     }
 
     private Map<String, String> coordinatorForeignDispatchIntentTableSettings(ConfigSourceContext context) {

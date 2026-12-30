@@ -69,13 +69,12 @@ class SegmentCommitEffects {
   }
 
   Uni<Void> fail(ClaimedSegment segment, Throwable failure) {
+    return failPreClaim(segment.record(), segment.transitionKey(), failure);
+  }
+
+  Uni<Void> failPreClaim(ExecutionRecord<Object, Object> record, String transitionKey, Throwable failure) {
     return executionFailureHandler.handleExecutionFailure(
-        segment.record(),
-        segment.transitionKey(),
-        failure,
-        executionStateStore,
-        workDispatcher,
-        deadLetterPublisher);
+        record, transitionKey, failure, executionStateStore, workDispatcher, deadLetterPublisher);
   }
 
   private Uni<Void> commitCompleted(CompletedSegment completed) {

@@ -220,4 +220,30 @@ public interface PipelineControlPlane {
         ExecutionWorkItem workItem,
         PipelineTransitionWorker worker,
         AwaitItemContinuationHandler itemContinuationHandler);
+
+    /**
+     * Places or idempotently renews an explicit caller-initiated proactive maintenance hold
+     * ({@link org.pipelineframework.runtime.core.resilience.SharedCircuitStatus#HELD}) and returns
+     * the authoritative drain-barrier observation.
+     */
+    default Uni<MaintenanceHoldObservation> placeMaintenanceHold(MaintenanceHoldCommand command) {
+        return Uni.createFrom().failure(new UnsupportedOperationException(
+            "Pipeline control plane does not support proactive maintenance holds"));
+    }
+
+    /**
+     * Releases an active proactive maintenance hold idempotently and returns the current observation.
+     */
+    default Uni<MaintenanceHoldObservation> releaseMaintenanceHold(MaintenanceHoldReleaseCommand command) {
+        return Uni.createFrom().failure(new UnsupportedOperationException(
+            "Pipeline control plane does not support proactive maintenance holds"));
+    }
+
+    /**
+     * Observes the authoritative proactive maintenance hold state and in-flight execution drain barrier.
+     */
+    default Uni<MaintenanceHoldObservation> observeMaintenanceHold(MaintenanceHoldQuery query) {
+        return Uni.createFrom().failure(new UnsupportedOperationException(
+            "Pipeline control plane does not support proactive maintenance holds"));
+    }
 }
