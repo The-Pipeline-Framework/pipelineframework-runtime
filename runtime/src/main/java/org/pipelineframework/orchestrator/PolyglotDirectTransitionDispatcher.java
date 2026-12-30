@@ -69,7 +69,13 @@ public class PolyglotDirectTransitionDispatcher {
     static final String CONNECTOR_COMMAND_PATH_PREFIX = "/tpf/connector/command/";
     static final String CONNECTOR_OPERATION_HEADER = "X-TPF-Connector-Operation";
     static final String IDEMPOTENCY_KEY_HEADER = "X-TPF-Idempotency-Key";
+    static final int DEFAULT_PAYLOAD_CAP_BYTES = 65_536;
+    static final int MAX_STREAM_ITEMS = 1_000;
     private static final String CONNECTOR_PROTOCOL = "polyglot-connector";
+    private static final java.util.regex.Pattern SAFE_OPERATION_PATTERN =
+        java.util.regex.Pattern.compile("^[A-Za-z0-9._-]{1,128}$");
+
+    private volatile HttpClient sharedHttpClient;
 
     @Inject
     Instance<ForeignDispatchIntentStore> intentStores;
@@ -90,6 +96,12 @@ public class PolyglotDirectTransitionDispatcher {
     Instance<CommandStepSupport> commandStepSupports;
 
     @Inject
+    Instance<CoordinatorStepUsageRecorder> stepUsageRecorders;
+
+    @Inject
+    Instance<PipelineOrchestratorBudgetsConfig> budgetsConfigs;
+
+    @Inject
     ControlPlaneSecretResolver secretResolver;
 
     @Inject
@@ -102,6 +114,7 @@ public class PolyglotDirectTransitionDispatcher {
     private final int explicitMaxResponseBytes;
     private final QueryStepSupport explicitQueryStepSupport;
     private final CommandStepSupport explicitCommandStepSupport;
+    private final CoordinatorStepUsageRecorder explicitStepUsageRecorder;
 
     public PolyglotDirectTransitionDispatcher() {
         this.explicitIntentStore = null;
@@ -111,6 +124,7 @@ public class PolyglotDirectTransitionDispatcher {
         this.explicitMaxResponseBytes = 0;
         this.explicitQueryStepSupport = null;
         this.explicitCommandStepSupport = null;
+        this.explicitStepUsageRecorder = null;
     }
 
     public PolyglotDirectTransitionDispatcher(
@@ -120,7 +134,7 @@ public class PolyglotDirectTransitionDispatcher {
         Duration requestTimeout,
         int maxResponseBytes
     ) {
-        this(intentStore, requestSigner, allowLoopbackHttp, requestTimeout, maxResponseBytes, null, null);
+        this(intentStore, requestSigner, allowLoopbackHttp, requestTimeout, maxResponseBytes, null, null, null);
     }
 
     public PolyglotDirectTransitionDispatcher(
@@ -132,6 +146,20 @@ public class PolyglotDirectTransitionDispatcher {
         QueryStepSupport queryStepSupport,
         CommandStepSupport commandStepSupport
     ) {
+        this(intentStore, requestSigner, allowLoopbackHttp, requestTimeout, maxResponseBytes,
+            queryStepSupport, commandStepSupport, null);
+    }
+
+    public PolyglotDirectTransitionDispatcher(
+        ForeignDispatchIntentStore intentStore,
+        WorkerRestRequestSigner requestSigner,
+        boolean allowLoopbackHttp,
+        Duration requestTimeout,
+        int maxResponseBytes,
+        QueryStepSupport queryStepSupport,
+        CommandStepSupport commandStepSupport,
+        CoordinatorStepUsageRecorder stepUsageRecorder
+    ) {
         this.explicitIntentStore = Objects.requireNonNull(intentStore, "intentStore");
         this.explicitRequestSigner = requestSigner;
         this.explicitAllowLoopbackHttp = allowLoopbackHttp;
@@ -139,6 +167,7 @@ public class PolyglotDirectTransitionDispatcher {
         this.explicitMaxResponseBytes = maxResponseBytes;
         this.explicitQueryStepSupport = queryStepSupport;
         this.explicitCommandStepSupport = commandStepSupport;
+        this.explicitStepUsageRecorder = stepUsageRecorder;
     }
 
     public Uni<TransitionResultEnvelope> executeTransition(
@@ -224,196 +253,265 @@ public class PolyglotDirectTransitionDispatcher {
         String catalogFingerprint = contract.canonicalCatalogFingerprint();
         ForeignDispatchIntentStore intentStore = resolveIntentStore();
         WorkerRestRequestSigner signer = resolveRequestSigner();
+        CoordinatorStepUsageRecorder usageRecorder = resolveStepUsageRecorder();
         boolean allowLoopback = allowLoopbackHttp();
-        Duration timeout = requestTimeout();
-        int maxResponseBytes = maxResponseBytes();
+        Duration regionalTimeout = requestTimeout();
+        int configuredFallbackCap = resolveFallbackPayloadCapBytes();
 
-        TransitionDispatchScope dispatchScope = new TransitionDispatchScope(
-            command.tenantId(),
-            command.executionId(),
-            command.executionVersion(),
-            command.attempt(),
-            command.transitionKey());
+        Uni<Duration> timeoutUni = usageRecorder != null
+            ? usageRecorder.effectiveMaxStepTimeoutAsync(command.tenantId(), regionalTimeout)
+            : Uni.createFrom().item(regionalTimeout);
+        Uni<Integer> payloadCapUni = usageRecorder != null
+            ? usageRecorder.effectiveMaxTransitionPayloadBytesAsync(command.tenantId())
+            : Uni.createFrom().item(configuredFallbackCap);
 
-        List<PipelineBundleStepDescriptor> slice = allSteps.subList(startIndex, stopExclusive);
-        if (slice.isEmpty()) {
-            return Uni.createFrom().item(TransitionResultEnvelope.completedTerminalInputPassthrough());
-        }
+        return Uni.combine().all().unis(timeoutUni, payloadCapUni).asTuple().chain(limits -> {
+            Duration timeout = limits.getItem1();
+            int rawCap = limits.getItem2();
+            int payloadCapBytes = rawCap > 0 ? Math.min(rawCap, maxResponseBytes()) : Math.min(DEFAULT_PAYLOAD_CAP_BYTES, maxResponseBytes());
 
-        PipelineBundleStepDescriptor firstStep = slice.getFirst();
-        String firstInputType = firstStep.inputTypeId();
-        String firstInputFp = requireFingerprint(definitionFingerprints, firstInputType, firstStep.authoredName());
-        byte[] inputBytes = command.payload().getBytes(StandardCharsets.UTF_8);
-        TypedDurablePayload initialPayload = new TypedDurablePayload(
-            firstInputType,
-            firstInputFp,
-            catalogFingerprint,
-            JsonDurablePayloadCodec.ENCODING,
-            JsonDurablePayloadCodec.ENCODING_VERSION,
-            inputBytes);
+            TransitionDispatchScope dispatchScope = new TransitionDispatchScope(
+                command.tenantId(),
+                command.executionId(),
+                command.executionVersion(),
+                command.attempt(),
+                command.transitionKey());
 
-        return Uni.createFrom().deferred(() -> {
-            Optional<TransitionDispatchScope> previousScope = TransitionDispatchScopeHolder.get();
-            TransitionDispatchScopeHolder.set(dispatchScope);
-            if (onWorkerDispatchStart != null) {
-                onWorkerDispatchStart.run();
+            List<PipelineBundleStepDescriptor> slice = allSteps.subList(startIndex, stopExclusive);
+            if (slice.isEmpty()) {
+                return Uni.createFrom().item(TransitionResultEnvelope.completedTerminalInputPassthrough());
             }
-            Uni<List<TypedDurablePayload>> chain = Uni.createFrom().item(List.of(initialPayload));
-            for (PipelineBundleStepDescriptor step : slice) {
-                String stepId = toKebabCase(step.authoredName());
-                String kind = step.kind() == null ? "internal" : step.kind().trim().toLowerCase(Locale.ROOT);
-                String cardinality = normalizeCardinality(step.cardinality());
-                String inType = step.inputTypeId();
-                String outType = step.outputTypeId();
-                String inFp = requireFingerprint(definitionFingerprints, inType, stepId);
-                String outFp = requireFingerprint(definitionFingerprints, outType, stepId);
 
-                if ("expression".equals(kind)) {
-                    if (step.inlineExpression() == null || step.inlineExpression().isEmpty()) {
-                        return Uni.createFrom().failure(new IllegalStateException(
-                            "Polyglot expression step '" + step.authoredName() + "' is missing inlineExpression"));
+            PipelineBundleStepDescriptor firstStep = slice.getFirst();
+            String firstInputType = firstStep.inputTypeId();
+            String firstInputFp = requireFingerprint(definitionFingerprints, firstInputType, firstStep.authoredName());
+            byte[] inputBytes = command.payload().getBytes(StandardCharsets.UTF_8);
+            if (inputBytes.length > payloadCapBytes) {
+                return Uni.createFrom().failure(CanonicalFunctionHostSupport.nonRetryable(
+                    "Polyglot input payload (" + inputBytes.length + " bytes) exceeds limit of "
+                        + payloadCapBytes + " bytes",
+                    startIndex, Optional.ofNullable(firstStep.authoredName())));
+            }
+            TypedDurablePayload initialPayload = new TypedDurablePayload(
+                firstInputType,
+                firstInputFp,
+                catalogFingerprint,
+                JsonDurablePayloadCodec.ENCODING,
+                JsonDurablePayloadCodec.ENCODING_VERSION,
+                inputBytes);
+
+            java.util.concurrent.atomic.AtomicBoolean dispatchStarted = new java.util.concurrent.atomic.AtomicBoolean();
+            java.util.concurrent.atomic.AtomicLong workerStartNanos = new java.util.concurrent.atomic.AtomicLong();
+            Runnable markDispatchStart = () -> {
+                if (dispatchStarted.compareAndSet(false, true)) {
+                    workerStartNanos.set(System.nanoTime());
+                    if (onWorkerDispatchStart != null) {
+                        onWorkerDispatchStart.run();
                     }
-                    InlineStepContract exprContract = PureExprCanonicalizer.fromStepMap(step.inlineExpression());
-                    CanonicalInlineExpressionStep exprStep = new CanonicalInlineExpressionStep(
-                        new CanonicalInlineExpressionStep.Spec(
-                            stepId, step.index(), exprContract, inFp, outFp, catalogFingerprint, catalogue));
-                    chain = chain.chain(items -> mapAll(items, exprStep::applyOneToOne));
-                } else if ("internal".equals(kind)) {
-                    switch (cardinality) {
-                        case "ONE_TO_ONE" -> {
-                            CanonicalFunctionHostStep fnStep = new CanonicalFunctionHostStep(
-                                new CanonicalFunctionHostStep.Spec(
-                                    stepId, step.index(), inType, inFp, outType, outFp,
-                                    catalogFingerprint, catalogue, endpoint, sharedSecret,
-                                    timeout, Optional.of("cmd-" + stepId), intentStore, maxResponseBytes),
-                                allowLoopback,
-                                signer);
-                            chain = chain.chain(items -> mapAll(items, fnStep::applyOneToOne));
-                        }
-                        case "ONE_TO_MANY" -> {
-                            CanonicalFunctionHostOneToManyStep streamStep = new CanonicalFunctionHostOneToManyStep(
-                                new CanonicalFunctionHostOneToManyStep.Spec(
-                                    stepId, step.index(), inType, inFp, outType, outFp,
-                                    catalogFingerprint, catalogue, endpoint, sharedSecret,
-                                    timeout, timeout, Optional.of("cmd-" + stepId), intentStore, maxResponseBytes),
-                                allowLoopback,
-                                signer);
-                            chain = chain.chain(items -> flatMapAll(items, streamStep::applyOneToMany));
-                        }
-                        case "MANY_TO_ONE" -> {
-                            CanonicalFunctionHostManyToOneStep reduceStep = new CanonicalFunctionHostManyToOneStep(
-                                new CanonicalFunctionHostManyToOneStep.Spec(
-                                    stepId, step.index(), inType, inFp, outType, outFp,
-                                    catalogFingerprint, catalogue, endpoint, sharedSecret,
-                                    timeout, Optional.of("cmd-" + stepId), intentStore, maxResponseBytes),
-                                allowLoopback,
-                                signer);
-                            chain = chain.chain(items -> reduceStep.applyReduce(Multi.createFrom().iterable(items))
-                                .map(List::of));
-                        }
-                        case "MANY_TO_MANY" -> {
-                            return Uni.createFrom().failure(new IllegalArgumentException(
-                                "MANY_TO_MANY streaming is not supported on tpf-polyglot-host-v1 (step '"
-                                    + step.authoredName() + "')"));
-                        }
-                        default -> {
-                            return Uni.createFrom().failure(new IllegalArgumentException(
-                                "Unsupported cardinality '" + step.cardinality() + "' for step '" + step.authoredName() + "'"));
-                        }
+                }
+            };
+
+            return Uni.createFrom().<TransitionResultEnvelope>deferred(() -> {
+                Optional<TransitionDispatchScope> previousScope = TransitionDispatchScopeHolder.get();
+                TransitionDispatchScopeHolder.set(dispatchScope);
+                Uni<List<TypedDurablePayload>> chain = Uni.createFrom().item(List.of(initialPayload));
+                for (PipelineBundleStepDescriptor step : slice) {
+                    if (step.parallel() != null && !step.parallel().isEmpty()) {
+                        return Uni.createFrom().failure(new UnsupportedOperationException(
+                            "Parallel execution arms are not yet supported on tpf-polyglot-host-v1 (step '"
+                                + step.authoredName() + "')"));
                     }
-                } else if ("query".equals(kind) || "command".equals(kind)) {
-                    ConnectorStepMetadata connMeta;
-                    try {
-                        connMeta = ConnectorStepMetadata.fromStep(step);
-                    } catch (RuntimeException invalid) {
-                        return Uni.createFrom().failure(invalid);
+                    if (step.deferredCompletion() != null && !step.deferredCompletion().isEmpty()) {
+                        return Uni.createFrom().failure(new UnsupportedOperationException(
+                            "Deferred Await completion steps are not yet supported on tpf-polyglot-host-v1 (step '"
+                                + step.authoredName() + "')"));
                     }
-                    if (POLYGLOT_CONNECTOR_PROVIDER.equals(connMeta.provider())) {
-                        if (connectorEndpoint.isEmpty() || connectorSharedSecret.isEmpty()
-                            || connectorSharedSecret.get().isBlank()) {
+                    String stepId = toKebabCase(step.authoredName());
+                    String kind = step.kind() == null ? "internal" : step.kind().trim().toLowerCase(Locale.ROOT);
+                    String cardinality = normalizeCardinality(step.cardinality());
+                    String inType = step.inputTypeId();
+                    String outType = step.outputTypeId();
+                    String inFp = requireFingerprint(definitionFingerprints, inType, stepId);
+                    String outFp = requireFingerprint(definitionFingerprints, outType, stepId);
+
+                    if ("expression".equals(kind)) {
+                        if (step.inlineExpression() == null || step.inlineExpression().isEmpty()) {
                             return Uni.createFrom().failure(new IllegalStateException(
-                                "Tier-2 polyglot.connector step '" + step.authoredName()
-                                    + "' requires connector-endpoint and connector-shared-secret-ref"));
+                                "Polyglot expression step '" + step.authoredName() + "' is missing inlineExpression"));
                         }
-                        URI connBaseUri = connectorEndpoint.get();
-                        RegisteredRestWorkerTargets.normalizeOrigin(connBaseUri.toString(), allowLoopback);
-                        String connSecret = connectorSharedSecret.get();
-                        if ("query".equals(kind)) {
+                        InlineStepContract exprContract = PureExprCanonicalizer.fromStepMap(step.inlineExpression());
+                        CanonicalInlineExpressionStep exprStep = new CanonicalInlineExpressionStep(
+                            new CanonicalInlineExpressionStep.Spec(
+                                stepId, step.index(), exprContract, inFp, outFp, catalogFingerprint, catalogue));
+                        chain = chain.chain(items -> mapAll(items, exprStep::applyOneToOne));
+                    } else if ("internal".equals(kind)) {
+                        switch (cardinality) {
+                            case "ONE_TO_ONE" -> {
+                                CanonicalFunctionHostStep fnStep = new CanonicalFunctionHostStep(
+                                    new CanonicalFunctionHostStep.Spec(
+                                        stepId, step.index(), inType, inFp, outType, outFp,
+                                        catalogFingerprint, catalogue, endpoint, sharedSecret,
+                                        timeout, Optional.of("cmd-" + stepId), intentStore, payloadCapBytes),
+                                    allowLoopback,
+                                    signer);
+                                chain = chain.chain(items -> mapAll(items, item -> {
+                                    markDispatchStart.run();
+                                    return fnStep.applyOneToOne(item);
+                                }));
+                            }
+                            case "ONE_TO_MANY" -> {
+                                CanonicalFunctionHostOneToManyStep streamStep = new CanonicalFunctionHostOneToManyStep(
+                                    new CanonicalFunctionHostOneToManyStep.Spec(
+                                        stepId, step.index(), inType, inFp, outType, outFp,
+                                        catalogFingerprint, catalogue, endpoint, sharedSecret,
+                                        timeout, timeout, Optional.of("cmd-" + stepId), intentStore, payloadCapBytes),
+                                    allowLoopback,
+                                    signer);
+                                chain = chain.chain(items -> flatMapAllBounded(items, item -> {
+                                    markDispatchStart.run();
+                                    return streamStep.applyOneToMany(item);
+                                }, MAX_STREAM_ITEMS, payloadCapBytes, stepId, step.index()));
+                            }
+                            case "MANY_TO_ONE" -> {
+                                CanonicalFunctionHostManyToOneStep reduceStep = new CanonicalFunctionHostManyToOneStep(
+                                    new CanonicalFunctionHostManyToOneStep.Spec(
+                                        stepId, step.index(), inType, inFp, outType, outFp,
+                                        catalogFingerprint, catalogue, endpoint, sharedSecret,
+                                        timeout, Optional.of("cmd-" + stepId), intentStore, payloadCapBytes),
+                                    allowLoopback,
+                                    signer);
+                                chain = chain.chain(items -> {
+                                    markDispatchStart.run();
+                                    return reduceStep.applyReduce(Multi.createFrom().iterable(items)).map(List::of);
+                                });
+                            }
+                            case "MANY_TO_MANY" -> {
+                                return Uni.createFrom().failure(new IllegalArgumentException(
+                                    "MANY_TO_MANY streaming is not supported on tpf-polyglot-host-v1 (step '"
+                                        + step.authoredName() + "')"));
+                            }
+                            default -> {
+                                return Uni.createFrom().failure(new IllegalArgumentException(
+                                    "Unsupported cardinality '" + step.cardinality() + "' for step '" + step.authoredName() + "'"));
+                            }
+                        }
+                    } else if ("query".equals(kind) || "command".equals(kind)) {
+                        ConnectorStepMetadata connMeta;
+                        try {
+                            connMeta = ConnectorStepMetadata.fromStep(step);
+                        } catch (RuntimeException invalid) {
+                            return Uni.createFrom().failure(invalid);
+                        }
+                        if (POLYGLOT_CONNECTOR_PROVIDER.equals(connMeta.provider())) {
+                            if (connectorEndpoint.isEmpty() || connectorSharedSecret.isEmpty()
+                                || connectorSharedSecret.get().isBlank()) {
+                                return Uni.createFrom().failure(new IllegalStateException(
+                                    "Tier-2 polyglot.connector step '" + step.authoredName()
+                                        + "' requires connector-endpoint and connector-shared-secret-ref"));
+                            }
+                            URI connBaseUri = connectorEndpoint.get();
+                            RegisteredRestWorkerTargets.normalizeOrigin(connBaseUri.toString(), allowLoopback);
+                            String connSecret = connectorSharedSecret.get();
+                            if ("query".equals(kind)) {
+                                if (!"ONE_TO_ONE".equals(cardinality)) {
+                                    return Uni.createFrom().failure(new IllegalArgumentException(
+                                        "Tier-2 polyglot.connector query step '" + step.authoredName()
+                                            + "' supports ONE_TO_ONE cardinality only"));
+                                }
+                                chain = chain.chain(items -> mapAll(items, input -> invokeTier2Query(
+                                    stepId, step.index(), connMeta, inType, inFp, outType, outFp,
+                                    catalogFingerprint, catalogue, connBaseUri, connSecret,
+                                    signer, timeout, payloadCapBytes, input, markDispatchStart)));
+                            } else {
+                                if (!"ONE_TO_ONE".equals(cardinality)) {
+                                    return Uni.createFrom().failure(new IllegalArgumentException(
+                                        "Tier-2 polyglot.connector command step '" + step.authoredName()
+                                            + "' supports ONE_TO_ONE cardinality only"));
+                                }
+                                chain = chain.chain(items -> mapAll(items, input -> invokeTier2Command(
+                                    command, stepId, step.index(), connMeta, inType, inFp, outType, outFp,
+                                    catalogFingerprint, catalogue, connBaseUri, connSecret,
+                                    intentStore, signer, timeout, payloadCapBytes, input, markDispatchStart)));
+                            }
+                        } else if ("query".equals(kind)) {
+                            QueryStepSupport querySupport = resolveQueryStepSupport();
+                            if (querySupport == null) {
+                                return Uni.createFrom().failure(new IllegalStateException(
+                                    "QueryStepSupport is required for Tier-1 connector query step '"
+                                        + step.authoredName() + "' (provider=" + connMeta.provider() + ")"));
+                            }
+                            if ("ONE_TO_ONE".equals(cardinality)) {
+                                chain = chain.chain(items -> mapAll(items, input -> {
+                                    markDispatchStart.run();
+                                    return invokeTier1QueryOneToOne(
+                                        querySupport, command, stepId, step.index(), connMeta,
+                                        inType, inFp, outType, outFp, catalogFingerprint, catalogue, input);
+                                }));
+                            } else if ("ONE_TO_MANY".equals(cardinality)) {
+                                chain = chain.chain(items -> flatMapAllBounded(items, input -> {
+                                    markDispatchStart.run();
+                                    return invokeTier1QueryOneToMany(
+                                        querySupport, command, stepId, step.index(), connMeta,
+                                        inType, inFp, outType, outFp, catalogFingerprint, catalogue, input);
+                                }, MAX_STREAM_ITEMS, payloadCapBytes, stepId, step.index()));
+                            } else {
+                                return Uni.createFrom().failure(new IllegalArgumentException(
+                                    "Unsupported query cardinality '" + step.cardinality() + "' for step '" + step.authoredName() + "'"));
+                            }
+                        } else {
+                            CommandStepSupport commandSupport = resolveCommandStepSupport();
+                            if (commandSupport == null) {
+                                return Uni.createFrom().failure(new IllegalStateException(
+                                    "CommandStepSupport is required for Tier-1 connector command step '"
+                                        + step.authoredName() + "' (provider=" + connMeta.provider() + ")"));
+                            }
                             if (!"ONE_TO_ONE".equals(cardinality)) {
                                 return Uni.createFrom().failure(new IllegalArgumentException(
-                                    "Tier-2 polyglot.connector query step '" + step.authoredName()
+                                    "Tier-1 connector command step '" + step.authoredName()
                                         + "' supports ONE_TO_ONE cardinality only"));
                             }
-                            chain = chain.chain(items -> mapAll(items, input -> invokeTier2Query(
-                                stepId, step.index(), connMeta, inType, inFp, outType, outFp,
-                                catalogFingerprint, catalogue, connBaseUri, connSecret,
-                                signer, timeout, maxResponseBytes, input)));
-                        } else {
-                            if (!"ONE_TO_ONE".equals(cardinality)) {
-                                return Uni.createFrom().failure(new IllegalArgumentException(
-                                    "Tier-2 polyglot.connector command step '" + step.authoredName()
-                                        + "' supports ONE_TO_ONE cardinality only"));
-                            }
-                            chain = chain.chain(items -> mapAll(items, input -> invokeTier2Command(
-                                command, stepId, step.index(), connMeta, inType, inFp, outType, outFp,
-                                catalogFingerprint, catalogue, connBaseUri, connSecret,
-                                intentStore, signer, timeout, maxResponseBytes, input)));
-                        }
-                    } else if ("query".equals(kind)) {
-                        QueryStepSupport querySupport = resolveQueryStepSupport();
-                        if (querySupport == null) {
-                            return Uni.createFrom().failure(new IllegalStateException(
-                                "QueryStepSupport is required for Tier-1 connector query step '"
-                                    + step.authoredName() + "' (provider=" + connMeta.provider() + ")"));
-                        }
-                        if ("ONE_TO_ONE".equals(cardinality)) {
-                            chain = chain.chain(items -> mapAll(items, input -> invokeTier1QueryOneToOne(
-                                querySupport, command, stepId, step.index(), connMeta,
-                                inType, inFp, outType, outFp, catalogFingerprint, catalogue, input)));
-                        } else if ("ONE_TO_MANY".equals(cardinality)) {
-                            chain = chain.chain(items -> flatMapAll(items, input -> invokeTier1QueryOneToMany(
-                                querySupport, command, stepId, step.index(), connMeta,
-                                inType, inFp, outType, outFp, catalogFingerprint, catalogue, input)));
-                        } else {
-                            return Uni.createFrom().failure(new IllegalArgumentException(
-                                "Unsupported query cardinality '" + step.cardinality() + "' for step '" + step.authoredName() + "'"));
+                            chain = chain.chain(items -> mapAll(items, input -> {
+                                markDispatchStart.run();
+                                return invokeTier1Command(
+                                    commandSupport, command, stepId, step.index(), connMeta,
+                                    inType, inFp, outType, outFp, catalogFingerprint, catalogue, input);
+                            }));
                         }
                     } else {
-                        CommandStepSupport commandSupport = resolveCommandStepSupport();
-                        if (commandSupport == null) {
-                            return Uni.createFrom().failure(new IllegalStateException(
-                                "CommandStepSupport is required for Tier-1 connector command step '"
-                                    + step.authoredName() + "' (provider=" + connMeta.provider() + ")"));
-                        }
-                        if (!"ONE_TO_ONE".equals(cardinality)) {
-                            return Uni.createFrom().failure(new IllegalArgumentException(
-                                "Tier-1 connector command step '" + step.authoredName()
-                                    + "' supports ONE_TO_ONE cardinality only"));
-                        }
-                        chain = chain.chain(items -> mapAll(items, input -> invokeTier1Command(
-                            commandSupport, command, stepId, step.index(), connMeta,
-                            inType, inFp, outType, outFp, catalogFingerprint, catalogue, input)));
+                        return Uni.createFrom().failure(new IllegalStateException(
+                            "Unsupported step kind '" + kind + "' on tpf-polyglot-host-v1 (step '" + step.authoredName() + "')"));
                     }
-                } else {
-                    return Uni.createFrom().failure(new IllegalStateException(
-                        "Unsupported step kind '" + kind + "' on tpf-polyglot-host-v1 (step '" + step.authoredName() + "')"));
                 }
-            }
 
-            return chain.map(outputs -> {
-                List<SerializedTransitionPayload> encoded = outputs.stream()
-                    .map(out -> new SerializedTransitionPayload(
-                        out.canonicalTypeId(),
-                        JsonDurablePayloadCodec.ENCODING,
-                        new String(out.payload(), StandardCharsets.UTF_8)))
-                    .toList();
-                return new TransitionResultEnvelope(
-                    TransitionWorkerOutcome.COMPLETED,
-                    encoded,
-                    null,
-                    null);
-            }).onTermination().invoke(() -> previousScope.ifPresentOrElse(
-                TransitionDispatchScopeHolder::set, TransitionDispatchScopeHolder::clear));
+                return chain.chain(outputs -> {
+                    long responseBytes = 0L;
+                    List<SerializedTransitionPayload> encoded = new ArrayList<>(outputs.size());
+                    for (TypedDurablePayload out : outputs) {
+                        responseBytes += out.payload().length;
+                        if (responseBytes > payloadCapBytes) {
+                            return Uni.createFrom().<TransitionResultEnvelope>failure(CanonicalFunctionHostSupport.nonRetryable(
+                                "Polyglot output payload (" + responseBytes + " bytes) exceeds limit of "
+                                    + payloadCapBytes + " bytes",
+                                startIndex, Optional.ofNullable(firstStep.authoredName())));
+                        }
+                        encoded.add(new SerializedTransitionPayload(
+                            out.canonicalTypeId(),
+                            JsonDurablePayloadCodec.ENCODING,
+                            new String(out.payload(), StandardCharsets.UTF_8)));
+                    }
+                    TransitionResultEnvelope env = new TransitionResultEnvelope(
+                        TransitionWorkerOutcome.COMPLETED, encoded, null, null);
+                    return recordUsageIfWired(usageRecorder, command, firstStep.authoredName(),
+                        workerStartNanos.get(), timeout, inputBytes.length, responseBytes,
+                        StepUsageStatus.COMPLETED, outputs.size()).replaceWith(env);
+                }).onFailure().call(failure -> recordUsageIfWired(
+                    usageRecorder, command, firstStep.authoredName(),
+                    workerStartNanos.get(), timeout, inputBytes.length, 0L,
+                    StepUsageStatus.FAILED, 0L)
+                    .onFailure().recoverWithNull())
+                .onTermination().invoke(() -> previousScope.ifPresentOrElse(
+                    TransitionDispatchScopeHolder::set, TransitionDispatchScopeHolder::clear));
+            });
         });
     }
 
@@ -432,7 +530,8 @@ public class PolyglotDirectTransitionDispatcher {
         WorkerRestRequestSigner signer,
         Duration timeout,
         int maxResponseBytes,
-        TypedDurablePayload input
+        TypedDurablePayload input,
+        Runnable onDispatchIoStart
     ) {
         CanonicalFunctionHostSupport.CapturedContext captured = CanonicalFunctionHostSupport.CapturedContext.capture();
         return Uni.createFrom().emitter(emitter ->
@@ -454,7 +553,8 @@ public class PolyglotDirectTransitionDispatcher {
                     long deadlineMs = timeout.toMillis();
 
                     HttpResponse<byte[]> response;
-                    try (HttpClient client = CanonicalFunctionHostSupport.newHttpClient(timeout)) {
+                    HttpClient client = httpClient(timeout);
+                    try {
                         HttpRequest.Builder builder = HttpRequest.newBuilder(targetUri)
                             .timeout(timeout)
                             .header("Content-Type", "application/json")
@@ -464,6 +564,9 @@ public class PolyglotDirectTransitionDispatcher {
                         signConnectorHeaders(builder, connectorSecret, path, bodyBytes, Optional.empty());
                         if (signer != null) {
                             signer.sign(builder, bodyBytes);
+                        }
+                        if (onDispatchIoStart != null) {
+                            onDispatchIoStart.run();
                         }
                         response = client.send(
                             builder.build(),
@@ -540,7 +643,8 @@ public class PolyglotDirectTransitionDispatcher {
         WorkerRestRequestSigner signer,
         Duration timeout,
         int maxResponseBytes,
-        TypedDurablePayload input
+        TypedDurablePayload input,
+        Runnable onDispatchIoStart
     ) {
         CanonicalFunctionHostSupport.CapturedContext captured = CanonicalFunctionHostSupport.CapturedContext.capture();
         return Uni.createFrom().emitter(emitter ->
@@ -574,17 +678,29 @@ public class PolyglotDirectTransitionDispatcher {
                         intentStore, captured.dispatchScope(), stepIndex, stepId,
                         targetUri, bodyBytes, CONNECTOR_PROTOCOL, startedNanos, deadlineMs);
 
-                    HttpResponse<byte[]> response;
-                    try (HttpClient client = CanonicalFunctionHostSupport.newHttpClient(timeout)) {
-                        HttpRequest.Builder builder = HttpRequest.newBuilder(targetUri)
-                            .timeout(timeout)
-                            .header("Content-Type", "application/json")
-                            .header("Accept", "application/json")
-                            .header(CONNECTOR_OPERATION_HEADER, connMeta.operation())
-                            .POST(HttpRequest.BodyPublishers.ofByteArray(bodyBytes));
+                    HttpRequest.Builder builder = HttpRequest.newBuilder(targetUri)
+                        .timeout(timeout)
+                        .header("Content-Type", "application/json")
+                        .header("Accept", "application/json")
+                        .header(CONNECTOR_OPERATION_HEADER, connMeta.operation())
+                        .POST(HttpRequest.BodyPublishers.ofByteArray(bodyBytes));
+                    try {
                         signConnectorHeaders(builder, connectorSecret, path, bodyBytes, Optional.of(idempotencyKey));
                         if (signer != null) {
                             signer.sign(builder, bodyBytes);
+                        }
+                    } catch (RuntimeException signingFailure) {
+                        CanonicalFunctionHostSupport.settleDispatchIntent(
+                            intentStore, reservedIntent,
+                            ForeignDispatchIntentStore.SettlementStatus.VALIDATED_TERMINAL);
+                        throw signingFailure;
+                    }
+
+                    HttpResponse<byte[]> response;
+                    HttpClient client = httpClient(timeout);
+                    try {
+                        if (onDispatchIoStart != null) {
+                            onDispatchIoStart.run();
                         }
                         response = client.send(
                             builder.build(),
@@ -918,18 +1034,93 @@ public class PolyglotDirectTransitionDispatcher {
         return acc;
     }
 
-    private static Uni<List<TypedDurablePayload>> flatMapAll(
+    private static Uni<List<TypedDurablePayload>> flatMapAllBounded(
         List<TypedDurablePayload> items,
-        java.util.function.Function<TypedDurablePayload, Multi<TypedDurablePayload>> fn
+        java.util.function.Function<TypedDurablePayload, Multi<TypedDurablePayload>> fn,
+        int maxItems,
+        int maxCumulativeBytes,
+        String stepId,
+        int stepIndex
     ) {
+        java.util.concurrent.atomic.AtomicInteger totalItems = new java.util.concurrent.atomic.AtomicInteger();
+        java.util.concurrent.atomic.AtomicLong totalBytes = new java.util.concurrent.atomic.AtomicLong();
         Uni<List<TypedDurablePayload>> acc = Uni.createFrom().item(new ArrayList<>());
         for (TypedDurablePayload item : items) {
-            acc = acc.chain(list -> fn.apply(item).collect().asList().map(batch -> {
-                list.addAll(batch);
-                return list;
-            }));
+            acc = acc.chain(list -> fn.apply(item)
+                .collect().in(() -> list, (target, emitted) -> {
+                    if (totalItems.incrementAndGet() > maxItems) {
+                        throw CanonicalFunctionHostSupport.nonRetryable(
+                            "Stream step '" + stepId + "' exceeded maximum of " + maxItems + " items",
+                            stepIndex, Optional.of(stepId));
+                    }
+                    long bytes = totalBytes.addAndGet(emitted.payload().length);
+                    if (bytes > maxCumulativeBytes) {
+                        throw CanonicalFunctionHostSupport.nonRetryable(
+                            "Stream step '" + stepId + "' exceeded cumulative payload cap of "
+                                + maxCumulativeBytes + " bytes",
+                            stepIndex, Optional.of(stepId));
+                    }
+                    target.add(emitted);
+                }));
         }
         return acc;
+    }
+
+    private static Uni<Void> recordUsageIfWired(
+        CoordinatorStepUsageRecorder recorder,
+        TransitionCommandEnvelope command,
+        String stepId,
+        long workerStartNanos,
+        Duration effectiveTimeout,
+        long requestPayloadBytes,
+        long responsePayloadBytes,
+        StepUsageStatus status,
+        long finishedItemDelta
+    ) {
+        if (recorder == null) {
+            return Uni.createFrom().voidItem();
+        }
+        long wallMs = workerStartNanos > 0L
+            ? CoordinatorStepUsageRecorder.elapsedWallMs(workerStartNanos, System.nanoTime(), Optional.ofNullable(effectiveTimeout))
+            : 0L;
+        var input = new CoordinatorStepUsageRecorder.StepObservationInput(
+            command.tenantId(),
+            command.pipelineId(),
+            command.contractVersion(),
+            command.releaseVersion(),
+            command.executionId(),
+            command.currentStepIndex(),
+            Optional.ofNullable(stepId),
+            command.attempt(),
+            command.transitionKey(),
+            "polyglot-transition",
+            1,
+            wallMs,
+            java.util.OptionalInt.empty(),
+            requestPayloadBytes,
+            responsePayloadBytes,
+            status,
+            finishedItemDelta,
+            0L);
+        return recorder.recordStep(input).replaceWithVoid();
+    }
+
+    private CoordinatorStepUsageRecorder resolveStepUsageRecorder() {
+        if (explicitStepUsageRecorder != null) {
+            return explicitStepUsageRecorder;
+        }
+        if (stepUsageRecorders != null && stepUsageRecorders.isResolvable()) {
+            return stepUsageRecorders.get();
+        }
+        return null;
+    }
+
+    private int resolveFallbackPayloadCapBytes() {
+        if (budgetsConfigs != null && budgetsConfigs.isResolvable()) {
+            int configured = budgetsConfigs.get().maxTransitionPayloadBytes();
+            return configured > 0 ? configured : DEFAULT_PAYLOAD_CAP_BYTES;
+        }
+        return DEFAULT_PAYLOAD_CAP_BYTES;
     }
 
     private ForeignDispatchIntentStore resolveIntentStore() {
@@ -1020,6 +1211,19 @@ public class PolyglotDirectTransitionDispatcher {
         return CanonicalFunctionHostSupport.DEFAULT_MAX_RESPONSE_BYTES;
     }
 
+    private HttpClient httpClient(Duration connectTimeout) {
+        HttpClient existing = sharedHttpClient;
+        if (existing != null) {
+            return existing;
+        }
+        synchronized (this) {
+            if (sharedHttpClient == null) {
+                sharedHttpClient = CanonicalFunctionHostSupport.newHttpClient(connectTimeout);
+            }
+            return sharedHttpClient;
+        }
+    }
+
     private record ConnectorStepMetadata(
         String bindingName,
         String operation,
@@ -1036,6 +1240,10 @@ public class PolyglotDirectTransitionDispatcher {
             }
             String bindingName = requireText(map.get("bindingName"), "connector.bindingName", step.authoredName());
             String operation = requireText(map.get("operation"), "connector.operation", step.authoredName());
+            if (!SAFE_OPERATION_PATTERN.matcher(operation).matches() || operation.contains("..")) {
+                throw new IllegalStateException(
+                    "Step '" + step.authoredName() + "' has unsafe connector.operation '" + operation + "'");
+            }
             String provider = requireText(map.get("provider"), "connector.provider", step.authoredName());
             int operationVersion = parsePositiveInt(map.get("operationVersion"), 1);
             int bindingVersion = parsePositiveInt(map.get("bindingVersion"), 1);

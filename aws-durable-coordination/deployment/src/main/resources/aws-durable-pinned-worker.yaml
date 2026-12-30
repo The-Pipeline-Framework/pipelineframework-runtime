@@ -33,10 +33,10 @@ Parameters:
   DependencyParameterArnsCsv: {Type: String, Default: ''}
   DependencyManagedPolicyArnsCsv: {Type: String, Default: ''}
   WorkerRuntime: {Type: String, Default: java25, AllowedValues: [java21, java25, nodejs22.x]}
-  WorkerHandler: {Type: String, Default: ''}
+  WorkerHandler: {Type: String, Default: '', AllowedPattern: '^$|^[A-Za-z0-9_./:-]{1,128}$'}
   WorkerProtocol: {Type: String, Default: tpf-rest-worker-v1, AllowedValues: [tpf-rest-worker-v1, tpf-polyglot-host-v1]}
   EnableConnectorHost: {Type: String, Default: 'false', AllowedValues: ['true', 'false']}
-  ConnectorHandler: {Type: String, Default: connector.handler}
+  ConnectorHandler: {Type: String, Default: connector.handler, AllowedPattern: '^$|^[A-Za-z0-9_./:-]{1,128}$'}
   ConnectorParameterArn: {Type: String, Default: ''}
   ConnectorParameterVersion: {Type: String, Default: '', AllowedPattern: '^$|^[1-9][0-9]*$'}
   ConnectorMemorySize: {Type: Number, Default: 512, MinValue: 128, MaxValue: 10240}
@@ -47,9 +47,9 @@ Parameters:
     Type: Number
     Default: 30
     AllowedValues: [1, 3, 5, 7, 14, 30, 60, 90, 120, 150, 180, 365, 400, 545, 731, 1096, 1827, 2192, 2557, 2922, 3288, 3653]
-  WorkerMaxLogBytesPerInvoke: {Type: Number, Default: 65536, MinValue: 0}
+  WorkerMaxLogBytesPerInvoke: {Type: Number, Default: 65536, MinValue: 0, MaxValue: 65536}
   EnableReadQueries: {Type: String, Default: 'false', AllowedValues: ['true', 'false']}
-  ReadHandler: {Type: String, Default: ''}
+  ReadHandler: {Type: String, Default: '', AllowedPattern: '^$|^[A-Za-z0-9_./:-]{1,128}$'}
   ReadQueryInvokerRoleArn: {Type: String, Default: ''}
   QueryParameterArn: {Type: String, Default: ''}
   QueryParameterVersion: {Type: String, Default: '', AllowedPattern: '^$|^[1-9][0-9]*$'}
@@ -485,6 +485,19 @@ Resources:
               - Effect: Allow
                 Action: logs:PutLogEvents
                 Resource: !GetAtt ConnectorLogs.Arn
+              - Effect: Deny
+                Action: 'ssm:*'
+                Resource:
+                  - !Sub 'arn:aws:ssm:${AWS::Region}:${AWS::AccountId}:parameter/tpf/query-signing/*'
+                  - !Sub 'arn:aws:ssm:${AWS::Region}:${AWS::AccountId}:parameter/tpf/partners/*'
+                  - !Sub 'arn:aws:ssm:${AWS::Region}:${AWS::AccountId}:parameter/tpf/resume/*'
+                  - !Sub 'arn:aws:ssm:${AWS::Region}:${AWS::AccountId}:parameter/tpf/deps/*/*/*/schema_migrator/*'
+              - !If
+                - WorkerUsesParameter
+                - Effect: Deny
+                  Action: 'ssm:*'
+                  Resource: !Ref WorkerParameterArn
+                - !Ref 'AWS::NoValue'
         - !If
           - HasAppRuntimeParameters
           - PolicyName: connector-app-runtime-parameters
@@ -686,6 +699,7 @@ Resources:
           TPF_AWS_DURABLE_PINNED_REST_WORKER: !If [IsNodejs22Runtime, !Ref 'AWS::NoValue', 'false']
           # Track A OSS read-only host mode seam (ADR 0013 PAC-13A.2: pipeline.host.read-only).
           PIPELINE_HOST_READ_ONLY: 'true'
+          PIPELINE_HOST_READ_QUERY_GUARD_ENABLED: !If [IsNodejs22Runtime, 'true', !Ref 'AWS::NoValue']
           TPF_AWS_DURABLE_REST_SIGNING_REGION: !Ref AWS::Region
           TPF_AWS_QUERY_SIGNING_PARAMETER_ARN: !Ref QueryParameterArn
           TPF_AWS_QUERY_SIGNING_PARAMETER_VERSION: !Ref QueryParameterVersion

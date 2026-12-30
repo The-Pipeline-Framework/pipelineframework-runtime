@@ -142,6 +142,7 @@ class AwsDurablePinnedWorkerDeploymentTest {
             assertEquals(300, params.required("WorkerTimeoutSeconds").required("Default").asInt());
             assertEquals(30, params.required("LogRetentionDays").required("Default").asInt());
             assertEquals(65536, params.required("WorkerMaxLogBytesPerInvoke").required("Default").asInt());
+            assertEquals(65536, params.required("WorkerMaxLogBytesPerInvoke").required("MaxValue").asInt());
             assertEquals("arm64", params.required("WorkerArchitecture").required("Default").asText());
             assertEquals("java25", params.required("WorkerRuntime").required("Default").asText());
             // ADR 0013 Read Lock 4 defaults and bounds
@@ -455,9 +456,16 @@ class AwsDurablePinnedWorkerDeploymentTest {
                 "PIPELINE_ORCHESTRATOR_WORKER_ARTIFACT_DIGEST",
                 "PIPELINE_ORCHESTRATOR_PROCESS_LOOPS_DISABLED",
                 "TPF_AWS_DURABLE_REST_SIGNING_REGION",
-                "PIPELINE_HOST_READ_ONLY")) {
+                "PIPELINE_HOST_READ_ONLY",
+                "PIPELINE_HOST_READ_QUERY_GUARD_ENABLED")) {
                 assertNotNull(findValue(readEnv, v), "Missing ReadFunction env var: " + v);
             }
+            var guardExpr = findValue(readEnv, "PIPELINE_HOST_READ_QUERY_GUARD_ENABLED");
+            assertEquals("!If", guardExpr.getTag().getValue());
+            var guardBranch = assertInstanceOf(org.yaml.snakeyaml.nodes.SequenceNode.class, guardExpr).getValue();
+            assertEquals("IsNodejs22Runtime", assertInstanceOf(org.yaml.snakeyaml.nodes.ScalarNode.class, guardBranch.get(0)).getValue());
+            assertEquals("true", assertInstanceOf(org.yaml.snakeyaml.nodes.ScalarNode.class, guardBranch.get(1)).getValue());
+            assertEquals("AWS::NoValue", assertInstanceOf(org.yaml.snakeyaml.nodes.ScalarNode.class, guardBranch.get(2)).getValue());
             // ReadFunction SnapStart on Java only, default handler read.handler on nodejs22.x
             var readSnapStart = navigate(root, "Resources", "ReadFunction", "Properties", "SnapStart");
             assertEquals("!If", readSnapStart.getTag().getValue());
@@ -492,6 +500,34 @@ class AwsDurablePinnedWorkerDeploymentTest {
         assertTrue(readRoleYaml.contains("ReadDependencyManagedPolicyArnsCsv"));
         String connectorRoleYaml = text.substring(text.indexOf("  ConnectorRole:"), text.indexOf("  ConnectorFunction:"));
         assertTrue(connectorRoleYaml.contains("PolicyName: worker-dependency-bindings-manifest"));
+        assertTrue(connectorRoleYaml.contains("Effect: Deny"));
+        assertTrue(connectorRoleYaml.contains("Action: 'ssm:*'"));
+        for (String deniedPrefix : Set.of("/tpf/query-signing/*", "/tpf/partners/*", "/tpf/resume/*", "/tpf/deps/*/*/*/schema_migrator/*")) {
+            assertTrue(connectorRoleYaml.contains(deniedPrefix), "Missing ConnectorRole Deny prefix: " + deniedPrefix);
+        }
+        assertEquals(1, connectorRoleYaml.split("WorkerParameterArn", -1).length - 1,
+            "WorkerParameterArn must appear exactly once on ConnectorRole (only in the Deny statement)");
+        assertTrue(connectorRoleYaml.contains("Effect: Deny\n                  Action: 'ssm:*'\n                  Resource: !Ref WorkerParameterArn"),
+            "WorkerParameterArn on ConnectorRole must appear strictly inside an Effect: Deny statement");
+        assertFalse(connectorRoleYaml.contains("/tpf/worker-signing/*"),
+            "ConnectorRole must NOT wildcard-deny /tpf/worker-signing/* because ConnectorParameterArn lives there");
+        try (var input = getClass().getResourceAsStream("/aws-durable-pinned-worker.yaml")) {
+            var root = new org.yaml.snakeyaml.Yaml().compose(
+                new java.io.InputStreamReader(input, java.nio.charset.StandardCharsets.UTF_8));
+            var parameters = assertInstanceOf(org.yaml.snakeyaml.nodes.MappingNode.class, navigate(root, "Parameters"));
+            for (String handlerParam : Set.of("WorkerHandler", "ConnectorHandler", "ReadHandler")) {
+                var pattern = findValue(
+                    assertInstanceOf(org.yaml.snakeyaml.nodes.MappingNode.class, findValue(parameters, handlerParam)),
+                    "AllowedPattern");
+                assertEquals("^$|^[A-Za-z0-9_./:-]{1,128}$",
+                    assertInstanceOf(org.yaml.snakeyaml.nodes.ScalarNode.class, pattern).getValue(),
+                    "Missing safe AllowedPattern on " + handlerParam);
+            }
+            var maxLog = findValue(
+                assertInstanceOf(org.yaml.snakeyaml.nodes.MappingNode.class, findValue(parameters, "WorkerMaxLogBytesPerInvoke")),
+                "MaxValue");
+            assertEquals("65536", assertInstanceOf(org.yaml.snakeyaml.nodes.ScalarNode.class, maxLog).getValue());
+        }
     }
 
     private static Map<String, String> params(

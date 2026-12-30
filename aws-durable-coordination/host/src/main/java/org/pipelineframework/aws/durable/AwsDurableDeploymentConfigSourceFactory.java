@@ -377,7 +377,7 @@ public final class AwsDurableDeploymentConfigSourceFactory implements ConfigSour
                 throw new IllegalArgumentException("Shared REST configuration accepts only registered worker targets");
             }
             String targetValue = targetProperties.getProperty(key);
-            if (key.endsWith(".shared-secret-ref")) {
+            if (key.endsWith(".shared-secret-ref") || key.endsWith(".connector-shared-secret-ref")) {
                 if (!targetValue.startsWith("config:" + PREFIX + "rest-credential.")) {
                     throw new IllegalArgumentException("Shared REST workers require an immutable credential reference");
                 }

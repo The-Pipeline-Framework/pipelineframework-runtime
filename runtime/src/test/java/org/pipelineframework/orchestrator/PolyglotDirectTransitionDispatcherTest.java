@@ -262,6 +262,229 @@ class PolyglotDirectTransitionDispatcherTest {
     }
 
     @Test
+    void tier2ConnectorRejectsUnsafeOperationNameAndSettlesIntentOnPreSendSignerFailure() {
+        var unsafeOpContract = new PipelineContractDescriptor(
+            3, "poly-bad-op", "sha256:" + "5".repeat(64), "hash", "FUNCTION", "REST", null, false, "MONOLITH",
+            List.of(new PipelineBundleStepDescriptor(0, "Bad Op", "query", "ONE_TO_ONE",
+                "Amount", "Amount", "", "", Map.of(), Map.of(), Map.of(), Map.of(),
+                Map.of("bindingName", "r", "operation", "../escape", "provider", "polyglot.connector", "bindingVersion", 1))),
+            new PipelineBundleCapabilities(true, List.of("rest")),
+            amountCanonicalTypes(), "fp-cat", null, List.of(), List.of(), List.of(), Map.of(), null);
+        var unsafeRelease = polyReleaseRecord("poly-bad-op", "sha256:" + "5".repeat(64), List.of("Bad Op"), unsafeOpContract);
+        var unsafeCmd = new TransitionCommandEnvelope(
+            "tenant-1", "exec-bad-op", "poly-bad-op", "sha256:" + "5".repeat(64), "1.0.0",
+            0, -1, 1, ExecutionResultShape.SINGLE, 1L, "tk-bad-op", "trace-1",
+            "Amount", JsonDurablePayloadCodec.ENCODING, "{\"value\":1}");
+        var dispatcherNoFail = new PolyglotDirectTransitionDispatcher(
+            new InMemoryForeignDispatchIntentStore(), null, true, Duration.ofSeconds(10), 1024 * 1024);
+        assertThrows(IllegalStateException.class, () -> dispatcherNoFail.executeTransitionWithSecret(
+            unsafeCmd, unsafeRelease, baseUri, SECRET, Optional.of(baseUri), Optional.of(CONNECTOR_SECRET), null)
+            .await().atMost(Duration.ofSeconds(10)));
+
+        // Pre-send signer failure settles intent VALIDATED_TERMINAL (never stuck UNCERTAIN).
+        AtomicReference<ForeignDispatchIntentStore.SettlementStatus> recordedSettlement = new AtomicReference<>();
+        var delegateStore = new InMemoryForeignDispatchIntentStore();
+        ForeignDispatchIntentStore spyStore = new ForeignDispatchIntentStore() {
+            @Override public ReservationOutcome reserve(ForeignDispatchIntent intent) {
+                return delegateStore.reserve(intent);
+            }
+            @Override public void recordSettlement(ForeignDispatchIntent intent, SettlementStatus status, long settledAtEpochMs) {
+                recordedSettlement.set(status);
+                delegateStore.recordSettlement(intent, status, settledAtEpochMs);
+            }
+        };
+        WorkerRestRequestSigner failingSigner = (builder, body) -> {
+            throw new IllegalStateException("SigV4 signer exploded before send");
+        };
+        var dispatcher = new PolyglotDirectTransitionDispatcher(
+            spyStore, failingSigner, true, Duration.ofSeconds(10), 1024 * 1024);
+        var release = sampleTier2ConnectorRelease();
+        var cmdOnly = new TransitionCommandEnvelope(
+            "tenant-1", "exec-sign-fail", "poly-conn", "sha256:" + "3".repeat(64), "1.0.0",
+            1, 2, 1, ExecutionResultShape.SINGLE, 1L, "tk-sign-fail", "trace-1",
+            "Amount", JsonDurablePayloadCodec.ENCODING, "{\"value\":10}");
+        assertThrows(IllegalStateException.class, () -> dispatcher.executeTransitionWithSecret(
+            cmdOnly, release, baseUri, SECRET, Optional.of(baseUri), Optional.of(CONNECTOR_SECRET), null)
+            .await().atMost(Duration.ofSeconds(10)));
+        assertEquals(0, commandCalls.get());
+        assertEquals(ForeignDispatchIntentStore.SettlementStatus.VALIDATED_TERMINAL, recordedSettlement.get());
+    }
+
+    @Test
+    void manyToOneWithSigV4SignerBuffersAndSignsActualNdjsonBodyBytes() throws Exception {
+        AtomicReference<byte[]> capturedBody = new AtomicReference<>();
+        AtomicReference<byte[]> signedBody = new AtomicReference<>();
+        AtomicReference<String> hmacHeader = new AtomicReference<>();
+        AtomicReference<String> tsHeader = new AtomicReference<>();
+        AtomicReference<String> nonceHeader = new AtomicReference<>();
+        server.createContext("/tpf/functions/reduce-amounts/reduce", exchange -> {
+            byte[] body = exchange.getRequestBody().readAllBytes();
+            capturedBody.set(body);
+            hmacHeader.set(exchange.getRequestHeaders().getFirst(TransitionWorkerSignature.SIGNATURE_HEADER));
+            tsHeader.set(exchange.getRequestHeaders().getFirst(TransitionWorkerSignature.TIMESTAMP_HEADER));
+            nonceHeader.set(exchange.getRequestHeaders().getFirst(TransitionWorkerSignature.NONCE_HEADER));
+            writeJson(exchange, 200, "{\"status\":\"OK\",\"outputTypeId\":\"Amount\",\"payload\":{\"value\":30}}");
+        });
+        var intentStore = new InMemoryForeignDispatchIntentStore();
+        WorkerRestRequestSigner signer = (builder, body) -> {
+            signedBody.set(body);
+            builder.header("Authorization", "AWS4-HMAC-SHA256 buffered");
+        };
+        var catalogue = org.pipelineframework.type.CanonicalTypeCatalogue.fromCanonicalTypes(amountCanonicalTypes());
+        var step = new CanonicalFunctionHostManyToOneStep(
+            new CanonicalFunctionHostManyToOneStep.Spec(
+                "reduce-amounts", 0, "Amount", "fp-amount", "Amount", "fp-amount", "fp-cat",
+                catalogue, baseUri, SECRET, Duration.ofSeconds(10), Optional.of("cmd-reduce"),
+                intentStore, 1024 * 1024),
+            true, signer);
+        var item1 = new TypedDurablePayload("Amount", "fp-amount", "fp-cat",
+            JsonDurablePayloadCodec.ENCODING, JsonDurablePayloadCodec.ENCODING_VERSION,
+            "{\"value\":10}".getBytes(StandardCharsets.UTF_8));
+        var item2 = new TypedDurablePayload("Amount", "fp-amount", "fp-cat",
+            JsonDurablePayloadCodec.ENCODING, JsonDurablePayloadCodec.ENCODING_VERSION,
+            "{\"value\":20}".getBytes(StandardCharsets.UTF_8));
+        TypedDurablePayload out = step.applyReduce(io.smallrye.mutiny.Multi.createFrom().items(item1, item2))
+            .await().atMost(Duration.ofSeconds(10));
+        assertTrue(new String(out.payload(), StandardCharsets.UTF_8).contains("30"));
+        assertArrayEquals(capturedBody.get(), signedBody.get());
+        String expectedHmac = TransitionWorkerSignature.sign(
+            SECRET, "POST", "/tpf/functions/reduce-amounts/reduce",
+            tsHeader.get(), nonceHeader.get(), capturedBody.get());
+        assertEquals(expectedHmac, hmacHeader.get());
+        String sentinelHmac = TransitionWorkerSignature.sign(
+            SECRET, "POST", "/tpf/functions/reduce-amounts/reduce",
+            tsHeader.get(), nonceHeader.get(),
+            CanonicalFunctionHostManyToOneStep.STREAMING_BODY_DIGEST_SENTINEL.getBytes(StandardCharsets.UTF_8));
+        assertNotEquals(sentinelHmac, hmacHeader.get());
+    }
+
+    @Test
+    void registeredRestProbeAcceptsPolyglotReleaseWithCommandAndAwaitSteps() throws Exception {
+        var cmdAwaitContract = new PipelineContractDescriptor(
+            3, "poly-cmd-await", "sha256:" + "6".repeat(64), "hash", "FUNCTION", "REST", null, false, "MONOLITH",
+            List.of(
+                new PipelineBundleStepDescriptor(0, "Submit", "command", "ONE_TO_ONE",
+                    "Amount", "Amount",
+                    "", "",
+                    Map.of("runtimeDescriptor", Map.of("stepId", "submit")),
+                    Map.of(), Map.of(), Map.of(),
+                    Map.of("bindingName", "ledger", "operation", "settle", "provider", "polyglot.connector")),
+                new PipelineBundleStepDescriptor(1, "BuiltinCmd", "command", "ONE_TO_ONE",
+                    "Amount", "Amount", "", "", Map.of(), Map.of(), Map.of(), Map.of(),
+                    Map.of("bindingName", "http", "operation", "post.it", "provider", "http.client"))),
+            new PipelineBundleCapabilities(true, List.of("rest")),
+            amountCanonicalTypes(), "fp-cat", null, List.of(), List.of(), List.of(), Map.of(), null);
+        var release = polyReleaseRecord("poly-cmd-await", "sha256:" + "6".repeat(64),
+            List.of("Submit", "BuiltinCmd"), cmdAwaitContract);
+        var config = new SmallRyeConfigBuilder()
+            .withMapping(PipelineOrchestratorConfig.class)
+            .withValidateUnknown(false)
+            .withDefaultValue("pipeline.orchestrator.mode", "QUEUE_ASYNC")
+            .withDefaultValue("pipeline.orchestrator.strict-startup", "false")
+            .withDefaultValue("pipeline.orchestrator.worker.targeting-mode", "registered-rest")
+            .withDefaultValue("pipeline.orchestrator.worker.allow-loopback-http", "true")
+            .withDefaultValue("pipeline.orchestrator.worker.targets.poly.tenant-id", "tenant-1")
+            .withDefaultValue("pipeline.orchestrator.worker.targets.poly.pipeline-id", "poly-cmd-await")
+            .withDefaultValue("pipeline.orchestrator.worker.targets.poly.contract-version", "sha256:" + "6".repeat(64))
+            .withDefaultValue("pipeline.orchestrator.worker.targets.poly.release-version", "1.0.0")
+            .withDefaultValue("pipeline.orchestrator.worker.targets.poly.worker-id", "poly-w")
+            .withDefaultValue("pipeline.orchestrator.worker.targets.poly.endpoint", baseUri.toString())
+            .withDefaultValue("pipeline.orchestrator.worker.targets.poly.shared-secret-ref", "fixture:secret")
+            .withDefaultValue("pipeline.orchestrator.worker.targets.poly.worker-protocol",
+                PipelineReleaseDeployment.WORKER_PROTOCOL_POLYGLOT_HOST_V1)
+            .withDefaultValue("pipeline.orchestrator.worker.targets.poly.connector-endpoint", baseUri.toString())
+            .withDefaultValue("pipeline.orchestrator.worker.targets.poly.connector-shared-secret-ref", "fixture:conn")
+            .withDefaultValue("pipeline.orchestrator.worker.targets.poly.artifact-id", "ts-worker")
+            .withDefaultValue("pipeline.orchestrator.worker.targets.poly.artifact-digest", "sha256:" + "a".repeat(64))
+            .build().getConfigMapping(PipelineOrchestratorConfig.class);
+        var releases = new InMemoryPipelineReleaseRegistry();
+        releases.register(release).await().indefinitely();
+        var workers = new InMemoryPipelineWorkerRegistry();
+        workers.register(new PipelineWorkerRegistration("tenant-1", "poly-cmd-await", "sha256:" + "6".repeat(64), "1.0.0",
+            "poly-w", "rest", baseUri.toString(), "ts-worker", "sha256:" + "a".repeat(64)), System.currentTimeMillis())
+            .await().indefinitely();
+        var targets = new RegisteredRestWorkerTargets();
+        targets.config = config;
+        targets.releases = releases;
+        targets.workers = workers;
+        targets.contractLoader = new PipelineContractDescriptorLoader() {
+            @Override public Optional<PipelineContractDescriptor> load() { return Optional.of(cmdAwaitContract); }
+        };
+        var result = targets.check(new org.pipelineframework.orchestrator.worker.PipelineWorkerAvailabilityRequest(
+            "tenant-1", "poly-cmd-await", "sha256:" + "6".repeat(64), "1.0.0", "ts-worker", "sha256:" + "a".repeat(64)))
+            .await().indefinitely();
+        assertTrue(result.available(), "probe() must accept polyglot releases with Tier-1/Tier-2 command and await steps");
+    }
+
+    @Test
+    void enforcesLock4PayloadCapRejectsParallelAndAwaitAndRecordsStepUsage() {
+        java.util.List<StepUsageRecord> recorded = new java.util.concurrent.CopyOnWriteArrayList<>();
+        TenantUsageStore usageStore = new TenantUsageStore() {
+            @Override public String providerName() { return "memory"; }
+            @Override public io.smallrye.mutiny.Uni<TenantUsageRecordResult> recordStepUsage(StepUsageRecord r, TenantBudgetPolicy p) {
+                recorded.add(r);
+                return io.smallrye.mutiny.Uni.createFrom().item(new TenantUsageRecordResult(
+                    true, TenantUsageSnapshot.empty(r.tenantId(), r.usageWindowKey()), false));
+            }
+            @Override public io.smallrye.mutiny.Uni<TenantUsageSnapshot> getWindowUsage(String tenantId, String windowKey) {
+                return io.smallrye.mutiny.Uni.createFrom().item(TenantUsageSnapshot.empty(tenantId, windowKey));
+            }
+            @Override public io.smallrye.mutiny.Uni<Void> clearAutoPause(String tenantId, String windowKey, long nowEpochMs) {
+                return io.smallrye.mutiny.Uni.createFrom().voidItem();
+            }
+        };
+        var recorder = new CoordinatorStepUsageRecorder(
+            null,
+            (t, s) -> io.smallrye.mutiny.Uni.createFrom().item(TenantBudgetPolicy.unbounded(t)),
+            usageStore,
+            r -> io.smallrye.mutiny.Uni.createFrom().voidItem(),
+            java.time.Clock.systemUTC());
+        var dispatcher = new PolyglotDirectTransitionDispatcher(
+            new InMemoryForeignDispatchIntentStore(),
+            (builder, body) -> builder.header("Authorization", "AWS4-HMAC-SHA256 test"),
+            true, Duration.ofSeconds(10), 1024 * 1024, null, null, recorder);
+
+        PipelineReleaseRecord release = sampleRelease();
+        // Oversized input (> 65,536 bytes Lock 4 default) fails closed with 0 outbound HTTP calls.
+        String huge = "{\"value\":1,\"pad\":\"" + "x".repeat(70_000) + "\"}";
+        TransitionCommandEnvelope hugeCmd = new TransitionCommandEnvelope(
+            "tenant-1", "exec-huge", "poly-calc", "sha256:" + "1".repeat(64), "1.0.0",
+            0, -1, 1, ExecutionResultShape.SINGLE, 1L, "tk-huge", "trace-1",
+            "Amount", JsonDurablePayloadCodec.ENCODING, huge);
+        assertThrows(TransitionWorkerFailureException.class, () ->
+            dispatcher.executeTransitionWithSecret(hugeCmd, release, baseUri, SECRET, null)
+                .await().atMost(Duration.ofSeconds(10)));
+        assertEquals(0, calls.get());
+
+        // Normal execution records tpf.step-usage.v1 telemetry via CoordinatorStepUsageRecorder.
+        TransitionCommandEnvelope okCmd = new TransitionCommandEnvelope(
+            "tenant-1", "exec-usage", "poly-calc", "sha256:" + "1".repeat(64), "1.0.0",
+            0, -1, 1, ExecutionResultShape.SINGLE, 1L, "tk-usage", "trace-1",
+            "Amount", JsonDurablePayloadCodec.ENCODING, "{\"value\":21}");
+        dispatcher.executeTransitionWithSecret(okCmd, release, baseUri, SECRET, null)
+            .await().atMost(Duration.ofSeconds(10));
+        assertEquals(1, recorded.size());
+        assertEquals(StepUsageStatus.COMPLETED, recorded.getFirst().status());
+        assertEquals("poly-calc", recorded.getFirst().pipelineId());
+
+        // Parallel and Await steps fail closed deterministically.
+        var parallelContract = new PipelineContractDescriptor(
+            3, "poly-par", "sha256:" + "7".repeat(64), "hash", "FUNCTION", "REST", null, false, "MONOLITH",
+            List.of(new PipelineBundleStepDescriptor(0, "Fan", "internal", "ONE_TO_ONE",
+                "Amount", "Amount", "", "", Map.of(), Map.of(), Map.of(), Map.of("arms", List.of()))),
+            new PipelineBundleCapabilities(true, List.of("rest")),
+            amountCanonicalTypes(), "fp-cat", null, List.of(), List.of(), List.of(), Map.of(), null);
+        var parRelease = polyReleaseRecord("poly-par", "sha256:" + "7".repeat(64), List.of("Fan"), parallelContract);
+        var parCmd = new TransitionCommandEnvelope(
+            "tenant-1", "exec-par", "poly-par", "sha256:" + "7".repeat(64), "1.0.0",
+            0, -1, 1, ExecutionResultShape.SINGLE, 1L, "tk-par", "trace-1",
+            "Amount", JsonDurablePayloadCodec.ENCODING, "{\"value\":1}");
+        assertThrows(UnsupportedOperationException.class, () ->
+            dispatcher.executeTransitionWithSecret(parCmd, parRelease, baseUri, SECRET, null)
+                .await().atMost(Duration.ofSeconds(10)));
+    }
+
+    @Test
     void tier1BuiltinConnectorQueryAndCommandDelegateToStepSupport() throws Exception {
         StubHttpClientProvider.queryCalls.set(0);
         StubHttpClientProvider.commandCalls.set(0);

@@ -193,6 +193,7 @@ Resources:
         - {AttributeName: pk, KeyType: HASH}
         - {AttributeName: sk, KeyType: RANGE}
       PointInTimeRecoverySpecification: {PointInTimeRecoveryEnabled: true}
+      TimeToLiveSpecification: {AttributeName: expiresAtEpochSeconds, Enabled: true}
 
   WorkDlq:
     DeletionPolicy: Retain
@@ -325,6 +326,22 @@ Resources:
                 - Effect: Allow
                   Action: lambda:GetFunctionConfiguration
                   Resource: !Sub 'arn:${AWS::Partition}:lambda:${AWS::Region}:${AWS::AccountId}:function:${WorkerFunctionNamePrefix}*:*'
+                - !Ref 'AWS::NoValue'
+              - !If
+                - RefreshableTargets
+                - Effect: Allow
+                  Action: lambda:InvokeFunctionUrl
+                  Resource: !Sub 'arn:${AWS::Partition}:lambda:${AWS::Region}:${AWS::AccountId}:function:${WorkerFunctionNamePrefix}*:release'
+                  Condition:
+                    StringEquals: {'lambda:FunctionUrlAuthType': AWS_IAM}
+                - !Ref 'AWS::NoValue'
+              - !If
+                - RefreshableTargets
+                - Effect: Allow
+                  Action: lambda:InvokeFunction
+                  Resource: !Sub 'arn:${AWS::Partition}:lambda:${AWS::Region}:${AWS::AccountId}:function:${WorkerFunctionNamePrefix}*:release'
+                  Condition:
+                    Bool: {'lambda:InvokedViaFunctionUrl': 'true'}
                 - !Ref 'AWS::NoValue'
               - Effect: Allow
                 Action: [dynamodb:GetItem, dynamodb:PutItem, dynamodb:UpdateItem, dynamodb:DeleteItem, dynamodb:ConditionCheckItem, dynamodb:Query, dynamodb:Scan, dynamodb:BatchGetItem, dynamodb:BatchWriteItem]
