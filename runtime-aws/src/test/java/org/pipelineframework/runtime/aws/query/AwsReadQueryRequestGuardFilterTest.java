@@ -25,12 +25,15 @@ import java.time.Clock;
 import java.time.Instant;
 import java.time.ZoneOffset;
 import java.util.ArrayList;
+import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.logging.Handler;
+import java.util.logging.Level;
 import java.util.logging.LogRecord;
 import java.util.logging.Logger;
 import jakarta.ws.rs.container.ContainerRequestContext;
+import jakarta.ws.rs.container.ContainerResponseContext;
 import jakarta.ws.rs.core.HttpHeaders;
 import jakarta.ws.rs.core.MultivaluedHashMap;
 import jakarta.ws.rs.core.MultivaluedMap;
@@ -218,6 +221,206 @@ class AwsReadQueryRequestGuardFilterTest {
         }
     }
 
+    @Test
+    void snapStartDeferredSsmResolutionCachesPostRestoreAndClearsOnCheckpoint() {
+        String arn = "arn:aws:ssm:us-east-2:123456789012:parameter/tpf/query-signing/r4/env_prod/v1";
+        String version = "3";
+        var ssmCalls = new java.util.concurrent.atomic.AtomicInteger();
+        var props = Map.of(
+            AwsReadQueryRequestGuardFilter.READ_ONLY_PROPERTY, "true",
+            AwsReadQueryRequestGuardFilter.GUARD_ENABLED_PROPERTY, "true",
+            org.pipelineframework.aws.durable.AwsDurablePinnedWorkerConfigSourceFactory.QUERY_SIGNING_PARAMETER_ARN_PROPERTY, arn,
+            org.pipelineframework.aws.durable.AwsDurablePinnedWorkerConfigSourceFactory.QUERY_SIGNING_PARAMETER_VERSION_PROPERTY, version);
+        SmallRyeConfig config = new SmallRyeConfigBuilder()
+            .withSources(new PropertiesConfigSource(props, "test", 300))
+            .build();
+        AwsReadQueryRequestGuardFilter.clearCachedSecrets();
+        var filter = new AwsReadQueryRequestGuardFilter(config, FIXED_CLOCK, request -> {
+            ssmCalls.incrementAndGet();
+            return software.amazon.awssdk.services.ssm.model.GetParameterResponse.builder()
+                .parameter(software.amazon.awssdk.services.ssm.model.Parameter.builder()
+                    .arn(arn)
+                    .name("/tpf/query-signing/r4/env_prod/v1")
+                    .version(3L)
+                    .type(software.amazon.awssdk.services.ssm.model.ParameterType.SECURE_STRING)
+                    .value(SECRET)
+                    .build())
+                .build();
+        });
+
+        try {
+            // Before first request: zero SSM reads and zero cached secret bytes.
+            assertEquals(0, ssmCalls.get());
+            assertFalse(AwsReadQueryRequestGuardFilter.hasCachedSecretForTest());
+
+            byte[] body = "{\"q\":\"ok\"}".getBytes(StandardCharsets.UTF_8);
+            String ts = Long.toString(FIXED_NOW.getEpochSecond());
+            var headers = signedHeaders(SECRET, "POST", "/app/queries/search-items", "search-items", ts, body);
+
+            // First post-restore verified call resolves SSM once and caches it.
+            var ctx1 = mockRequest("POST", "/app/queries/search-items", headers, body);
+            filter.filter(ctx1);
+            verify(ctx1, never()).abortWith(any());
+            assertEquals(1, ssmCalls.get());
+            assertTrue(AwsReadQueryRequestGuardFilter.hasCachedSecretForTest());
+
+            // Second warm call reuses cached secret without calling SSM again.
+            var ctx2 = mockRequest("POST", "/app/queries/search-items", headers, body);
+            filter.filter(ctx2);
+            verify(ctx2, never()).abortWith(any());
+            assertEquals(1, ssmCalls.get());
+
+            // Checkpoint / restore clears cached bytes and forces a fresh lazy SSM load.
+            AwsReadQueryRequestGuardFilter.clearCachedSecrets();
+            assertFalse(AwsReadQueryRequestGuardFilter.hasCachedSecretForTest());
+            assertFalse(AwsReadQueryRequestGuardFilter.hasLazySsmClientForTest());
+
+            var ctx3 = mockRequest("POST", "/app/queries/search-items", headers, body);
+            filter.filter(ctx3);
+            verify(ctx3, never()).abortWith(any());
+            assertEquals(2, ssmCalls.get());
+
+            // Failing SSM loader fails closed 401 with Cache-Control: no-store.
+            AwsReadQueryRequestGuardFilter.clearCachedSecrets();
+            var failingFilter = new AwsReadQueryRequestGuardFilter(config, FIXED_CLOCK, request -> {
+                throw new IllegalStateException("ssm unavailable");
+            });
+            var ctx4 = mockRequest("POST", "/app/queries/search-items", headers, body);
+            failingFilter.filter(ctx4);
+            Response aborted = captureAbort(ctx4);
+            assertEquals(401, aborted.getStatus());
+            assertEquals("no-store", aborted.getHeaderString(HttpHeaders.CACHE_CONTROL));
+        } finally {
+            AwsReadQueryRequestGuardFilter.clearCachedSecrets();
+        }
+    }
+
+    @Test
+    void defaultLazySsmClientConfiguresBoundedApiTimeouts() {
+        String previousRegion = System.getProperty("aws.region");
+        try {
+            System.setProperty("aws.region", "us-east-2");
+            try (var client = AwsReadQueryRequestGuardFilter.buildDefaultSsmClient()) {
+                var override = client.serviceClientConfiguration().overrideConfiguration();
+                assertEquals(java.util.Optional.of(java.time.Duration.ofSeconds(15)), override.apiCallTimeout());
+                assertEquals(java.util.Optional.of(java.time.Duration.ofSeconds(5)), override.apiCallAttemptTimeout());
+            }
+        } finally {
+            if (previousRegion == null) {
+                System.clearProperty("aws.region");
+            } else {
+                System.setProperty("aws.region", previousRegion);
+            }
+        }
+    }
+
+    @Test
+    void logsSplitTimingWithoutSecretsOnColdSsmAndResetsAcrossCheckpoint() {
+        String arn = "arn:aws:ssm:us-east-2:123456789012:parameter/tpf/query-signing/test";
+        String version = "4";
+        SmallRyeConfig config = new SmallRyeConfigBuilder()
+            .withSources(new PropertiesConfigSource(Map.of(
+                AwsReadQueryRequestGuardFilter.READ_ONLY_PROPERTY, "true",
+                AwsReadQueryRequestGuardFilter.GUARD_ENABLED_PROPERTY, "true",
+                "tpf.aws.query-signing.parameter-arn", arn,
+                "tpf.aws.query-signing.parameter-version", version), "test", 300))
+            .build();
+        var filter = new AwsReadQueryRequestGuardFilter(config, FIXED_CLOCK, request ->
+            software.amazon.awssdk.services.ssm.model.GetParameterResponse.builder()
+                .parameter(software.amazon.awssdk.services.ssm.model.Parameter.builder()
+                    .name("/tpf/query-signing/test")
+                    .arn(arn)
+                    .type(software.amazon.awssdk.services.ssm.model.ParameterType.SECURE_STRING)
+                    .version(Long.parseLong(version))
+                    .value(SECRET)
+                    .build())
+                .build());
+
+        Logger logger = Logger.getLogger(AwsReadQueryRequestGuardFilter.class.getName());
+        Level previousLevel = logger.getLevel();
+        boolean previousUseParent = logger.getUseParentHandlers();
+        List<LogRecord> records = new ArrayList<>();
+        Handler capture = new Handler() {
+            @Override
+            public void publish(LogRecord record) {
+                records.add(record);
+            }
+
+            @Override
+            public void flush() {
+            }
+
+            @Override
+            public void close() {
+            }
+        };
+        logger.addHandler(capture);
+        logger.setLevel(Level.FINE);
+        logger.setUseParentHandlers(false);
+        try {
+            AwsReadQueryRequestGuardFilter.clearCachedSecrets();
+            byte[] body = "{\"q\":\"x\"}".getBytes(StandardCharsets.UTF_8);
+            var headers = signedHeaders(SECRET, "POST", "/app/queries/search-items", "search-items", NOW_TS, body);
+            var response = mock(ContainerResponseContext.class);
+            when(response.getStatus()).thenReturn(200);
+
+            // Cold request after reset emits INFO timing breakdown with zero secret leakage.
+            var ctx1 = mockRequest("POST", "/app/queries/search-items", headers, body);
+            filter.filter(ctx1);
+            filter.filter(ctx1, response);
+            assertEquals(1, records.size());
+            LogRecord coldRecord = records.getFirst();
+            assertEquals(Level.INFO, coldRecord.getLevel());
+            String coldMessage = java.text.MessageFormat.format(coldRecord.getMessage(), coldRecord.getParameters());
+            assertTrue(coldMessage.contains("firstAfterReset=true"));
+            assertTrue(coldMessage.contains("coldSsm=true"));
+            assertTrue(coldMessage.contains("ssmClientInitMs="));
+            assertTrue(coldMessage.contains("ssmGetParameterMs="));
+            assertTrue(coldMessage.contains("guardMs="));
+            assertTrue(coldMessage.contains("handlerMs="));
+            assertTrue(coldMessage.contains("totalMs="));
+            assertTrue(coldMessage.contains("status=200"));
+            assertFalse(coldMessage.contains(SECRET));
+            assertFalse(coldMessage.contains(arn));
+            assertFalse(coldMessage.contains(headers.getFirst(ReadQueryRequestSignatureVerifier.SIGNATURE_HEADER)));
+
+            // Verify numeric fields are pre-formatted as ungrouped strings (no locale commas at >= 1,000 ms).
+            for (int i = 2; i <= 7; i++) {
+                assertTrue(coldRecord.getParameters()[i] instanceof String,
+                    "Timing parameter index " + i + " must be a String to avoid MessageFormat grouping commas");
+                assertFalse(((String) coldRecord.getParameters()[i]).contains(","));
+            }
+
+            // Warm request logs only at FINE.
+            var ctx2 = mockRequest("POST", "/app/queries/search-items", headers, body);
+            filter.filter(ctx2);
+            filter.filter(ctx2, response);
+            assertEquals(2, records.size());
+            LogRecord warmRecord = records.get(1);
+            assertEquals(Level.FINE, warmRecord.getLevel());
+            String warmMessage = java.text.MessageFormat.format(warmRecord.getMessage(), warmRecord.getParameters());
+            assertTrue(warmMessage.contains("firstAfterReset=false"));
+            assertTrue(warmMessage.contains("coldSsm=false"));
+
+            // After checkpoint/restore clear, next request emits INFO again.
+            AwsReadQueryRequestGuardFilter.clearCachedSecrets();
+            var ctx3 = mockRequest("POST", "/app/queries/search-items", headers, body);
+            filter.filter(ctx3);
+            filter.filter(ctx3, response);
+            assertEquals(3, records.size());
+            LogRecord postRestore = records.get(2);
+            assertEquals(Level.INFO, postRestore.getLevel());
+            String restoreMessage = java.text.MessageFormat.format(postRestore.getMessage(), postRestore.getParameters());
+            assertTrue(restoreMessage.contains("firstAfterReset=true"));
+            assertTrue(restoreMessage.contains("coldSsm=true"));
+        } finally {
+            logger.removeHandler(capture);
+            logger.setLevel(previousLevel);
+            logger.setUseParentHandlers(previousUseParent);
+            AwsReadQueryRequestGuardFilter.clearCachedSecrets();
+        }
+    }
+
     private static AwsReadQueryRequestGuardFilter activeFilter(String secret) {
         return filterWith(Map.of(
             AwsReadQueryRequestGuardFilter.READ_ONLY_PROPERTY, "true",
@@ -252,11 +455,17 @@ class AwsReadQueryRequestGuardFilterTest {
         String method, String rawPath, MultivaluedMap<String, String> headers, InputStream stream) {
         var ctx = mock(ContainerRequestContext.class);
         var uriInfo = mock(UriInfo.class);
+        Map<String, Object> properties = new HashMap<>();
         when(ctx.getMethod()).thenReturn(method);
         when(ctx.getUriInfo()).thenReturn(uriInfo);
         when(uriInfo.getRequestUri()).thenReturn(URI.create("https://localhost" + rawPath));
         when(ctx.getHeaders()).thenReturn(headers);
         when(ctx.getEntityStream()).thenReturn(stream);
+        when(ctx.getProperty(any())).thenAnswer(inv -> properties.get(inv.getArgument(0)));
+        org.mockito.Mockito.doAnswer(inv -> {
+            properties.put(inv.getArgument(0), inv.getArgument(1));
+            return null;
+        }).when(ctx).setProperty(any(), any());
         return ctx;
     }
 

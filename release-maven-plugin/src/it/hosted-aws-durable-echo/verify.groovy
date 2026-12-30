@@ -61,7 +61,7 @@ def classpath = [unpacked.path, new File(unpacked, 'lib/*').path].join(File.path
 def proofClasses = new File(basedir, 'target/transition-worker-proof-classes')
 def compileLog = new File(basedir, 'target/transition-worker-proof-compile.log')
 proofClasses.mkdirs()
-def compile = new ProcessBuilder(new File(javaHome, 'bin/javac').path, '--enable-preview', '--release', '21',
+def compile = new ProcessBuilder(new File(javaHome, 'bin/javac').path, '--release', '21',
     '-cp', classpath, '-d', proofClasses.path, new File(basedir, 'TransitionWorkerSmoke.java').path)
     .redirectErrorStream(true).redirectOutput(compileLog).start()
 try {
@@ -72,7 +72,7 @@ try {
         compile.destroyForcibly()
     }
 }
-def builder = new ProcessBuilder(new File(javaHome, 'bin/java').path, '--enable-preview',
+def builder = new ProcessBuilder(new File(javaHome, 'bin/java').path,
     '-Djava.util.logging.manager=org.jboss.logmanager.LogManager', '-cp', [proofClasses.path, classpath].join(File.pathSeparator),
     'org.pipelineframework.orchestrator.TransitionWorkerSmoke', release.pipelineId, release.contractVersion, release.releaseVersion)
 def environment = builder.environment()

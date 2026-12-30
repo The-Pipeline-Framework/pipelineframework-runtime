@@ -21,7 +21,7 @@ Parameters:
   DueWorkMaxConcurrency: {Type: Number, Default: 2, MinValue: 2}
   MaxInFlightTransitionsPerTenant: {Type: Number, Default: 0, MinValue: 0}
   DistributedTransitionAdmission: {Type: String, Default: 'false', AllowedValues: ['true', 'false']}
-  LambdaRuntime: {Type: String, Default: java21, AllowedValues: [java21, java25]}
+  LambdaRuntime: {Type: String, Default: java25, AllowedValues: [java21, java25]}
   LambdaArchitecture: {Type: String, Default: arm64, AllowedValues: [arm64, x86_64]}
   DriverMemorySize: {Type: Number, Default: 1024, MinValue: 128, MaxValue: 10240}
   IngressMemorySize: {Type: Number, Default: 512, MinValue: 128, MaxValue: 10240}
@@ -98,6 +98,9 @@ Rules:
         AssertDescription: Static routing uses the existing Secrets Manager signing configuration
 Conditions:
   IsJava25: !Equals [!Ref LambdaRuntime, java25]
+  IsJavaSnapStartRuntime: !Or
+    - !Equals [!Ref LambdaRuntime, java21]
+    - !Equals [!Ref LambdaRuntime, java25]
   RefreshableTargets: !Equals [!Ref RefreshableWorkerTargets, 'true']
   HasWorkerTargets: !And [!Not [!Condition RefreshableTargets], !Not [!Equals [!Join ['', !Ref WorkerAliasArns], '']]]
   HasRetainedWorkerTargets: !And [!Not [!Condition RefreshableTargets], !Not [!Equals [!Join ['', !Ref RetainedWorkerTargetGrants], '']]]
@@ -400,6 +403,10 @@ Resources:
       Role: !GetAtt DriverRole.Arn
       MemorySize: !Ref DriverMemorySize
       Timeout: 900
+      SnapStart: !If
+        - IsJavaSnapStartRuntime
+        - ApplyOn: PublishedVersions
+        - !Ref 'AWS::NoValue'
       DeadLetterConfig: {TargetArn: !GetAtt DurableDlq.Arn}
       DurableConfig:
         ExecutionTimeout: !Ref DurableExecutionTimeoutSeconds
@@ -442,6 +449,10 @@ Resources:
       Role: !GetAtt DriverRole.Arn
       MemorySize: !Ref IngressMemorySize
       Timeout: !Ref IngressTimeoutSeconds
+      SnapStart: !If
+        - IsJavaSnapStartRuntime
+        - ApplyOn: PublishedVersions
+        - !Ref 'AWS::NoValue'
       Environment:
         Variables:
           TPF_AWS_DURABLE_PUBLICATION_ID: !Ref PlatformPublication
@@ -471,6 +482,10 @@ Resources:
       Role: !GetAtt CoordinationRole.Arn
       Timeout: !Ref CoordinatorTimeoutSeconds
       MemorySize: !Ref CoordinatorMemorySize
+      SnapStart: !If
+        - IsJavaSnapStartRuntime
+        - ApplyOn: PublishedVersions
+        - !Ref 'AWS::NoValue'
       Code: {S3Bucket: !Ref CodeBucket, S3Key: !Ref ActionCodeKey, S3ObjectVersion: !Ref ActionCodeObjectVersion}
       Handler: io.quarkus.amazon.lambda.runtime.QuarkusStreamHandler::handleRequest
       Environment:
@@ -531,6 +546,10 @@ Resources:
       Role: !GetAtt CoordinationRole.Arn
       Timeout: !Ref CoordinatorTimeoutSeconds
       MemorySize: !Ref WorkMemorySize
+      SnapStart: !If
+        - IsJavaSnapStartRuntime
+        - ApplyOn: PublishedVersions
+        - !Ref 'AWS::NoValue'
       Code: {S3Bucket: !Ref CodeBucket, S3Key: !Ref ActionCodeKey, S3ObjectVersion: !Ref ActionCodeObjectVersion}
       Handler: io.quarkus.amazon.lambda.runtime.QuarkusStreamHandler::handleRequest
       Environment:
@@ -596,6 +615,10 @@ Resources:
       Role: !GetAtt CoordinationRole.Arn
       Timeout: !Ref CoordinatorTimeoutSeconds
       MemorySize: !Ref CoordinatorMemorySize
+      SnapStart: !If
+        - IsJavaSnapStartRuntime
+        - ApplyOn: PublishedVersions
+        - !Ref 'AWS::NoValue'
       Code: {S3Bucket: !Ref CodeBucket, S3Key: !Ref ActionCodeKey, S3ObjectVersion: !Ref ActionCodeObjectVersion}
       Handler: io.quarkus.amazon.lambda.runtime.QuarkusStreamHandler::handleRequest
       Environment:
@@ -656,6 +679,10 @@ Resources:
       Role: !GetAtt CoordinationRole.Arn
       Timeout: !Ref CoordinatorTimeoutSeconds
       MemorySize: !Ref CoordinatorMemorySize
+      SnapStart: !If
+        - IsJavaSnapStartRuntime
+        - ApplyOn: PublishedVersions
+        - !Ref 'AWS::NoValue'
       Code: {S3Bucket: !Ref CodeBucket, S3Key: !Ref ActionCodeKey, S3ObjectVersion: !Ref ActionCodeObjectVersion}
       Handler: io.quarkus.amazon.lambda.runtime.QuarkusStreamHandler::handleRequest
       Environment:
@@ -716,6 +743,10 @@ Resources:
       Role: !GetAtt CoordinationRole.Arn
       Timeout: !Ref CoordinatorTimeoutSeconds
       MemorySize: !Ref CoordinatorMemorySize
+      SnapStart: !If
+        - IsJavaSnapStartRuntime
+        - ApplyOn: PublishedVersions
+        - !Ref 'AWS::NoValue'
       Code: {S3Bucket: !Ref CodeBucket, S3Key: !Ref ActionCodeKey, S3ObjectVersion: !Ref ActionCodeObjectVersion}
       Handler: io.quarkus.amazon.lambda.runtime.QuarkusStreamHandler::handleRequest
       Environment:
@@ -776,6 +807,10 @@ Resources:
       Role: !GetAtt CoordinationRole.Arn
       Timeout: !Ref CoordinatorTimeoutSeconds
       MemorySize: !Ref CoordinatorMemorySize
+      SnapStart: !If
+        - IsJavaSnapStartRuntime
+        - ApplyOn: PublishedVersions
+        - !Ref 'AWS::NoValue'
       Code: {S3Bucket: !Ref CodeBucket, S3Key: !Ref ActionCodeKey, S3ObjectVersion: !Ref ActionCodeObjectVersion}
       Handler: io.quarkus.amazon.lambda.runtime.QuarkusStreamHandler::handleRequest
       Environment:
@@ -836,6 +871,10 @@ Resources:
       Role: !GetAtt CoordinationRole.Arn
       Timeout: !Ref CoordinatorTimeoutSeconds
       MemorySize: !Ref CoordinatorMemorySize
+      SnapStart: !If
+        - IsJavaSnapStartRuntime
+        - ApplyOn: PublishedVersions
+        - !Ref 'AWS::NoValue'
       Code: {S3Bucket: !Ref CodeBucket, S3Key: !Ref ActionCodeKey, S3ObjectVersion: !Ref ActionCodeObjectVersion}
       Handler: io.quarkus.amazon.lambda.runtime.QuarkusStreamHandler::handleRequest
       Environment:
@@ -896,6 +935,10 @@ Resources:
       Role: !GetAtt CoordinationRole.Arn
       Timeout: !Ref CoordinatorTimeoutSeconds
       MemorySize: !Ref CoordinatorMemorySize
+      SnapStart: !If
+        - IsJavaSnapStartRuntime
+        - ApplyOn: PublishedVersions
+        - !Ref 'AWS::NoValue'
       Code: {S3Bucket: !Ref CodeBucket, S3Key: !Ref LifecycleCodeKey, S3ObjectVersion: !Ref LifecycleCodeObjectVersion}
       Handler: io.quarkus.amazon.lambda.runtime.QuarkusStreamHandler::handleRequest
       Environment:
