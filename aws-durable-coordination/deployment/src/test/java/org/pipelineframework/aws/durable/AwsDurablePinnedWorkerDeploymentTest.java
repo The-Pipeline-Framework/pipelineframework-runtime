@@ -25,7 +25,7 @@ class AwsDurablePinnedWorkerDeploymentTest {
             assertEquals("HasCustomWorkerHandler", handlerExpr.required(0).asText());
             assertEquals("WorkerHandler", handlerExpr.required(1).asText());
             var defaultHandlerBranch = handlerExpr.required(2);
-            assertEquals("IsNodejs22Runtime", defaultHandlerBranch.required(0).asText());
+            assertEquals("IsPolyglotRuntime", defaultHandlerBranch.required(0).asText());
             assertEquals("index.handler", defaultHandlerBranch.required(1).asText());
             assertEquals("org.pipelineframework.aws.durable.AwsDurableBoundedWorkerStreamHandler::handleRequest",
                 defaultHandlerBranch.required(2).asText());
@@ -250,6 +250,25 @@ class AwsDurablePinnedWorkerDeploymentTest {
                 (org.yaml.snakeyaml.nodes.MappingNode) ((org.yaml.snakeyaml.nodes.SequenceNode)
                     navigate(root, "Rules", "ConnectorHostRequiresCompleteConfig", "Assertions")).getValue().get(1),
                 "Assert");
+            var polyglotRequiresRuntimeAssert = findValue(
+                (org.yaml.snakeyaml.nodes.MappingNode) ((org.yaml.snakeyaml.nodes.SequenceNode)
+                    navigate(root, "Rules", "PolyglotProtocolRequiresPolyglotRuntime", "Assertions")).getValue().getFirst(),
+                "Assert");
+            var polyglotRuntimeCondition = navigate(root, "Rules", "PolyglotRuntimeUsesPolyglotProtocol", "RuleCondition");
+            var polyglotRuntimeAssert = findValue(
+                (org.yaml.snakeyaml.nodes.MappingNode) ((org.yaml.snakeyaml.nodes.SequenceNode)
+                    navigate(root, "Rules", "PolyglotRuntimeUsesPolyglotProtocol", "Assertions")).getValue().getFirst(),
+                "Assert");
+
+            // Polyglot protocol/runtime rules cover both nodejs22.x and python3.13 while rejecting Java.
+            assertTrue(evalBool(polyglotRequiresRuntimeAssert, Map.of("WorkerRuntime", "nodejs22.x"), conditions));
+            assertTrue(evalBool(polyglotRequiresRuntimeAssert, Map.of("WorkerRuntime", "python3.13"), conditions));
+            assertFalse(evalBool(polyglotRequiresRuntimeAssert, Map.of("WorkerRuntime", "java25"), conditions));
+            assertTrue(evalBool(polyglotRuntimeCondition, Map.of("WorkerRuntime", "nodejs22.x"), conditions));
+            assertTrue(evalBool(polyglotRuntimeCondition, Map.of("WorkerRuntime", "python3.13"), conditions));
+            assertFalse(evalBool(polyglotRuntimeCondition, Map.of("WorkerRuntime", "java25"), conditions));
+            assertTrue(evalBool(polyglotRuntimeAssert, Map.of("WorkerProtocol", "tpf-polyglot-host-v1"), conditions));
+            assertFalse(evalBool(polyglotRuntimeAssert, Map.of("WorkerProtocol", "tpf-rest-worker-v1"), conditions));
 
             String readUri = "s3://tpf-releases-us-east-2/tpf/dependency-bindings/" + "a".repeat(24) + "/read-" + "b".repeat(64) + ".json";
             var disabledRead = Map.<String, String>ofEntries(
@@ -372,15 +391,32 @@ class AwsDurablePinnedWorkerDeploymentTest {
             assertTrue(evalCondition("IsJavaSnapStartRuntime", Map.of("WorkerRuntime", "java21"), conditions));
             assertTrue(evalCondition("IsJavaSnapStartRuntime", Map.of("WorkerRuntime", "java25"), conditions));
             assertFalse(evalCondition("IsJavaSnapStartRuntime", Map.of("WorkerRuntime", "nodejs22.x"), conditions));
+            assertFalse(evalCondition("IsJavaSnapStartRuntime", Map.of("WorkerRuntime", "python3.13"), conditions));
             assertFalse(evalCondition("IsJavaSnapStartRuntime", Map.of("WorkerRuntime", "provided.al2023"), conditions));
             assertTrue(evalCondition("IsNodejs22Runtime", Map.of("WorkerRuntime", "nodejs22.x"), conditions));
+            assertFalse(evalCondition("IsNodejs22Runtime", Map.of("WorkerRuntime", "python3.13"), conditions));
             assertFalse(evalCondition("IsNodejs22Runtime", Map.of("WorkerRuntime", "java25"), conditions));
-            assertFalse(evalCondition("JavaGetsDependencyManagedPolicies",
-                Map.of("WorkerRuntime", "nodejs22.x", "DependencyManagedPolicyArnsCsv", "arn:aws:iam::1:policy/p"), conditions));
-            assertFalse(evalCondition("JavaGetsAppRuntimeParameters",
-                Map.of("WorkerRuntime", "nodejs22.x", "AppSecretsParameterArn", "arn:aws:ssm:us-east-2:1:parameter/s"), conditions));
-            assertFalse(evalCondition("JavaGetsDependencyBindingsS3",
-                Map.of("WorkerRuntime", "nodejs22.x", "DependencyBindingsS3Uri", "s3://b/k"), conditions));
+            assertTrue(evalCondition("IsPython313Runtime", Map.of("WorkerRuntime", "python3.13"), conditions));
+            assertFalse(evalCondition("IsPython313Runtime", Map.of("WorkerRuntime", "nodejs22.x"), conditions));
+            assertFalse(evalCondition("IsPython313Runtime", Map.of("WorkerRuntime", "java25"), conditions));
+            assertTrue(evalCondition("IsPolyglotRuntime", Map.of("WorkerRuntime", "nodejs22.x"), conditions));
+            assertTrue(evalCondition("IsPolyglotRuntime", Map.of("WorkerRuntime", "python3.13"), conditions));
+            assertFalse(evalCondition("IsPolyglotRuntime", Map.of("WorkerRuntime", "java21"), conditions));
+            assertFalse(evalCondition("IsPolyglotRuntime", Map.of("WorkerRuntime", "java25"), conditions));
+            assertTrue(evalCondition("DeployConnectorHost",
+                Map.of("WorkerRuntime", "python3.13", "EnableConnectorHost", "true"), conditions));
+            assertTrue(evalCondition("DeployConnectorHost",
+                Map.of("WorkerRuntime", "nodejs22.x", "EnableConnectorHost", "true"), conditions));
+            assertFalse(evalCondition("DeployConnectorHost",
+                Map.of("WorkerRuntime", "java25", "EnableConnectorHost", "true"), conditions));
+            for (String polyRuntime : Set.of("nodejs22.x", "python3.13")) {
+                assertFalse(evalCondition("JavaGetsDependencyManagedPolicies",
+                    Map.of("WorkerRuntime", polyRuntime, "DependencyManagedPolicyArnsCsv", "arn:aws:iam::1:policy/p"), conditions));
+                assertFalse(evalCondition("JavaGetsAppRuntimeParameters",
+                    Map.of("WorkerRuntime", polyRuntime, "AppSecretsParameterArn", "arn:aws:ssm:us-east-2:1:parameter/s"), conditions));
+                assertFalse(evalCondition("JavaGetsDependencyBindingsS3",
+                    Map.of("WorkerRuntime", polyRuntime, "DependencyBindingsS3Uri", "s3://b/k"), conditions));
+            }
 
             var snapStart = navigate(root, "Resources", "WorkerFunction", "Properties", "SnapStart");
             assertEquals("!If", snapStart.getTag().getValue());
@@ -416,7 +452,7 @@ class AwsDurablePinnedWorkerDeploymentTest {
         }
         assertTrue(raw.length < 51_200, "aws-durable-pinned-worker.yaml must stay under 51,200B inline CFN limit; was " + raw.length);
         String text = new String(raw, java.nio.charset.StandardCharsets.UTF_8);
-        assertTrue(text.contains("AllowedValues: [java21, java25, nodejs22.x]"));
+        assertTrue(text.contains("AllowedValues: [java21, java25, nodejs22.x, python3.13]"));
         assertTrue(text.contains("AllowedValues: [tpf-rest-worker-v1, tpf-polyglot-host-v1]"));
         assertTrue(text.contains("ConnectorRole:"));
         assertTrue(text.contains("ConnectorFunction:"));
@@ -463,10 +499,14 @@ class AwsDurablePinnedWorkerDeploymentTest {
             var guardExpr = findValue(readEnv, "PIPELINE_HOST_READ_QUERY_GUARD_ENABLED");
             assertEquals("!If", guardExpr.getTag().getValue());
             var guardBranch = assertInstanceOf(org.yaml.snakeyaml.nodes.SequenceNode.class, guardExpr).getValue();
-            assertEquals("IsNodejs22Runtime", assertInstanceOf(org.yaml.snakeyaml.nodes.ScalarNode.class, guardBranch.get(0)).getValue());
+            assertEquals("IsPolyglotRuntime", assertInstanceOf(org.yaml.snakeyaml.nodes.ScalarNode.class, guardBranch.get(0)).getValue());
             assertEquals("true", assertInstanceOf(org.yaml.snakeyaml.nodes.ScalarNode.class, guardBranch.get(1)).getValue());
             assertEquals("AWS::NoValue", assertInstanceOf(org.yaml.snakeyaml.nodes.ScalarNode.class, guardBranch.get(2)).getValue());
-            // ReadFunction SnapStart on Java only, default handler read.handler on nodejs22.x
+            // ConnectorFunction runtime must parameterize WorkerRuntime (never hardcode nodejs22.x).
+            var connRuntime = navigate(root, "Resources", "ConnectorFunction", "Properties", "Runtime");
+            assertEquals("!Ref", connRuntime.getTag().getValue());
+            assertEquals("WorkerRuntime", assertInstanceOf(org.yaml.snakeyaml.nodes.ScalarNode.class, connRuntime).getValue());
+            // ReadFunction SnapStart on Java only, default handler read.handler on polyglot runtimes
             var readSnapStart = navigate(root, "Resources", "ReadFunction", "Properties", "SnapStart");
             assertEquals("!If", readSnapStart.getTag().getValue());
             var readHandler = navigate(root, "Resources", "ReadFunction", "Properties", "Handler");
@@ -475,6 +515,8 @@ class AwsDurablePinnedWorkerDeploymentTest {
                     ((org.yaml.snakeyaml.nodes.SequenceNode) readHandler).getValue().get(0)).getValue());
             var readHandlerInner = ((org.yaml.snakeyaml.nodes.SequenceNode)
                 ((org.yaml.snakeyaml.nodes.SequenceNode) readHandler).getValue().get(2)).getValue();
+            assertEquals("IsPolyglotRuntime",
+                assertInstanceOf(org.yaml.snakeyaml.nodes.ScalarNode.class, readHandlerInner.get(0)).getValue());
             assertEquals("read.handler",
                 assertInstanceOf(org.yaml.snakeyaml.nodes.ScalarNode.class, readHandlerInner.get(1)).getValue());
         }
