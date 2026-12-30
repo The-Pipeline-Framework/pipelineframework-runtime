@@ -47,7 +47,7 @@ Parameters:
     Type: Number
     Default: 30
     AllowedValues: [1, 3, 5, 7, 14, 30, 60, 90, 120, 150, 180, 365, 400, 545, 731, 1096, 1827, 2192, 2557, 2922, 3288, 3653]
-  WorkerMaxLogBytesPerInvoke: {Type: Number, Default: 65536, MinValue: 0, MaxValue: 65536}
+  WorkerMaxLogBytesPerInvoke: {Type: Number, Default: 65536, MinValue: 1, MaxValue: 65536}
   EnableReadQueries: {Type: String, Default: 'false', AllowedValues: ['true', 'false']}
   ReadHandler: {Type: String, Default: '', AllowedPattern: '^$|^[A-Za-z0-9_./:-]{1,128}$'}
   ReadQueryInvokerRoleArn: {Type: String, Default: ''}
@@ -398,7 +398,7 @@ Resources:
           TPF_AWS_DURABLE_APP_CONFIG_PARAMETER_VERSION: !If [JavaGetsAppRuntimeParameters, !If [HasAppConfigParameter, !Ref AppConfigParameterVersion, !Ref 'AWS::NoValue'], !Ref 'AWS::NoValue']
           TPF_AWS_DURABLE_APP_SECRETS_PARAMETER_ARN: !If [JavaGetsAppRuntimeParameters, !If [HasAppSecretsParameter, !Ref AppSecretsParameterArn, !Ref 'AWS::NoValue'], !Ref 'AWS::NoValue']
           TPF_AWS_DURABLE_APP_SECRETS_PARAMETER_VERSION: !If [JavaGetsAppRuntimeParameters, !If [HasAppSecretsParameter, !Ref AppSecretsParameterVersion, !Ref 'AWS::NoValue'], !Ref 'AWS::NoValue']
-          TPF_DEPENDENCY_BINDINGS_JSON: !If [JavaGetsAppRuntimeParameters, !If [HasInlineDependencyBindings, !Ref DependencyBindingsJson, !Ref 'AWS::NoValue'], !Ref 'AWS::NoValue']
+          TPF_DEPENDENCY_BINDINGS_JSON: !If [IsJavaSnapStartRuntime, !If [HasInlineDependencyBindings, !Ref DependencyBindingsJson, !Ref 'AWS::NoValue'], !Ref 'AWS::NoValue']
           TPF_DEPENDENCY_BINDINGS_S3_URI: !If [JavaGetsDependencyBindingsS3, !Ref DependencyBindingsS3Uri, !Ref 'AWS::NoValue']
           TPF_DEPENDENCY_BINDINGS_S3_VERSION_ID: !If [JavaGetsDependencyBindingsS3, !Ref DependencyBindingsS3VersionId, !Ref 'AWS::NoValue']
           TPF_DEPENDENCY_BINDINGS_DIGEST: !If [IsJavaSnapStartRuntime, !If [HasDependencyBindings, !Ref DependencyBindingsDigest, !Ref 'AWS::NoValue'], !Ref 'AWS::NoValue']

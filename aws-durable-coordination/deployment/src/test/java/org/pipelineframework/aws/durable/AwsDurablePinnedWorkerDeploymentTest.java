@@ -523,10 +523,24 @@ class AwsDurablePinnedWorkerDeploymentTest {
                     assertInstanceOf(org.yaml.snakeyaml.nodes.ScalarNode.class, pattern).getValue(),
                     "Missing safe AllowedPattern on " + handlerParam);
             }
-            var maxLog = findValue(
-                assertInstanceOf(org.yaml.snakeyaml.nodes.MappingNode.class, findValue(parameters, "WorkerMaxLogBytesPerInvoke")),
-                "MaxValue");
-            assertEquals("65536", assertInstanceOf(org.yaml.snakeyaml.nodes.ScalarNode.class, maxLog).getValue());
+            var workerMaxLog = assertInstanceOf(org.yaml.snakeyaml.nodes.MappingNode.class,
+                findValue(parameters, "WorkerMaxLogBytesPerInvoke"));
+            assertEquals("1", assertInstanceOf(org.yaml.snakeyaml.nodes.ScalarNode.class,
+                findValue(workerMaxLog, "MinValue")).getValue());
+            assertEquals("65536", assertInstanceOf(org.yaml.snakeyaml.nodes.ScalarNode.class,
+                findValue(workerMaxLog, "MaxValue")).getValue());
+
+            var workerEnv = assertInstanceOf(org.yaml.snakeyaml.nodes.MappingNode.class,
+                navigate(root, "Resources", "WorkerFunction", "Properties", "Environment", "Variables"));
+            var bindingsJsonIf = assertInstanceOf(org.yaml.snakeyaml.nodes.SequenceNode.class,
+                findValue(workerEnv, "TPF_DEPENDENCY_BINDINGS_JSON"));
+            assertEquals("!If", findValue(workerEnv, "TPF_DEPENDENCY_BINDINGS_JSON").getTag().getValue());
+            assertEquals("IsJavaSnapStartRuntime",
+                assertInstanceOf(org.yaml.snakeyaml.nodes.ScalarNode.class, bindingsJsonIf.getValue().get(0)).getValue(),
+                "TPF_DEPENDENCY_BINDINGS_JSON must be gated on IsJavaSnapStartRuntime so IAM_GRANT-only Java workers keep bindings");
+            var innerIf = assertInstanceOf(org.yaml.snakeyaml.nodes.SequenceNode.class, bindingsJsonIf.getValue().get(1));
+            assertEquals("HasInlineDependencyBindings",
+                assertInstanceOf(org.yaml.snakeyaml.nodes.ScalarNode.class, innerIf.getValue().get(0)).getValue());
         }
     }
 

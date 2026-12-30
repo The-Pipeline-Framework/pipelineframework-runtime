@@ -633,6 +633,144 @@ class PolyglotDirectTransitionDispatcherTest {
         }
     }
 
+    @Test
+    void warmCacheHitPreparesConnectorSharedSecretRef() throws Exception {
+        var contract = sampleTier2ConnectorRelease().contract();
+        var release = polyReleaseRecord("poly-conn", "sha256:" + "3".repeat(64),
+            List.of("Lookup Rate", "Record Quote"), contract);
+        var binding = new org.pipelineframework.orchestrator.release.PipelineReleaseEntryBinding(
+            "tenant-1", "poly-conn", "sha256:" + "3".repeat(64), "1.0.0", "ts-worker",
+            "ts-worker", "sha256:" + "a".repeat(64), "aws-durable-lambda", "arn:aws:lambda:us-east-2:1:function:poly",
+            "sha256:" + "c".repeat(64), "op-1",
+            Optional.of(new org.pipelineframework.orchestrator.release.PipelineReleaseDispatchBinding(
+                "rest", baseUri.toString(), "fixture:secret", "poly-w")));
+
+        AtomicInteger entryBindingReads = new AtomicInteger();
+        var releases = new InMemoryPipelineReleaseRegistry() {
+            @Override
+            public io.smallrye.mutiny.Uni<Optional<org.pipelineframework.orchestrator.release.PipelineReleaseEntryBinding>>
+            getEntryBinding(String tenant, String pipeline, String cv, String rv, String entry) {
+                entryBindingReads.incrementAndGet();
+                return super.getEntryBinding(tenant, pipeline, cv, rv, entry);
+            }
+        };
+        releases.register(release).await().indefinitely();
+        releases.registerEntryBinding(binding).await().indefinitely();
+
+        var workers = new InMemoryPipelineWorkerRegistry();
+        workers.register(new PipelineWorkerRegistration("tenant-1", "poly-conn", "sha256:" + "3".repeat(64), "1.0.0",
+            "poly-w", "rest", baseUri.toString(), "ts-worker", "sha256:" + "a".repeat(64)), System.currentTimeMillis())
+            .await().indefinitely();
+
+        var targetCfg = new SmallRyeConfigBuilder()
+            .withMapping(PipelineOrchestratorConfig.class)
+            .withValidateUnknown(false)
+            .withDefaultValue("pipeline.orchestrator.mode", "QUEUE_ASYNC")
+            .withDefaultValue("pipeline.orchestrator.strict-startup", "false")
+            .withDefaultValue("pipeline.orchestrator.worker.targeting-mode", "registered-rest")
+            .withDefaultValue("pipeline.orchestrator.worker.allow-loopback-http", "true")
+            .withDefaultValue("pipeline.orchestrator.worker.targets.poly.tenant-id", "tenant-1")
+            .withDefaultValue("pipeline.orchestrator.worker.targets.poly.pipeline-id", "poly-conn")
+            .withDefaultValue("pipeline.orchestrator.worker.targets.poly.contract-version", "sha256:" + "3".repeat(64))
+            .withDefaultValue("pipeline.orchestrator.worker.targets.poly.release-version", "1.0.0")
+            .withDefaultValue("pipeline.orchestrator.worker.targets.poly.entry-id", "ts-worker")
+            .withDefaultValue("pipeline.orchestrator.worker.targets.poly.worker-id", "poly-w")
+            .withDefaultValue("pipeline.orchestrator.worker.targets.poly.endpoint", baseUri.toString())
+            .withDefaultValue("pipeline.orchestrator.worker.targets.poly.shared-secret-ref", "fixture:secret")
+            .withDefaultValue("pipeline.orchestrator.worker.targets.poly.worker-protocol",
+                PipelineReleaseDeployment.WORKER_PROTOCOL_POLYGLOT_HOST_V1)
+            .withDefaultValue("pipeline.orchestrator.worker.targets.poly.connector-endpoint", baseUri.toString())
+            .withDefaultValue("pipeline.orchestrator.worker.targets.poly.connector-shared-secret-ref", "fixture:conn")
+            .withDefaultValue("pipeline.orchestrator.worker.targets.poly.artifact-id", "ts-worker")
+            .withDefaultValue("pipeline.orchestrator.worker.targets.poly.artifact-digest", "sha256:" + "a".repeat(64))
+            .build().getConfigMapping(PipelineOrchestratorConfig.class);
+        Map<String, PipelineOrchestratorConfig.RegisteredRestTargetConfig> targetMap = targetCfg.worker().targets();
+
+        var runtimeCfg = new SmallRyeConfigBuilder()
+            .withMapping(PipelineOrchestratorConfig.class)
+            .withValidateUnknown(false)
+            .withDefaultValue("pipeline.orchestrator.mode", "QUEUE_ASYNC")
+            .withDefaultValue("pipeline.orchestrator.strict-startup", "false")
+            .withDefaultValue("pipeline.orchestrator.control-plane.payload-materialization", "SERIALIZED")
+            .withDefaultValue("pipeline.orchestrator.worker.targeting-mode", "registered-rest")
+            .withDefaultValue("pipeline.orchestrator.worker.allow-loopback-http", "true")
+            .build().getConfigMapping(PipelineOrchestratorConfig.class);
+
+        List<String> preparedRefs = new java.util.concurrent.CopyOnWriteArrayList<>();
+        RegisteredRestWorkerTargetSource source = new RegisteredRestWorkerTargetSource() {
+            @Override public boolean enabled() { return true; }
+            @Override public io.smallrye.mutiny.Uni<Map<String, PipelineOrchestratorConfig.RegisteredRestTargetConfig>> snapshot() {
+                return io.smallrye.mutiny.Uni.createFrom().item(targetMap);
+            }
+            @Override public io.smallrye.mutiny.Uni<Void> prepareCredential(String reference) {
+                preparedRefs.add(reference);
+                return io.smallrye.mutiny.Uni.createFrom().voidItem();
+            }
+        };
+
+        var targets = new RegisteredRestWorkerTargets();
+        targets.config = runtimeCfg;
+        targets.releases = releases;
+        targets.workers = workers;
+        targets.targetSources = singleInstance(source);
+
+        var cmd = new ExecutionCreateCommand(
+            "tenant-1", "exec-warm", "poly-conn", "sha256:" + "3".repeat(64), "1.0.0",
+            Map.of("value", 1), ExecutionResultShape.SINGLE, Optional.of("Amount"),
+            0, Optional.empty(), System.currentTimeMillis(), System.currentTimeMillis() / 1000L + 60);
+
+        // Cold call populates verifiedTargets and prepares both worker + connector credentials.
+        targets.pinAdmission(cmd).await().atMost(Duration.ofSeconds(10));
+        assertEquals(1, entryBindingReads.get());
+        assertEquals(List.of("fixture:secret", "fixture:conn"), preparedRefs);
+
+        // Warm-cache hit skips getEntryBinding but MUST still prepare connectorSharedSecretRef.
+        preparedRefs.clear();
+        targets.pinAdmission(cmd).await().atMost(Duration.ofSeconds(10));
+        assertEquals(1, entryBindingReads.get(), "Second call must hit verifiedTargets warm cache");
+        assertEquals(List.of("fixture:secret", "fixture:conn"), preparedRefs);
+    }
+
+    @Test
+    void oneToManyRejectsStreamExceedingMaxStreamItems() {
+        server.createContext("/tpf/functions/expand-items/stream", exchange -> {
+            exchange.getRequestBody().readAllBytes();
+            StringBuilder ndjson = new StringBuilder();
+            for (int i = 0; i < PolyglotDirectTransitionDispatcher.MAX_STREAM_ITEMS + 1; i++) {
+                ndjson.append("{\"event\":\"item\",\"outputTypeId\":\"Amount\",\"payload\":{\"value\":")
+                    .append(i).append("}}\n");
+            }
+            ndjson.append("{\"event\":\"complete\"}\n");
+            byte[] out = ndjson.toString().getBytes(StandardCharsets.UTF_8);
+            exchange.getResponseHeaders().add("Content-Type", "application/x-ndjson");
+            exchange.sendResponseHeaders(200, out.length);
+            exchange.getResponseBody().write(out);
+            exchange.close();
+        });
+
+        var expandContract = new PipelineContractDescriptor(
+            3, "poly-expand", "sha256:" + "8".repeat(64), "hash", "FUNCTION", "REST", null, false, "MONOLITH",
+            List.of(new PipelineBundleStepDescriptor(0, "Expand Items", "internal", "ONE_TO_MANY",
+                "Amount", "Amount", "", "", Map.of())),
+            new PipelineBundleCapabilities(true, List.of("rest")),
+            amountCanonicalTypes(), "fp-cat", null, List.of(), List.of(), List.of(), Map.of(), null);
+        var release = polyReleaseRecord("poly-expand", "sha256:" + "8".repeat(64), List.of("Expand Items"), expandContract);
+        var dispatcher = new PolyglotDirectTransitionDispatcher(
+            new InMemoryForeignDispatchIntentStore(),
+            (builder, body) -> builder.header("Authorization", "AWS4-HMAC-SHA256 test"),
+            true, Duration.ofSeconds(10), 1024 * 1024);
+        var command = new TransitionCommandEnvelope(
+            "tenant-1", "exec-overflow", "poly-expand", "sha256:" + "8".repeat(64), "1.0.0",
+            0, -1, 1, ExecutionResultShape.MATERIALIZED_MULTI, 1L, "tk-overflow", "trace-overflow",
+            "Amount", JsonDurablePayloadCodec.ENCODING, "{\"value\":1}");
+
+        TransitionWorkerFailureException err = assertThrows(TransitionWorkerFailureException.class, () ->
+            dispatcher.executeTransitionWithSecret(command, release, baseUri, SECRET, null)
+                .await().atMost(Duration.ofSeconds(10)));
+        assertTrue(err.getMessage().contains("exceeded maximum of " + PolyglotDirectTransitionDispatcher.MAX_STREAM_ITEMS + " items"),
+            "Unexpected error message: " + err.getMessage());
+    }
+
     private static PipelineReleaseRecord sampleJavaRelease() {
         var contract = new PipelineContractDescriptor(1, "java-pipe", "sha256:" + "2".repeat(64), "hash",
             "COMPUTE", "REST", "java-worker", false, "monolith",
