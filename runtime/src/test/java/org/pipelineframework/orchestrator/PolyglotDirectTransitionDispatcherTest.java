@@ -1,0 +1,624 @@
+package org.pipelineframework.orchestrator;
+
+import static org.junit.jupiter.api.Assertions.*;
+
+import java.net.InetSocketAddress;
+import java.net.URI;
+import java.nio.charset.StandardCharsets;
+import java.time.Duration;
+import java.util.Iterator;
+import java.util.List;
+import java.util.Map;
+import java.util.Optional;
+import java.util.Set;
+import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.CompletionStage;
+import java.util.concurrent.Executors;
+import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.concurrent.atomic.AtomicInteger;
+import java.util.concurrent.atomic.AtomicReference;
+
+import com.sun.net.httpserver.HttpServer;
+import io.smallrye.config.SmallRyeConfigBuilder;
+import jakarta.enterprise.inject.Instance;
+import jakarta.enterprise.util.TypeLiteral;
+import org.junit.jupiter.api.AfterEach;
+import org.junit.jupiter.api.BeforeEach;
+import org.junit.jupiter.api.Test;
+import org.pipelineframework.command.CommandStepSupport;
+import org.pipelineframework.command.InMemoryCommandEffectStore;
+import org.pipelineframework.config.pipeline.PipelineJson;
+import org.pipelineframework.connector.CommandCapabilities;
+import org.pipelineframework.connector.CommandConfirmation;
+import org.pipelineframework.connector.CommandInvocation;
+import org.pipelineframework.connector.CommandMachineConfirmation;
+import org.pipelineframework.connector.CommandOperation;
+import org.pipelineframework.connector.CommandOutcome;
+import org.pipelineframework.connector.ConnectorBindingDefinition;
+import org.pipelineframework.connector.ConnectorBindingName;
+import org.pipelineframework.connector.ConnectorBindingRegistry;
+import org.pipelineframework.connector.ConnectorConfigSchema;
+import org.pipelineframework.connector.ConnectorConfigurationDocument;
+import org.pipelineframework.connector.ConnectorOperation;
+import org.pipelineframework.connector.ConnectorProvider;
+import org.pipelineframework.connector.ConnectorProviderId;
+import org.pipelineframework.connector.ConnectorProviderVersion;
+import org.pipelineframework.connector.ConnectorRegistry;
+import org.pipelineframework.connector.ConnectorRuntimeContext;
+import org.pipelineframework.connector.QueryCapabilities;
+import org.pipelineframework.connector.QueryInvocation;
+import org.pipelineframework.connector.QueryOperation;
+import org.pipelineframework.connector.QueryOutcome;
+import org.pipelineframework.invocation.PipelineInvocationRuntime;
+import org.pipelineframework.orchestrator.release.InMemoryPipelineReleaseRegistry;
+import org.pipelineframework.orchestrator.release.PipelineContractDescriptor;
+import org.pipelineframework.orchestrator.release.PipelineContractDescriptorLoader;
+import org.pipelineframework.orchestrator.release.PipelineReleaseArtifactDescriptor;
+import org.pipelineframework.orchestrator.release.PipelineReleaseDeployment;
+import org.pipelineframework.orchestrator.release.PipelineReleaseDescriptor;
+import org.pipelineframework.orchestrator.release.PipelineReleaseRecord;
+import org.pipelineframework.orchestrator.release.PipelineReleaseStatus;
+import org.pipelineframework.orchestrator.worker.InMemoryPipelineWorkerRegistry;
+import org.pipelineframework.orchestrator.worker.PipelineWorkerCapability;
+import org.pipelineframework.orchestrator.worker.PipelineWorkerRegistration;
+import org.pipelineframework.query.InMemoryQueryCaptureStore;
+import org.pipelineframework.query.QueryStepSupport;
+import tools.jackson.databind.JsonNode;
+import tools.jackson.databind.ObjectMapper;
+
+class PolyglotDirectTransitionDispatcherTest {
+
+    private static final String SECRET = "direct-polyglot-secret-0123456789";
+    private static final String CONNECTOR_SECRET = "direct-connector-secret-9876543210";
+    private static final ObjectMapper JSON = PipelineJson.mapper();
+
+    private HttpServer server;
+    private URI baseUri;
+    private final AtomicInteger calls = new AtomicInteger();
+    private final AtomicInteger queryCalls = new AtomicInteger();
+    private final AtomicInteger commandCalls = new AtomicInteger();
+    private final AtomicInteger javaWorkerCalls = new AtomicInteger();
+    private final AtomicBoolean sigV4HeaderSeen = new AtomicBoolean();
+    private final AtomicBoolean connSigV4HeaderSeen = new AtomicBoolean();
+    private final AtomicBoolean connQueryHmacVerified = new AtomicBoolean();
+    private final AtomicBoolean connCommandHmacVerified = new AtomicBoolean();
+    private final AtomicReference<String> seenQueryOpHeader = new AtomicReference<>();
+    private final AtomicReference<String> seenCommandOpHeader = new AtomicReference<>();
+    private final AtomicReference<String> seenIdempotencyHeader = new AtomicReference<>();
+    private final AtomicReference<String> seenQueryBody = new AtomicReference<>();
+    private final AtomicReference<String> seenCommandBody = new AtomicReference<>();
+
+    @BeforeEach
+    void setUp() throws Exception {
+        server = HttpServer.create(new InetSocketAddress("127.0.0.1", 0), 0);
+        server.setExecutor(Executors.newCachedThreadPool());
+        server.createContext("/tpf/functions/double-amount", exchange -> {
+            calls.incrementAndGet();
+            if ("AWS4-HMAC-SHA256 test".equals(exchange.getRequestHeaders().getFirst("Authorization"))) {
+                sigV4HeaderSeen.set(true);
+            }
+            exchange.getRequestBody().readAllBytes();
+            writeJson(exchange, 200, "{\"status\":\"OK\",\"outputTypeId\":\"Amount\",\"payload\":{\"value\":42}}");
+        });
+        server.createContext("/tpf/connector/query/lookup-rate", exchange -> {
+            queryCalls.incrementAndGet();
+            byte[] body = exchange.getRequestBody().readAllBytes();
+            seenQueryBody.set(new String(body, StandardCharsets.UTF_8));
+            seenQueryOpHeader.set(exchange.getRequestHeaders().getFirst("X-TPF-Connector-Operation"));
+            if ("AWS4-HMAC-SHA256 conn-test".equals(exchange.getRequestHeaders().getFirst("Authorization"))) {
+                connSigV4HeaderSeen.set(true);
+            }
+            connQueryHmacVerified.set(verifyHmac(CONNECTOR_SECRET, "POST", "/tpf/connector/query/lookup-rate",
+                exchange.getRequestHeaders(), body));
+            writeJson(exchange, 200, "{\"outcome\":\"FOUND\",\"payload\":{\"value\":50}}");
+        });
+        server.createContext("/tpf/connector/command/record-quote/dispatch", exchange -> {
+            commandCalls.incrementAndGet();
+            byte[] body = exchange.getRequestBody().readAllBytes();
+            seenCommandBody.set(new String(body, StandardCharsets.UTF_8));
+            seenCommandOpHeader.set(exchange.getRequestHeaders().getFirst("X-TPF-Connector-Operation"));
+            seenIdempotencyHeader.set(exchange.getRequestHeaders().getFirst("X-TPF-Idempotency-Key"));
+            connCommandHmacVerified.set(verifyHmac(CONNECTOR_SECRET, "POST",
+                "/tpf/connector/command/record-quote/dispatch", exchange.getRequestHeaders(), body));
+            writeJson(exchange, 200, "{\"outcome\":\"SUCCEEDED\",\"payload\":{\"value\":55}}");
+        });
+        server.createContext(RestTransitionWorkerProtocol.CAPABILITIES_PATH, exchange -> {
+            byte[] body = exchange.getRequestBody().readAllBytes();
+            if (!verifyHmac(SECRET, exchange.getRequestMethod(), RestTransitionWorkerProtocol.CAPABILITIES_PATH, exchange.getRequestHeaders(), body)) {
+                writeJson(exchange, 401, "{}");
+                return;
+            }
+            byte[] response = JSON.writeValueAsBytes(new PipelineWorkerCapability(
+                "1", "rest", "java-pipe", "sha256:" + "2".repeat(64), "1.0.0",
+                "java-worker", "sha256:" + "b".repeat(64),
+                List.of(TransitionPayloadEncoding.JSON), List.of("rest")));
+            exchange.getResponseHeaders().add("Content-Type", "application/json");
+            exchange.sendResponseHeaders(200, response.length);
+            exchange.getResponseBody().write(response);
+            exchange.close();
+        });
+        server.createContext(RestTransitionWorkerProtocol.EXECUTE_PATH, exchange -> {
+            javaWorkerCalls.incrementAndGet();
+            byte[] body = exchange.getRequestBody().readAllBytes();
+            if (!verifyHmac(SECRET, exchange.getRequestMethod(), RestTransitionWorkerProtocol.EXECUTE_PATH, exchange.getRequestHeaders(), body)) {
+                writeJson(exchange, 401, "{}");
+                return;
+            }
+            byte[] response = JSON.writeValueAsBytes(TransitionResultEnvelope.completed(
+                new JsonTransitionPayloadCodec(), List.of("java-ok")).toWireResult());
+            exchange.getResponseHeaders().add("Content-Type", "application/json");
+            exchange.sendResponseHeaders(200, response.length);
+            exchange.getResponseBody().write(response);
+            exchange.close();
+        });
+        server.start();
+        baseUri = URI.create("http://127.0.0.1:" + server.getAddress().getPort());
+    }
+
+    @AfterEach
+    void tearDown() {
+        if (server != null) {
+            server.stop(0);
+        }
+    }
+
+    @Test
+    void dispatchesDirectlyWithSigV4AndPreventsDuplicateSendOnIntentCollision() {
+        InMemoryForeignDispatchIntentStore intentStore = new InMemoryForeignDispatchIntentStore();
+        WorkerRestRequestSigner sigV4Signer = (builder, body) -> builder.header("Authorization", "AWS4-HMAC-SHA256 test");
+        PolyglotDirectTransitionDispatcher dispatcher = new PolyglotDirectTransitionDispatcher(
+            intentStore, sigV4Signer, true, Duration.ofSeconds(10), 1024 * 1024);
+
+        PipelineReleaseRecord release = sampleRelease();
+        TransitionCommandEnvelope command = new TransitionCommandEnvelope(
+            "tenant-1", "exec-1", "poly-calc", "sha256:" + "1".repeat(64), "1.0.0",
+            0, -1, 1, ExecutionResultShape.SINGLE, 1L, "tk-1", "trace-1",
+            "Amount", JsonDurablePayloadCodec.ENCODING, "{\"value\":21}");
+
+        AtomicBoolean dispatchStarted = new AtomicBoolean();
+        TransitionResultEnvelope result = dispatcher.executeTransitionWithSecret(
+            command, release, baseUri, SECRET, () -> dispatchStarted.set(true))
+            .await().atMost(Duration.ofSeconds(10));
+
+        assertTrue(dispatchStarted.get());
+        assertTrue(sigV4HeaderSeen.get());
+        assertEquals(1, calls.get());
+        assertEquals(TransitionWorkerOutcome.COMPLETED, result.outcome());
+        assertEquals(1, result.outputPayloads().size());
+        assertTrue(result.outputPayloads().getFirst().payload().contains("42"));
+
+        assertThrows(RemoteTransitionOutcomeUnknownException.class, () ->
+            dispatcher.executeTransitionWithSecret(command, release, baseUri, SECRET, null)
+                .await().atMost(Duration.ofSeconds(10)));
+        assertEquals(1, calls.get());
+    }
+
+    @Test
+    void tier2PolyglotConnectorQueryAndCommandRouteWithSigV4HmacAndIntentStore() throws Exception {
+        InMemoryForeignDispatchIntentStore intentStore = new InMemoryForeignDispatchIntentStore();
+        WorkerRestRequestSigner sigV4Signer = (builder, body) -> builder.header("Authorization", "AWS4-HMAC-SHA256 conn-test");
+        PolyglotDirectTransitionDispatcher dispatcher = new PolyglotDirectTransitionDispatcher(
+            intentStore, sigV4Signer, true, Duration.ofSeconds(10), 1024 * 1024);
+
+        PipelineReleaseRecord release = sampleTier2ConnectorRelease();
+        TransitionCommandEnvelope command = new TransitionCommandEnvelope(
+            "tenant-1", "exec-conn-1", "poly-conn", "sha256:" + "3".repeat(64), "1.0.0",
+            0, -1, 1, ExecutionResultShape.SINGLE, 1L, "tk-conn-1", "trace-conn-1",
+            "Amount", JsonDurablePayloadCodec.ENCODING, "{\"value\":10}");
+
+        TransitionResultEnvelope result = dispatcher.executeTransitionWithSecret(
+            command, release, baseUri, SECRET,
+            Optional.of(baseUri), Optional.of(CONNECTOR_SECRET), null)
+            .await().atMost(Duration.ofSeconds(10));
+
+        assertEquals(TransitionWorkerOutcome.COMPLETED, result.outcome());
+        assertEquals(1, result.outputPayloads().size());
+        assertTrue(result.outputPayloads().getFirst().payload().contains("55"));
+        assertEquals(1, queryCalls.get());
+        assertEquals(1, commandCalls.get());
+        assertTrue(connSigV4HeaderSeen.get());
+        assertTrue(connQueryHmacVerified.get());
+        assertTrue(connCommandHmacVerified.get());
+        assertEquals("lookup-rate", seenQueryOpHeader.get());
+        assertEquals("record-quote", seenCommandOpHeader.get());
+        assertEquals("tenant-1:exec-conn-1:1:tk-conn-1", seenIdempotencyHeader.get());
+        JsonNode qReq = JSON.readTree(seenQueryBody.get());
+        assertEquals("lookup-rate", qReq.path("operation").asText());
+        assertEquals(0, qReq.path("secrets").size());
+        assertEquals("tenant-a", qReq.path("scope").asText());
+        JsonNode cReq = JSON.readTree(seenCommandBody.get());
+        assertEquals("record-quote", cReq.path("operation").asText());
+        assertEquals("tenant-1:exec-conn-1:1:tk-conn-1",
+            cReq.path("dispatchIdentity").path("providerIdempotencyKey").asText());
+
+        // Re-sending the exact same transitionKey fails closed at pre-send intent store before duplicate command send
+        assertThrows(RemoteTransitionOutcomeUnknownException.class, () ->
+            dispatcher.executeTransitionWithSecret(
+                command, release, baseUri, SECRET,
+                Optional.of(baseUri), Optional.of(CONNECTOR_SECRET), null)
+                .await().atMost(Duration.ofSeconds(10)));
+        assertEquals(1, commandCalls.get());
+    }
+
+    @Test
+    void tier2ConnectorStepFailsClosedWithoutConnectorEndpointOrSecret() {
+        PolyglotDirectTransitionDispatcher dispatcher = new PolyglotDirectTransitionDispatcher(
+            new InMemoryForeignDispatchIntentStore(), null, true, Duration.ofSeconds(10), 1024 * 1024);
+
+        PipelineReleaseRecord release = sampleTier2ConnectorRelease();
+        TransitionCommandEnvelope command = new TransitionCommandEnvelope(
+            "tenant-1", "exec-conn-miss", "poly-conn", "sha256:" + "3".repeat(64), "1.0.0",
+            0, -1, 1, ExecutionResultShape.SINGLE, 1L, "tk-conn-miss", "trace-1",
+            "Amount", JsonDurablePayloadCodec.ENCODING, "{\"value\":10}");
+
+        IllegalStateException err = assertThrows(IllegalStateException.class, () ->
+            dispatcher.executeTransitionWithSecret(
+                command, release, baseUri, SECRET, Optional.empty(), Optional.empty(), null)
+                .await().atMost(Duration.ofSeconds(10)));
+        assertTrue(err.getMessage().contains("connector-endpoint"));
+        assertEquals(0, queryCalls.get());
+        assertEquals(0, commandCalls.get());
+    }
+
+    @Test
+    void tier1BuiltinConnectorQueryAndCommandDelegateToStepSupport() throws Exception {
+        StubHttpClientProvider.queryCalls.set(0);
+        StubHttpClientProvider.commandCalls.set(0);
+        var bindings = ConnectorBindingRegistry.fromProviders(
+            List.of(new ConnectorBindingDefinition(
+                ConnectorBindingName.of("fx"),
+                ConnectorProviderId.of("http.client"),
+                1,
+                ConnectorConfigurationDocument.empty())),
+            List.of(new StubHttpClientProvider()));
+        bindings.start(ConnectorRuntimeContext.empty()).toCompletableFuture().get(5, TimeUnit.SECONDS);
+        try {
+            var orchConfig = new SmallRyeConfigBuilder()
+                .withMapping(PipelineOrchestratorConfig.class)
+                .withValidateUnknown(false)
+                .withDefaultValue("pipeline.orchestrator.mode", "QUEUE_ASYNC")
+                .withDefaultValue("pipeline.orchestrator.strict-startup", "false")
+                .build().getConfigMapping(PipelineOrchestratorConfig.class);
+            var querySupport = new QueryStepSupport(
+                List.of(), List.of(new InMemoryQueryCaptureStore()), bindings);
+            var commandSupport = new CommandStepSupport(
+                new ConnectorRegistry(List.of()), bindings,
+                List.of(new InMemoryCommandEffectStore()), orchConfig);
+            var dispatcher = new PolyglotDirectTransitionDispatcher(
+                new InMemoryForeignDispatchIntentStore(), null, true, Duration.ofSeconds(10), 1024 * 1024,
+                querySupport, commandSupport);
+
+            PipelineReleaseRecord release = sampleTier1ConnectorRelease();
+            TransitionCommandEnvelope command = new TransitionCommandEnvelope(
+                "tenant-1", "exec-tier1", "poly-tier1", "sha256:" + "4".repeat(64), "1.0.0",
+                0, -1, 1, ExecutionResultShape.SINGLE, 1L, "tk-tier1", "trace-tier1",
+                "Amount", JsonDurablePayloadCodec.ENCODING, "{\"value\":7}");
+
+            TransitionResultEnvelope result = dispatcher.executeTransitionWithSecret(
+                command, release, baseUri, SECRET, null)
+                .await().atMost(Duration.ofSeconds(10));
+
+            assertEquals(TransitionWorkerOutcome.COMPLETED, result.outcome());
+            assertEquals(1, StubHttpClientProvider.queryCalls.get());
+            assertEquals(1, StubHttpClientProvider.commandCalls.get());
+            assertEquals("{\"value\":18}", result.outputPayloads().getFirst().payload());
+        } finally {
+            bindings.stop(ConnectorRuntimeContext.empty()).toCompletableFuture().get(5, TimeUnit.SECONDS);
+        }
+    }
+
+    @Test
+    void mixedJavaAsyncLambdaCallbackAndPolyglotTargetsCoexistOnSharedCoordinator() throws Exception {
+        var configBuilder = new SmallRyeConfigBuilder()
+            .withMapping(PipelineOrchestratorConfig.class)
+            .withMapping(PipelineOrchestratorWorkerDispatchConfig.class)
+            .withValidateUnknown(false)
+            .withDefaultValue("pipeline.orchestrator.mode", "QUEUE_ASYNC")
+            .withDefaultValue("pipeline.orchestrator.strict-startup", "false")
+            .withDefaultValue("pipeline.orchestrator.worker.targeting-mode", "registered-rest")
+            .withDefaultValue("pipeline.orchestrator.worker.dispatch-mode", "ASYNC_LAMBDA_CALLBACK")
+            .withDefaultValue("pipeline.orchestrator.worker.allow-loopback-http", "true")
+            .withDefaultValue("pipeline.orchestrator.worker.targets.java.tenant-id", "tenant-1")
+            .withDefaultValue("pipeline.orchestrator.worker.targets.java.pipeline-id", "java-pipe")
+            .withDefaultValue("pipeline.orchestrator.worker.targets.java.contract-version", "sha256:" + "2".repeat(64))
+            .withDefaultValue("pipeline.orchestrator.worker.targets.java.release-version", "1.0.0")
+            .withDefaultValue("pipeline.orchestrator.worker.targets.java.worker-id", "java-w")
+            .withDefaultValue("pipeline.orchestrator.worker.targets.java.endpoint", baseUri.toString())
+            .withDefaultValue("pipeline.orchestrator.worker.targets.java.shared-secret-ref", "fixture:secret")
+            .withDefaultValue("pipeline.orchestrator.worker.targets.java.artifact-id", "java-worker")
+            .withDefaultValue("pipeline.orchestrator.worker.targets.java.artifact-digest", "sha256:" + "b".repeat(64))
+            .withDefaultValue("pipeline.orchestrator.worker.targets.poly.tenant-id", "tenant-1")
+            .withDefaultValue("pipeline.orchestrator.worker.targets.poly.pipeline-id", "poly-calc")
+            .withDefaultValue("pipeline.orchestrator.worker.targets.poly.contract-version", "sha256:" + "1".repeat(64))
+            .withDefaultValue("pipeline.orchestrator.worker.targets.poly.release-version", "1.0.0")
+            .withDefaultValue("pipeline.orchestrator.worker.targets.poly.worker-id", "poly-w")
+            .withDefaultValue("pipeline.orchestrator.worker.targets.poly.endpoint", baseUri.toString())
+            .withDefaultValue("pipeline.orchestrator.worker.targets.poly.shared-secret-ref", "fixture:secret")
+            .withDefaultValue("pipeline.orchestrator.worker.targets.poly.worker-protocol",
+                PipelineReleaseDeployment.WORKER_PROTOCOL_POLYGLOT_HOST_V1)
+            .withDefaultValue("pipeline.orchestrator.worker.targets.poly.artifact-id", "ts-worker")
+            .withDefaultValue("pipeline.orchestrator.worker.targets.poly.artifact-digest", "sha256:" + "a".repeat(64));
+
+        var smallRye = configBuilder.build();
+        var config = smallRye.getConfigMapping(PipelineOrchestratorConfig.class);
+        var workerDispatch = smallRye.getConfigMapping(PipelineOrchestratorWorkerDispatchConfig.class);
+        assertEquals("ASYNC_LAMBDA_CALLBACK", workerDispatch.dispatchMode());
+
+        var releases = new InMemoryPipelineReleaseRegistry();
+        PipelineReleaseRecord javaRelease = sampleJavaRelease();
+        PipelineReleaseRecord polyRelease = sampleRelease();
+        releases.register(javaRelease).await().indefinitely();
+        releases.register(polyRelease).await().indefinitely();
+
+        var workers = new InMemoryPipelineWorkerRegistry();
+        long now = System.currentTimeMillis();
+        workers.register(new PipelineWorkerRegistration("tenant-1", "java-pipe", "sha256:" + "2".repeat(64), "1.0.0",
+            "java-w", "rest", baseUri.toString(), "java-worker", "sha256:" + "b".repeat(64)), now).await().indefinitely();
+        workers.register(new PipelineWorkerRegistration("tenant-1", "poly-calc", "sha256:" + "1".repeat(64), "1.0.0",
+            "poly-w", "rest", baseUri.toString(), "ts-worker", "sha256:" + "a".repeat(64)), now).await().indefinitely();
+
+        var rest = new RestPipelineTransitionWorker(java.net.http.HttpClient.newHttpClient(), new PipelineInvocationRuntime());
+        rest.orchestratorConfig = config;
+        rest.secretResolver = ref -> SECRET;
+
+        var dispatcher = new PolyglotDirectTransitionDispatcher(
+            new InMemoryForeignDispatchIntentStore(),
+            (builder, body) -> builder.header("Authorization", "AWS4-HMAC-SHA256 test"),
+            true, Duration.ofSeconds(10), 1024 * 1024);
+        dispatcher.secretResolver = ref -> SECRET;
+
+        var targets = new RegisteredRestWorkerTargets();
+        targets.config = config;
+        targets.releases = releases;
+        targets.workers = workers;
+        targets.rest = rest;
+        targets.polyglotDispatchers = singleInstance(dispatcher);
+        AtomicReference<PipelineContractDescriptor> activeContract = new AtomicReference<>(javaRelease.contract());
+        targets.contractLoader = new PipelineContractDescriptorLoader() {
+            @Override public Optional<PipelineContractDescriptor> load() {
+                return Optional.of(activeContract.get());
+            }
+        };
+        targets.validateConfiguration();
+
+        try {
+            // 1. Java tpf-rest-worker-v1 target routes through RestPipelineTransitionWorker unchanged
+            TransitionCommandEnvelope javaCmd = new TransitionCommandEnvelope(
+                "tenant-1", "exec-j", "java-pipe", "sha256:" + "2".repeat(64), "1.0.0",
+                0, -1, 1, ExecutionResultShape.SINGLE, 1L, "tk-j", "trace-j",
+                "java.lang.String", TransitionPayloadEncoding.JSON, "\"hi\"");
+            TransitionResultEnvelope javaRes = targets.executeTransition(javaCmd)
+                .await().atMost(Duration.ofSeconds(10));
+            assertEquals(List.of("java-ok"), javaRes.decodeOutputItems(new JsonTransitionPayloadCodec()));
+            assertEquals(1, javaWorkerCalls.get());
+
+            // 2. Polyglot tpf-polyglot-host-v1 target coexists on the SAME ASYNC_LAMBDA_CALLBACK Coordinator
+            activeContract.set(polyRelease.contract());
+            TransitionCommandEnvelope polyCmd = new TransitionCommandEnvelope(
+                "tenant-1", "exec-p", "poly-calc", "sha256:" + "1".repeat(64), "1.0.0",
+                0, -1, 1, ExecutionResultShape.SINGLE, 1L, "tk-p", "trace-p",
+                "Amount", JsonDurablePayloadCodec.ENCODING, "{\"value\":21}");
+            TransitionResultEnvelope polyRes = targets.executeTransition(polyCmd)
+                .await().atMost(Duration.ofSeconds(10));
+            assertEquals(TransitionWorkerOutcome.COMPLETED, polyRes.outcome());
+            assertTrue(polyRes.outputPayloads().getFirst().payload().contains("42"));
+            assertEquals(1, calls.get());
+            assertTrue(sigV4HeaderSeen.get());
+        } finally {
+            rest.close();
+        }
+    }
+
+    private static PipelineReleaseRecord sampleJavaRelease() {
+        var contract = new PipelineContractDescriptor(1, "java-pipe", "sha256:" + "2".repeat(64), "hash",
+            "COMPUTE", "REST", "java-worker", false, "monolith",
+            List.of(new PipelineBundleStepDescriptor(0, "Validate", "service", "ONE_TO_ONE",
+                "java.lang.String", "java.lang.String", "Runtime", "Client", null)),
+            PipelineBundleCapabilities.defaults());
+        var artifact = new PipelineReleaseArtifactDescriptor("java-worker", "application-archive",
+            "maven:example:java-worker:zip:1.0.0", "sha256:" + "b".repeat(64),
+            List.of("Validate"), List.of("local", "rest", "grpc", "sqs"));
+        var descriptor = new PipelineReleaseDescriptor(1, "java-pipe", "sha256:" + "2".repeat(64), "1.0.0",
+            "java-worker", List.of(artifact));
+        return new PipelineReleaseRecord("tenant-1", "java-pipe", "sha256:" + "2".repeat(64), "1.0.0",
+            PipelineReleaseStatus.ACTIVE, descriptor, "java-worker", artifact.digest(), "", 0, "", contract, 1, 1, 0);
+    }
+
+    private static PipelineReleaseRecord sampleRelease() {
+        PipelineContractDescriptor contract = new PipelineContractDescriptor(
+            3, "poly-calc", "sha256:" + "1".repeat(64), "hash", "FUNCTION", "REST", null, false, "MONOLITH",
+            List.of(new PipelineBundleStepDescriptor(0, "Double Amount", "internal", "ONE_TO_ONE",
+                "Amount", "Amount", "", "", Map.of())),
+            new PipelineBundleCapabilities(true, List.of("rest")),
+            amountCanonicalTypes(),
+            "fp-cat", null, List.of(), List.of(), List.of(), Map.of(), null);
+        return polyReleaseRecord("poly-calc", "sha256:" + "1".repeat(64), List.of("Double Amount"), contract);
+    }
+
+    private static PipelineReleaseRecord sampleTier2ConnectorRelease() {
+        Map<String, Object> qConn = Map.of(
+            "bindingName", "rates",
+            "operation", "lookup-rate",
+            "operationVersion", 1,
+            "provider", "polyglot.connector",
+            "bindingVersion", 1,
+            "operationConfig", Map.of("scope", "tenant-a"));
+        Map<String, Object> cConn = Map.of(
+            "bindingName", "quotes",
+            "operation", "record-quote",
+            "operationVersion", 1,
+            "provider", "polyglot.connector",
+            "bindingVersion", 1,
+            "operationConfig", Map.of("scope", "tenant-a"));
+        PipelineContractDescriptor contract = new PipelineContractDescriptor(
+            3, "poly-conn", "sha256:" + "3".repeat(64), "hash", "FUNCTION", "REST", null, false, "MONOLITH",
+            List.of(
+                new PipelineBundleStepDescriptor(0, "Lookup Rate", "query", "ONE_TO_ONE",
+                    "Amount", "Amount", "", "", Map.of(), Map.of(), Map.of(), Map.of(), qConn),
+                new PipelineBundleStepDescriptor(1, "Record Quote", "command", "ONE_TO_ONE",
+                    "Amount", "Amount", "", "", Map.of(), Map.of(), Map.of(), Map.of(), cConn)),
+            new PipelineBundleCapabilities(true, List.of("rest")),
+            amountCanonicalTypes(),
+            "fp-cat", null, List.of(), List.of(), List.of(), Map.of(), null);
+        return polyReleaseRecord("poly-conn", "sha256:" + "3".repeat(64), List.of("Lookup Rate", "Record Quote"), contract);
+    }
+
+    private static PipelineReleaseRecord sampleTier1ConnectorRelease() {
+        Map<String, Object> qConn = Map.of(
+            "bindingName", "fx",
+            "operation", "get.rate",
+            "operationVersion", 1,
+            "provider", "http.client",
+            "bindingVersion", 1);
+        Map<String, Object> cConn = Map.of(
+            "bindingName", "fx",
+            "operation", "submit.order",
+            "operationVersion", 1,
+            "provider", "http.client",
+            "bindingVersion", 1);
+        PipelineContractDescriptor contract = new PipelineContractDescriptor(
+            3, "poly-tier1", "sha256:" + "4".repeat(64), "hash", "FUNCTION", "REST", null, false, "MONOLITH",
+            List.of(
+                new PipelineBundleStepDescriptor(0, "Get Rate", "query", "ONE_TO_ONE",
+                    "Amount", "Amount", "", "", Map.of(), Map.of(), Map.of(), Map.of(), qConn),
+                new PipelineBundleStepDescriptor(1, "Submit Order", "command", "ONE_TO_ONE",
+                    "Amount", "Amount", "", "", Map.of(), Map.of(), Map.of(), Map.of(), cConn)),
+            new PipelineBundleCapabilities(true, List.of("rest")),
+            amountCanonicalTypes(),
+            "fp-cat", null, List.of(), List.of(), List.of(), Map.of(), null);
+        return polyReleaseRecord("poly-tier1", "sha256:" + "4".repeat(64), List.of("Get Rate", "Submit Order"), contract);
+    }
+
+    private static Map<String, Map<String, Object>> amountCanonicalTypes() {
+        return Map.of("Amount", Map.of(
+            "definitionFingerprint", "fp-amount",
+            "definition", Map.of(
+                "kind", "record",
+                "id", "Amount",
+                "fields", List.of(Map.of(
+                    "name", "value",
+                    "type", Map.of("kind", "scalar", "id", "int32"),
+                    "presence", "REQUIRED",
+                    "nullability", "NON_NULL",
+                    "repeated", false)))));
+    }
+
+    private static PipelineReleaseRecord polyReleaseRecord(
+        String pipelineId, String contractVersion, List<String> steps, PipelineContractDescriptor contract
+    ) {
+        PipelineReleaseDescriptor descriptor = new PipelineReleaseDescriptor(
+            2, pipelineId, contractVersion, "1.0.0", "ts-worker",
+            List.of(new PipelineReleaseArtifactDescriptor(
+                "ts-worker", "application-archive", "s3://bucket/w.zip?versionId=1",
+                "sha256:" + "a".repeat(64), steps, List.of("local", "rest"))),
+            new PipelineReleaseDeployment(
+                PipelineReleaseDeployment.PROFILE_AWS_DURABLE_NODEJS22_POLYGLOT_HOST_V1,
+                List.of(new PipelineReleaseDeployment.Entry(
+                    "ts-worker", "ts-worker", PipelineReleaseDeployment.RUNTIME_NODEJS22,
+                    ".", "index.handler",
+                    PipelineReleaseDeployment.TRIGGER_AWS_DURABLE_POLYGLOT_HOST, List.of(), ".")),
+                List.of(), null,
+                PipelineReleaseDeployment.WORKER_PROTOCOL_POLYGLOT_HOST_V1));
+        return new PipelineReleaseRecord(
+            "tenant-1", pipelineId, contractVersion, "1.0.0",
+            PipelineReleaseStatus.ACTIVE, descriptor,
+            "ts-worker", "sha256:" + "a".repeat(64), "s3://bucket/w.zip?versionId=1", 1024L, "sha256:" + "a".repeat(64),
+            contract, 1L, 1L, 1L);
+    }
+
+    private static boolean verifyHmac(
+        String secret, String method, String path, com.sun.net.httpserver.Headers headers, byte[] body
+    ) {
+        String ts = headers.getFirst(TransitionWorkerSignature.TIMESTAMP_HEADER);
+        String nonce = headers.getFirst(TransitionWorkerSignature.NONCE_HEADER);
+        String sig = headers.getFirst(TransitionWorkerSignature.SIGNATURE_HEADER);
+        if (ts == null || nonce == null || sig == null) {
+            return false;
+        }
+        return TransitionWorkerSignature.sign(secret, method, path, ts, nonce, body).equals(sig);
+    }
+
+    private static void writeJson(com.sun.net.httpserver.HttpExchange exchange, int status, String json)
+        throws java.io.IOException {
+        byte[] out = json.getBytes(StandardCharsets.UTF_8);
+        exchange.getResponseHeaders().add("Content-Type", "application/json");
+        exchange.sendResponseHeaders(status, out.length);
+        exchange.getResponseBody().write(out);
+        exchange.close();
+    }
+
+    private static <T> Instance<T> singleInstance(T value) {
+        return new Instance<>() {
+            @Override public T get() { return value; }
+            @Override public Instance<T> select(java.lang.annotation.Annotation... qualifiers) { return this; }
+            @Override public <U extends T> Instance<U> select(Class<U> subtype, java.lang.annotation.Annotation... qualifiers) { throw new UnsupportedOperationException(); }
+            @Override public <U extends T> Instance<U> select(TypeLiteral<U> subtype, java.lang.annotation.Annotation... qualifiers) { throw new UnsupportedOperationException(); }
+            @Override public boolean isUnsatisfied() { return false; }
+            @Override public boolean isAmbiguous() { return false; }
+            @Override public boolean isResolvable() { return true; }
+            @Override public void destroy(T instance) {}
+            @Override public Handle<T> getHandle() { throw new UnsupportedOperationException(); }
+            @Override public Iterable<? extends Handle<T>> handles() { throw new UnsupportedOperationException(); }
+            @Override public Iterator<T> iterator() { return List.of(value).iterator(); }
+        };
+    }
+
+    public static final class StubHttpClientProvider implements ConnectorProvider<Void> {
+        static final AtomicInteger queryCalls = new AtomicInteger();
+        static final AtomicInteger commandCalls = new AtomicInteger();
+
+        public StubHttpClientProvider() {
+        }
+
+        @Override
+        public ConnectorProviderId id() {
+            return ConnectorProviderId.of("http.client");
+        }
+
+        @Override
+        public ConnectorProviderVersion version() {
+            return new ConnectorProviderVersion(1, 0);
+        }
+
+        @Override
+        public List<ConnectorOperation> operations() {
+            return List.of(
+                new QueryOperation<JsonNode, ConnectorConfigurationDocument, JsonNode>() {
+                    @Override public String id() { return "get.rate"; }
+                    @Override public QueryCapabilities capabilities() { return QueryCapabilities.conservative(); }
+                    @Override public CompletionStage<QueryOutcome<JsonNode>> query(
+                        QueryInvocation<JsonNode, ConnectorConfigurationDocument, JsonNode> invocation
+                    ) {
+                        queryCalls.incrementAndGet();
+                        int v = invocation.input().path("value").asInt();
+                        return CompletableFuture.completedFuture(
+                            new QueryOutcome.Found<>(JSON.createObjectNode().put("value", v + 10)));
+                    }
+                },
+                new CommandOperation<JsonNode, StubOpConfig, JsonNode>() {
+                    @Override public String id() { return "submit.order"; }
+                    @Override public Optional<ConnectorConfigSchema<StubOpConfig>> configurationSchema() {
+                        return Optional.of(ConnectorConfigSchema.record(StubOpConfig.class, "http.client.submit.order", 1));
+                    }
+                    @Override public CommandCapabilities capabilities() {
+                        return new CommandCapabilities(true, true, false,
+                            org.pipelineframework.connector.CommandExecutionPosture.UNSPECIFIED,
+                            CommandMachineConfirmation.PROVIDER_ACKNOWLEDGED, false, Set.of());
+                    }
+                    @Override public CompletionStage<CommandOutcome<JsonNode>> dispatch(
+                        CommandInvocation<JsonNode, StubOpConfig> invocation
+                    ) {
+                        commandCalls.incrementAndGet();
+                        int v = invocation.input().path("value").asInt();
+                        return CompletableFuture.completedFuture(new CommandOutcome.Succeeded<>(
+                            JSON.createObjectNode().put("value", v + 1),
+                            new CommandConfirmation(CommandMachineConfirmation.PROVIDER_ACKNOWLEDGED, false),
+                            List.of()));
+                    }
+                });
+        }
+    }
+
+    public record StubOpConfig() {}
+}

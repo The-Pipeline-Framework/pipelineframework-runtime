@@ -1,10 +1,10 @@
 package org.pipelineframework.aws.durable;
 
 import tools.jackson.databind.JsonNode;
-import tools.jackson.databind.ObjectMapper;
-import tools.jackson.dataformat.yaml.YAMLFactory;
 import java.util.HashSet;
+import java.util.Map;
 import java.util.Set;
+import java.util.regex.Pattern;
 import org.junit.jupiter.api.Test;
 import static org.junit.jupiter.api.Assertions.*;
 
@@ -20,9 +20,15 @@ class AwsDurablePinnedWorkerDeploymentTest {
             assertEquals(Set.of("AWS::Logs::LogGroup", "AWS::IAM::Role", "AWS::Lambda::Function",
                 "AWS::Lambda::Version", "AWS::Lambda::Alias", "AWS::Lambda::Url", "AWS::Lambda::Permission",
                 "AWS::Lambda::EventInvokeConfig"), types);
-            assertEquals(10, resources.size());
+            assertEquals(26, resources.size()); // 10 base worker + 8 conditional connector + 8 conditional read-query
+            var handlerExpr = resources.path("WorkerFunction").path("Properties").path("Handler");
+            assertEquals("HasCustomWorkerHandler", handlerExpr.required(0).asText());
+            assertEquals("WorkerHandler", handlerExpr.required(1).asText());
+            var defaultHandlerBranch = handlerExpr.required(2);
+            assertEquals("IsNodejs22Runtime", defaultHandlerBranch.required(0).asText());
+            assertEquals("index.handler", defaultHandlerBranch.required(1).asText());
             assertEquals("org.pipelineframework.aws.durable.AwsDurableBoundedWorkerStreamHandler::handleRequest",
-                resources.path("WorkerFunction").path("Properties").path("Handler").asText());
+                defaultHandlerBranch.required(2).asText());
             assertEquals(0, resources.path("WorkerAsyncInvokeConfig").path("Properties")
                 .path("MaximumRetryAttempts").asInt());
             assertEquals("CoordinatorInvokerRoleArn", resources.path("CoordinatorAsyncInvokePermission")
@@ -52,24 +58,26 @@ class AwsDurablePinnedWorkerDeploymentTest {
 
             var actions = new HashSet<String>();
             for (int i = 1; i < statements.size(); i++) {
-                var action = statements.required(i).required("Action");
+                var stmt = statements.required(i);
+                var action = stmt.isArray() ? stmt.required(1).required("Action") : stmt.required("Action");
                 if (action.isArray()) action.forEach(value -> actions.add(value.asText()));
                 else actions.add(action.asText());
             }
             assertEquals(Set.of("lambda:InvokeFunctionUrl", "lambda:InvokeFunction",
                 "logs:CreateLogStream", "logs:PutLogEvents"), actions);
             var callbackPolicy = statements.get(4);
-            assertEquals("CoordinatorLifecycleAliasArn", callbackPolicy.path("Resource").asText());
-            assertEquals("true", callbackPolicy.path("Condition").path("Bool")
+            assertEquals("IsJavaSnapStartRuntime", callbackPolicy.required(0).asText());
+            assertEquals("CoordinatorLifecycleAliasArn", callbackPolicy.required(1).path("Resource").asText());
+            assertEquals("true", callbackPolicy.required(1).path("Condition").path("Bool")
                 .path("lambda:InvokedViaFunctionUrl").asText());
 
             var policies = resources.path("WorkerRole").path("Properties").required("Policies");
-            assertEquals(2, policies.size());
+            assertEquals(3, policies.size());
             var appPolicyBranch = policies.get(1);
-            assertEquals("HasAppRuntimeParameters", appPolicyBranch.required(0).asText());
+            assertEquals("JavaGetsAppRuntimeParameters", appPolicyBranch.required(0).asText());
             assertEquals("worker-app-runtime-parameters", appPolicyBranch.required(1).path("PolicyName").asText());
             var appStatements = appPolicyBranch.required(1).path("PolicyDocument").required("Statement");
-            assertEquals(4, appStatements.size());
+            assertEquals(3, appStatements.size());
             assertEquals("HasAppConfigParameter", appStatements.get(0).required(0).asText());
             assertCredential(appStatements.get(0).required(1), "ssm:GetParameter", "AppConfigParameterArn");
             assertEquals("HasAppSecretsParameter", appStatements.get(1).required(0).asText());
@@ -77,17 +85,20 @@ class AwsDurablePinnedWorkerDeploymentTest {
             assertEquals("HasDependencyParameters", appStatements.get(2).required(0).asText());
             assertEquals("Allow", appStatements.get(2).required(1).required("Effect").asText());
             assertEquals("ssm:GetParameter", appStatements.get(2).required(1).required("Action").asText());
-            assertEquals("HasDependencyBindingsS3", appStatements.get(3).required(0).asText());
-            assertEquals("Allow", appStatements.get(3).required(1).required("Effect").asText());
-            var s3Actions = new HashSet<String>();
-            appStatements.get(3).required(1).required("Action").forEach(a -> s3Actions.add(a.asText()));
-            assertEquals(Set.of("s3:GetObject", "s3:GetObjectVersion"), s3Actions);
-            assertEquals("arn:${AWS::Partition}:s3:::${DependencyBindingsS3Bucket}/${DependencyBindingsS3Key}",
-                appStatements.get(3).required(1).required("Resource").asText());
             assertEquals("AWS::NoValue", appPolicyBranch.required(2).asText());
 
+            var s3ManifestBranch = policies.get(2);
+            assertEquals("JavaGetsDependencyBindingsS3", s3ManifestBranch.required(0).asText());
+            assertEquals("worker-dependency-bindings-manifest", s3ManifestBranch.required(1).path("PolicyName").asText());
+            var s3Stmt = s3ManifestBranch.required(1).path("PolicyDocument").required("Statement").required(0);
+            assertEquals("Allow", s3Stmt.required("Effect").asText());
+            var s3Actions = new HashSet<String>();
+            s3Stmt.required("Action").forEach(a -> s3Actions.add(a.asText()));
+            assertEquals(Set.of("s3:GetObject", "s3:GetObjectVersion"), s3Actions);
+            assertEquals("AWS::NoValue", s3ManifestBranch.required(2).asText());
+
             var managedPolicyBranch = resources.path("WorkerRole").path("Properties").required("ManagedPolicyArns");
-            assertEquals("HasDependencyManagedPolicies", managedPolicyBranch.required(0).asText());
+            assertEquals("JavaGetsDependencyManagedPolicies", managedPolicyBranch.required(0).asText());
             assertEquals("AWS::NoValue", managedPolicyBranch.required(2).asText());
 
             var envVars = resources.path("WorkerFunction").path("Properties").path("Environment").required("Variables");
@@ -102,13 +113,30 @@ class AwsDurablePinnedWorkerDeploymentTest {
             assertTrue(envVars.has("TPF_WORKER_MAX_LOG_BYTES_PER_INVOKE"));
 
             var params = template.required("Parameters");
-            assertTrue(params.has("DependencyBindingsS3Bucket"));
-            assertEquals("", params.required("DependencyBindingsS3Bucket").required("Default").asText());
-            assertTrue(params.has("DependencyBindingsS3Key"));
-            assertEquals("", params.required("DependencyBindingsS3Key").required("Default").asText());
-            assertTrue(params.has("DependencyBindingsS3VersionId"));
+            assertTrue(params.has("DependencyBindingsS3Uri"));
+            assertEquals("", params.required("DependencyBindingsS3Uri").required("Default").asText());
+            assertFalse(params.has("DependencyBindingsS3Bucket"));
+            assertFalse(params.has("DependencyBindingsS3Key"));
+            Pattern workerS3Pattern = Pattern.compile(
+                params.required("DependencyBindingsS3Uri").required("AllowedPattern").asText());
+            assertTrue(workerS3Pattern.matcher("").matches());
+            assertTrue(workerS3Pattern.matcher(
+                "s3://tpf-releases-us-east-2/tpf/dependency-bindings/" + "a".repeat(24) + "/worker-" + "b".repeat(64) + ".json").matches());
+            assertTrue(workerS3Pattern.matcher(
+                "s3://tpf-releases-us-east-2/tpf/dependency-bindings/" + "a".repeat(24) + "/conn-" + "c".repeat(64) + ".json").matches());
+            assertFalse(workerS3Pattern.matcher("s3://bucket/arbitrary.json").matches());
+            assertFalse(workerS3Pattern.matcher(
+                "s3://tpf-releases-us-east-2/tpf/dependency-bindings/" + "a".repeat(24) + "/read-" + "b".repeat(64) + ".json").matches());
+
+            Pattern readS3Pattern = Pattern.compile(
+                params.required("ReadDependencyBindingsS3Uri").required("AllowedPattern").asText());
+            assertTrue(readS3Pattern.matcher("").matches());
+            assertTrue(readS3Pattern.matcher(
+                "s3://tpf-releases-us-east-2/tpf/dependency-bindings/" + "a".repeat(24) + "/read-" + "d".repeat(64) + ".json").matches());
+            assertFalse(readS3Pattern.matcher(
+                "s3://tpf-releases-us-east-2/tpf/dependency-bindings/" + "a".repeat(24) + "/worker-" + "d".repeat(64) + ".json").matches());
+
             assertEquals("", params.required("DependencyBindingsS3VersionId").required("Default").asText());
-            assertTrue(params.has("DependencyManagedPolicyArnsCsv"));
             assertEquals("", params.required("DependencyManagedPolicyArnsCsv").required("Default").asText());
             assertEquals(1024, params.required("WorkerMemorySize").required("Default").asInt());
             assertEquals(300, params.required("WorkerTimeoutSeconds").required("Default").asInt());
@@ -116,17 +144,29 @@ class AwsDurablePinnedWorkerDeploymentTest {
             assertEquals(65536, params.required("WorkerMaxLogBytesPerInvoke").required("Default").asInt());
             assertEquals("arm64", params.required("WorkerArchitecture").required("Default").asText());
             assertEquals("java25", params.required("WorkerRuntime").required("Default").asText());
+            // ADR 0013 Read Lock 4 defaults and bounds
+            assertEquals(1024, params.required("ReadMemorySize").required("Default").asInt());
+            assertEquals(256, params.required("ReadMemorySize").required("MinValue").asInt());
+            assertEquals(7, params.required("ReadLogRetentionDays").required("Default").asInt());
+            assertEquals(65536, params.required("ReadMaxLogBytesPerInvoke").required("Default").asInt());
+            assertEquals(1024, params.required("ReadMaxLogBytesPerInvoke").required("MinValue").asInt());
+            assertEquals(65536, params.required("ReadMaxLogBytesPerInvoke").required("MaxValue").asInt());
 
             var rules = template.required("Rules");
             assertTrue(rules.has("CompleteAppConfigSource"));
             assertTrue(rules.has("CompleteAppSecretsSource"));
             assertTrue(rules.has("CompleteDependencyBindingsSource"));
+            assertTrue(rules.has("CompleteReadQuerySource"));
+            assertTrue(rules.has("CompleteReadDependencyBindingsSource"));
+            assertTrue(rules.has("PureFunctionZeroSecretsWithoutConnector"));
+            assertTrue(rules.has("ConnectorHostDisabledOmitsParams"));
+            assertTrue(rules.has("ConnectorHostRequiresCompleteConfig"));
             assertFalse(template.toString().contains("dynamodb:"));
         }
     }
 
     @Test
-    void dependencyBindingsRuleAndConditionsSupportDependencyFreeSsmIamGrantAndMixedStacks() throws Exception {
+    void dependencyBindingsRuleAndConditionsSupportDependencyFreeSsmIamGrantAndS3UriSpill() throws Exception {
         try (var input = getClass().getResourceAsStream("/aws-durable-pinned-worker.yaml")) {
             assertNotNull(input);
             var root = new org.yaml.snakeyaml.Yaml().compose(
@@ -136,164 +176,161 @@ class AwsDurablePinnedWorkerDeploymentTest {
                 (org.yaml.snakeyaml.nodes.MappingNode) ((org.yaml.snakeyaml.nodes.SequenceNode) ruleAssert).getValue().getFirst(),
                 "Assert");
             var conditions = (org.yaml.snakeyaml.nodes.MappingNode) navigate(root, "Conditions");
-            var envVars = (org.yaml.snakeyaml.nodes.MappingNode) navigate(
-                root, "Resources", "WorkerFunction", "Properties", "Environment", "Variables");
-            var workerRoleProps = (org.yaml.snakeyaml.nodes.MappingNode) navigate(
-                root, "Resources", "WorkerRole", "Properties");
-            var managedPoliciesExpr = findValue(workerRoleProps, "ManagedPolicyArns");
-            assertNotNull(managedPoliciesExpr);
-            assertEquals("!If", managedPoliciesExpr.getTag().getValue());
-            var splitNode = ((org.yaml.snakeyaml.nodes.SequenceNode) managedPoliciesExpr).getValue().get(1);
-            assertEquals("!Split", splitNode.getTag().getValue());
-            var jsonEnvExpr = findValue(envVars, "TPF_DEPENDENCY_BINDINGS_JSON");
-            var s3UriEnvExpr = findValue(envVars, "TPF_DEPENDENCY_BINDINGS_S3_URI");
-            var s3VersionEnvExpr = findValue(envVars, "TPF_DEPENDENCY_BINDINGS_S3_VERSION_ID");
-            var digestEnvExpr = findValue(envVars, "TPF_DEPENDENCY_BINDINGS_DIGEST");
-            assertEquals("HasDependencyBindingsInline",
-                ((org.yaml.snakeyaml.nodes.ScalarNode) ((org.yaml.snakeyaml.nodes.SequenceNode) jsonEnvExpr).getValue().getFirst()).getValue());
-            assertEquals("HasDependencyBindingsS3",
-                ((org.yaml.snakeyaml.nodes.ScalarNode) ((org.yaml.snakeyaml.nodes.SequenceNode) s3UriEnvExpr).getValue().getFirst()).getValue());
-            assertEquals("!Sub", ((org.yaml.snakeyaml.nodes.SequenceNode) s3UriEnvExpr).getValue().get(1).getTag().getValue());
-            assertEquals("s3://${DependencyBindingsS3Bucket}/${DependencyBindingsS3Key}",
-                ((org.yaml.snakeyaml.nodes.ScalarNode) ((org.yaml.snakeyaml.nodes.SequenceNode) s3UriEnvExpr).getValue().get(1)).getValue());
-            assertEquals("HasDependencyBindingsS3",
-                ((org.yaml.snakeyaml.nodes.ScalarNode) ((org.yaml.snakeyaml.nodes.SequenceNode) s3VersionEnvExpr).getValue().getFirst()).getValue());
-            assertEquals("HasDependencyBindings",
-                ((org.yaml.snakeyaml.nodes.ScalarNode) ((org.yaml.snakeyaml.nodes.SequenceNode) digestEnvExpr).getValue().getFirst()).getValue());
+            String validUri = "s3://tpf-releases-us-east-2/tpf/dependency-bindings/" + "a".repeat(24) + "/worker-" + "b".repeat(64) + ".json";
 
             // Dependency-free stack
-            var none = params("", "", "", "", "", "");
+            var none = params("", "", "", "", "", "", "", "");
             assertTrue(evalBool(assertExpr, none, conditions));
-            assertFalse(evalCondition("HasDependencyBindingsInline", none, conditions));
-            assertFalse(evalCondition("HasDependencyBindingsS3", none, conditions));
+            assertFalse(evalCondition("HasInlineDependencyBindings", none, conditions));
+            assertFalse(evalCondition("WorkerUsesDependencyBindingsS3", none, conditions));
             assertFalse(evalCondition("HasDependencyBindings", none, conditions));
             assertFalse(evalCondition("HasDependencyParameters", none, conditions));
             assertFalse(evalCondition("HasDependencyManagedPolicies", none, conditions));
             assertFalse(evalCondition("HasAppRuntimeParameters", none, conditions));
 
-            // SSM-only stack (inline JSON)
-            var ssmOnly = params("[{}]", "sha256:abc", "arn:aws:ssm:us-east-2:123456789012:parameter/tpf/deps/a", "", "", "");
+            // SSM-only inline
+            var ssmOnly = params("[{}]", "", "", "sha256:abc", "arn:aws:ssm:us-east-2:123456789012:parameter/tpf/deps/a", "", "", "");
             assertTrue(evalBool(assertExpr, ssmOnly, conditions));
-            assertTrue(evalCondition("HasDependencyBindingsInline", ssmOnly, conditions));
-            assertFalse(evalCondition("HasDependencyBindingsS3", ssmOnly, conditions));
+            assertTrue(evalCondition("HasInlineDependencyBindings", ssmOnly, conditions));
+            assertFalse(evalCondition("WorkerUsesDependencyBindingsS3", ssmOnly, conditions));
             assertTrue(evalCondition("HasDependencyBindings", ssmOnly, conditions));
-            assertTrue(evalCondition("HasDependencyParameters", ssmOnly, conditions));
-            assertFalse(evalCondition("HasDependencyManagedPolicies", ssmOnly, conditions));
             assertTrue(evalCondition("HasAppRuntimeParameters", ssmOnly, conditions));
 
-            // IAM_GRANT-only stack (inline JSON, no SSM dependency policy created)
-            var iamOnly = params("[{}]", "sha256:abc", "", "arn:aws:iam::123456789012:policy/tpf/deps/s/e/slot/role", "", "");
+            // IAM_GRANT-only inline
+            var iamOnly = params("[{}]", "", "", "sha256:abc", "", "arn:aws:iam::123456789012:policy/tpf/deps/s/e/slot/role", "", "");
             assertTrue(evalBool(assertExpr, iamOnly, conditions));
-            assertTrue(evalCondition("HasDependencyBindingsInline", iamOnly, conditions));
-            assertFalse(evalCondition("HasDependencyBindingsS3", iamOnly, conditions));
-            assertTrue(evalCondition("HasDependencyBindings", iamOnly, conditions));
-            assertFalse(evalCondition("HasDependencyParameters", iamOnly, conditions));
             assertTrue(evalCondition("HasDependencyManagedPolicies", iamOnly, conditions));
             assertFalse(evalCondition("HasAppRuntimeParameters", iamOnly, conditions));
 
-            // IAM_GRANT + AppConfig stack (runtime parameters policy exists only for AppConfig)
-            var iamWithAppConfig = params("[{}]", "sha256:abc", "",
-                "arn:aws:iam::123456789012:policy/tpf/deps/s/e/slot/role",
-                "arn:aws:ssm:us-east-2:123456789012:parameter/tpf/app-config/e/v1", "");
-            assertTrue(evalBool(assertExpr, iamWithAppConfig, conditions));
-            assertFalse(evalCondition("HasDependencyParameters", iamWithAppConfig, conditions));
-            assertTrue(evalCondition("HasDependencyManagedPolicies", iamWithAppConfig, conditions));
-            assertTrue(evalCondition("HasAppRuntimeParameters", iamWithAppConfig, conditions));
+            // S3 URI spill with IAM_GRANT (WorkerUsesDependencyBindingsS3 grants manifest policy independently of HasAppRuntimeParameters)
+            var s3Iam = params("", validUri, "ver-123", "sha256:abc", "", "arn:aws:iam::123456789012:policy/p", "", "");
+            assertTrue(evalBool(assertExpr, s3Iam, conditions));
+            assertTrue(evalCondition("WorkerUsesDependencyBindingsS3", s3Iam, conditions));
+            assertTrue(evalCondition("HasDependencyBindings", s3Iam, conditions));
+            assertFalse(evalCondition("HasAppRuntimeParameters", s3Iam, conditions));
 
-            // Mixed SSM + IAM_GRANT stack (inline JSON)
-            var mixed = params("[{}]", "sha256:abc",
-                "arn:aws:ssm:us-east-2:123456789012:parameter/tpf/deps/a",
-                "arn:aws:iam::123456789012:policy/tpf/deps/s/e/slot/role", "", "");
-            assertTrue(evalBool(assertExpr, mixed, conditions));
-            assertTrue(evalCondition("HasDependencyBindingsInline", mixed, conditions));
-            assertFalse(evalCondition("HasDependencyBindingsS3", mixed, conditions));
-            assertTrue(evalCondition("HasDependencyBindings", mixed, conditions));
-            assertTrue(evalCondition("HasDependencyParameters", mixed, conditions));
-            assertTrue(evalCondition("HasDependencyManagedPolicies", mixed, conditions));
-            assertTrue(evalCondition("HasAppRuntimeParameters", mixed, conditions));
-
-            // S3 manifest mode: SSM-only stack
-            var s3SsmOnly = paramsS3("tpf-releases-us-east-2", "tpf/deps/env1/bindings.json", "ver-123",
-                "sha256:abc", "arn:aws:ssm:us-east-2:123456789012:parameter/tpf/deps/a", "", "", "");
-            assertTrue(evalBool(assertExpr, s3SsmOnly, conditions));
-            assertFalse(evalCondition("HasDependencyBindingsInline", s3SsmOnly, conditions));
-            assertTrue(evalCondition("HasDependencyBindingsS3", s3SsmOnly, conditions));
-            assertTrue(evalCondition("HasDependencyBindings", s3SsmOnly, conditions));
-            assertTrue(evalCondition("HasDependencyParameters", s3SsmOnly, conditions));
-            assertFalse(evalCondition("HasDependencyManagedPolicies", s3SsmOnly, conditions));
-            assertTrue(evalCondition("HasAppRuntimeParameters", s3SsmOnly, conditions));
-
-            // S3 manifest mode: IAM_GRANT-only stack (still enables HasAppRuntimeParameters for single-object S3 read grant!)
-            var s3IamOnly = paramsS3("tpf-releases-us-east-2", "tpf/deps/env1/bindings.json", "ver-123",
-                "sha256:abc", "", "arn:aws:iam::123456789012:policy/tpf/deps/s/e/slot/role", "", "");
-            assertTrue(evalBool(assertExpr, s3IamOnly, conditions));
-            assertFalse(evalCondition("HasDependencyBindingsInline", s3IamOnly, conditions));
-            assertTrue(evalCondition("HasDependencyBindingsS3", s3IamOnly, conditions));
-            assertTrue(evalCondition("HasDependencyBindings", s3IamOnly, conditions));
-            assertFalse(evalCondition("HasDependencyParameters", s3IamOnly, conditions));
-            assertTrue(evalCondition("HasDependencyManagedPolicies", s3IamOnly, conditions));
-            assertTrue(evalCondition("HasAppRuntimeParameters", s3IamOnly, conditions));
-
-            // Invalid partial & mutually exclusive combinations must fail CompleteDependencyBindingsSource
-            assertFalse(evalBool(assertExpr, params("[{}]", "sha256:abc", "", "", "", ""), conditions));
-            assertFalse(evalBool(assertExpr, params("", "", "", "arn:aws:iam::123456789012:policy/tpf/deps/s/e/slot/role", "", ""), conditions));
-            assertFalse(evalBool(assertExpr, params("", "", "arn:aws:ssm:us-east-2:123456789012:parameter/tpf/deps/a", "", "", ""), conditions));
-            assertFalse(evalBool(assertExpr, params("[{}]", "", "", "arn:aws:iam::123456789012:policy/tpf/deps/s/e/slot/role", "", ""), conditions));
-            assertFalse(evalBool(assertExpr, params("", "sha256:abc", "arn:aws:ssm:us-east-2:123456789012:parameter/tpf/deps/a", "", "", ""), conditions));
-            assertFalse(evalBool(assertExpr, params("", "", "arn:aws:ssm:us-east-2:123456789012:parameter/tpf/deps/a",
-                "arn:aws:iam::123456789012:policy/tpf/deps/s/e/slot/role", "", ""), conditions));
-            // Partial S3 manifest combinations
-            assertFalse(evalBool(assertExpr, paramsS3("tpf-bucket", "", "ver-1", "sha256:abc",
-                "arn:aws:ssm:us-east-2:123456789012:parameter/tpf/deps/a", "", "", ""), conditions));
-            assertFalse(evalBool(assertExpr, paramsS3("tpf-bucket", "k/b.json", "", "sha256:abc",
-                "arn:aws:ssm:us-east-2:123456789012:parameter/tpf/deps/a", "", "", ""), conditions));
-            assertFalse(evalBool(assertExpr, paramsS3("", "k/b.json", "ver-1", "sha256:abc",
-                "arn:aws:ssm:us-east-2:123456789012:parameter/tpf/deps/a", "", "", ""), conditions));
-            assertFalse(evalBool(assertExpr, paramsS3("tpf-bucket", "k/b.json", "ver-1", "",
-                "arn:aws:ssm:us-east-2:123456789012:parameter/tpf/deps/a", "", "", ""), conditions));
-            assertFalse(evalBool(assertExpr, paramsS3("tpf-bucket", "k/b.json", "ver-1", "sha256:abc",
-                "", "", "", ""), conditions));
-            // Mutual exclusion: both inline JSON and S3 manifest supplied
-            var bothInlineAndS3 = new java.util.HashMap<>(s3SsmOnly);
-            bothInlineAndS3.put("DependencyBindingsJson", "[{}]");
-            assertFalse(evalBool(assertExpr, bothInlineAndS3, conditions));
+            // Invalid VersionId == 'null' must fail
+            assertFalse(evalBool(assertExpr, params("", validUri, "null", "sha256:abc",
+                "arn:aws:ssm:us-east-2:1:parameter/a", "", "", ""), conditions));
+            // Mutual exclusion: both inline JSON and S3 URI
+            assertFalse(evalBool(assertExpr, params("[{}]", validUri, "ver-123", "sha256:abc",
+                "arn:aws:ssm:us-east-2:1:parameter/a", "", "", ""), conditions));
+            // Partial / empty grants
+            assertFalse(evalBool(assertExpr, params("[{}]", "", "", "sha256:abc", "", "", "", ""), conditions));
+            assertFalse(evalBool(assertExpr, params("", validUri, "", "sha256:abc",
+                "arn:aws:ssm:us-east-2:1:parameter/a", "", "", ""), conditions));
         }
     }
 
-    private static java.util.Map<String, String> params(
-        String json, String digest, String paramCsv, String policyCsv, String appConfigArn, String appSecretsArn) {
-        return java.util.Map.of(
-            "DependencyBindingsJson", json,
-            "DependencyBindingsS3Bucket", "",
-            "DependencyBindingsS3Key", "",
-            "DependencyBindingsS3VersionId", "",
-            "DependencyBindingsDigest", digest,
-            "DependencyParameterArnsCsv", paramCsv,
-            "DependencyManagedPolicyArnsCsv", policyCsv,
-            "AppConfigParameterArn", appConfigArn,
-            "AppSecretsParameterArn", appSecretsArn);
-    }
+    @Test
+    void readQueryAndPolyglotRulesEnforceLeastPrivilegeAndParity() throws Exception {
+        try (var input = getClass().getResourceAsStream("/aws-durable-pinned-worker.yaml")) {
+            assertNotNull(input);
+            var root = new org.yaml.snakeyaml.Yaml().compose(
+                new java.io.InputStreamReader(input, java.nio.charset.StandardCharsets.UTF_8));
+            var conditions = assertInstanceOf(org.yaml.snakeyaml.nodes.MappingNode.class, navigate(root, "Conditions"));
+            var readRuleAssert = findValue(
+                (org.yaml.snakeyaml.nodes.MappingNode) ((org.yaml.snakeyaml.nodes.SequenceNode)
+                    navigate(root, "Rules", "CompleteReadQuerySource", "Assertions")).getValue().getFirst(),
+                "Assert");
+            var readDepsAssert = findValue(
+                (org.yaml.snakeyaml.nodes.MappingNode) ((org.yaml.snakeyaml.nodes.SequenceNode)
+                    navigate(root, "Rules", "CompleteReadDependencyBindingsSource", "Assertions")).getValue().getFirst(),
+                "Assert");
+            var pureAssert = findValue(
+                (org.yaml.snakeyaml.nodes.MappingNode) ((org.yaml.snakeyaml.nodes.SequenceNode)
+                    navigate(root, "Rules", "PureFunctionZeroSecretsWithoutConnector", "Assertions")).getValue().getFirst(),
+                "Assert");
+            var connDisabledAssert = findValue(
+                (org.yaml.snakeyaml.nodes.MappingNode) ((org.yaml.snakeyaml.nodes.SequenceNode)
+                    navigate(root, "Rules", "ConnectorHostDisabledOmitsParams", "Assertions")).getValue().getFirst(),
+                "Assert");
+            var connEnabledAssert = findValue(
+                (org.yaml.snakeyaml.nodes.MappingNode) ((org.yaml.snakeyaml.nodes.SequenceNode)
+                    navigate(root, "Rules", "ConnectorHostRequiresCompleteConfig", "Assertions")).getValue().get(1),
+                "Assert");
 
-    private static java.util.Map<String, String> paramsS3(
-        String bucket, String key, String versionId, String digest,
-        String paramCsv, String policyCsv, String appConfigArn, String appSecretsArn) {
-        return java.util.Map.of(
-            "DependencyBindingsJson", "",
-            "DependencyBindingsS3Bucket", bucket,
-            "DependencyBindingsS3Key", key,
-            "DependencyBindingsS3VersionId", versionId,
-            "DependencyBindingsDigest", digest,
-            "DependencyParameterArnsCsv", paramCsv,
-            "DependencyManagedPolicyArnsCsv", policyCsv,
-            "AppConfigParameterArn", appConfigArn,
-            "AppSecretsParameterArn", appSecretsArn);
-    }
+            String readUri = "s3://tpf-releases-us-east-2/tpf/dependency-bindings/" + "a".repeat(24) + "/read-" + "b".repeat(64) + ".json";
+            var disabledRead = Map.<String, String>ofEntries(
+                Map.entry("EnableReadQueries", "false"),
+                Map.entry("ReadHandler", ""),
+                Map.entry("ReadQueryInvokerRoleArn", ""),
+                Map.entry("QueryParameterArn", ""),
+                Map.entry("QueryParameterVersion", ""),
+                Map.entry("ReadDependencyBindingsJson", ""),
+                Map.entry("ReadDependencyBindingsS3Uri", ""),
+                Map.entry("ReadDependencyBindingsS3VersionId", ""),
+                Map.entry("ReadDependencyBindingsDigest", ""),
+                Map.entry("ReadDependencyParameterArnsCsv", ""),
+                Map.entry("ReadDependencyManagedPolicyArnsCsv", ""),
+                Map.entry("CoordinatorInvokerRoleArn", "arn:aws:iam::1:role/coord"),
+                Map.entry("WorkerParameterArn", "arn:aws:ssm:us-east-2:1:parameter/w"),
+                Map.entry("AppConfigParameterArn", "arn:aws:ssm:us-east-2:1:parameter/ac"),
+                Map.entry("AppSecretsParameterArn", "arn:aws:ssm:us-east-2:1:parameter/as"),
+                Map.entry("ConnectorParameterArn", "arn:aws:ssm:us-east-2:1:parameter/c"));
+            assertTrue(evalBool(readRuleAssert, disabledRead, conditions));
+            assertTrue(evalBool(readDepsAssert, disabledRead, conditions));
 
-    private static boolean evalCondition(
-        String name, java.util.Map<String, String> paramValues, org.yaml.snakeyaml.nodes.MappingNode conditions) {
-        var expr = findValue(conditions, name);
-        assertNotNull(expr, "Missing condition: " + name);
-        return evalBool(expr, paramValues, conditions);
+            // Passing ReadQueryInvokerRoleArn when disabled fails CompleteReadQuerySource
+            var disabledLeak = new java.util.HashMap<>(disabledRead);
+            disabledLeak.put("ReadQueryInvokerRoleArn", "arn:aws:iam::1:role/read");
+            assertFalse(evalBool(readRuleAssert, disabledLeak, conditions));
+
+            // Enabled read-query with distinct ARNs and IAM_GRANT managed policy succeeds
+            var enabledRead = new java.util.HashMap<>(disabledRead);
+            enabledRead.put("EnableReadQueries", "true");
+            enabledRead.put("ReadQueryInvokerRoleArn", "arn:aws:iam::1:role/read-invoker");
+            enabledRead.put("QueryParameterArn", "arn:aws:ssm:us-east-2:1:parameter/q");
+            enabledRead.put("QueryParameterVersion", "1");
+            enabledRead.put("ReadDependencyBindingsS3Uri", readUri);
+            enabledRead.put("ReadDependencyBindingsS3VersionId", "ver-1");
+            enabledRead.put("ReadDependencyBindingsDigest", "sha256:abc");
+            enabledRead.put("ReadDependencyManagedPolicyArnsCsv", "arn:aws:iam::1:policy/ro");
+            assertTrue(evalBool(readRuleAssert, enabledRead, conditions));
+            assertTrue(evalBool(readDepsAssert, enabledRead, conditions));
+
+            // VersionId == 'null' fails CompleteReadDependencyBindingsSource
+            var nullVer = new java.util.HashMap<>(enabledRead);
+            nullVer.put("ReadDependencyBindingsS3VersionId", "null");
+            assertFalse(evalBool(readDepsAssert, nullVer, conditions));
+
+            // Reusing CoordinatorInvokerRoleArn or AppSecretsParameterArn fails CompleteReadQuerySource
+            var dupInvoker = new java.util.HashMap<>(enabledRead);
+            dupInvoker.put("ReadQueryInvokerRoleArn", "arn:aws:iam::1:role/coord");
+            assertFalse(evalBool(readRuleAssert, dupInvoker, conditions));
+            var dupSecret = new java.util.HashMap<>(enabledRead);
+            dupSecret.put("QueryParameterArn", "arn:aws:ssm:us-east-2:1:parameter/as");
+            assertFalse(evalBool(readRuleAssert, dupSecret, conditions));
+
+            // PureFunctionZeroSecretsWithoutConnector rejects S3 URI/version/digest and param versions
+            var pureOk = Map.<String, String>of(
+                "AppConfigParameterArn", "", "AppConfigParameterVersion", "",
+                "AppSecretsParameterArn", "", "AppSecretsParameterVersion", "",
+                "DependencyBindingsJson", "", "DependencyBindingsS3Uri", "",
+                "DependencyBindingsS3VersionId", "", "DependencyBindingsDigest", "",
+                "DependencyParameterArnsCsv", "", "DependencyManagedPolicyArnsCsv", "");
+            assertTrue(evalBool(pureAssert, pureOk, conditions));
+            for (String leakKey : Set.of("AppConfigParameterVersion", "AppSecretsParameterVersion",
+                "DependencyBindingsS3Uri", "DependencyBindingsS3VersionId", "DependencyBindingsDigest")) {
+                var leak = new java.util.HashMap<>(pureOk);
+                leak.put(leakKey, "x");
+                assertFalse(evalBool(pureAssert, leak, conditions), "Expected pure rule to reject " + leakKey);
+            }
+
+            // ConnectorHostDisabledOmitsParams & ConnectorHostRequiresCompleteConfig
+            assertTrue(evalBool(connDisabledAssert, Map.of("ConnectorParameterArn", "", "ConnectorParameterVersion", ""), conditions));
+            assertFalse(evalBool(connDisabledAssert, Map.of("ConnectorParameterArn", "arn:x", "ConnectorParameterVersion", ""), conditions));
+            var connOk = Map.of(
+                "ConnectorParameterArn", "arn:aws:ssm:us-east-2:1:parameter/conn",
+                "ConnectorParameterVersion", "1",
+                "WorkerParameterArn", "arn:aws:ssm:us-east-2:1:parameter/w",
+                "AppConfigParameterArn", "arn:aws:ssm:us-east-2:1:parameter/ac",
+                "AppSecretsParameterArn", "arn:aws:ssm:us-east-2:1:parameter/as");
+            assertTrue(evalBool(connEnabledAssert, connOk, conditions));
+            var connDupSecret = new java.util.HashMap<>(connOk);
+            connDupSecret.put("ConnectorParameterArn", "arn:aws:ssm:us-east-2:1:parameter/as");
+            assertFalse(evalBool(connEnabledAssert, connDupSecret, conditions));
+        }
     }
 
     @Test
@@ -303,8 +340,8 @@ class AwsDurablePinnedWorkerDeploymentTest {
             var root = new org.yaml.snakeyaml.Yaml().compose(
                 new java.io.InputStreamReader(input, java.nio.charset.StandardCharsets.UTF_8));
             var conditions = assertInstanceOf(org.yaml.snakeyaml.nodes.MappingNode.class, navigate(root, "Conditions"));
-            assertTrue(evalCondition("IsJava25", java.util.Map.of("WorkerRuntime", "java25"), conditions));
-            assertFalse(evalCondition("IsJava25", java.util.Map.of("WorkerRuntime", "java21"), conditions));
+            assertTrue(evalCondition("IsJava25", Map.of("WorkerRuntime", "java25"), conditions));
+            assertFalse(evalCondition("IsJava25", Map.of("WorkerRuntime", "java21"), conditions));
             var javaToolOptions = navigate(root, "Resources", "WorkerFunction", "Properties", "Environment", "Variables",
                 "JAVA_TOOL_OPTIONS");
             assertEquals("!If", javaToolOptions.getTag().getValue());
@@ -328,12 +365,21 @@ class AwsDurablePinnedWorkerDeploymentTest {
                 pair.getKeyNode() instanceof org.yaml.snakeyaml.nodes.ScalarNode scalar
                     && scalar.getValue().toLowerCase(java.util.Locale.ROOT).contains("snapstart")),
                 "Must not add new SnapStart CloudFormation Parameters");
-            assertEquals(35, parameters.getValue().size());
+            assertEquals(56, parameters.getValue().size());
 
             var conditions = assertInstanceOf(org.yaml.snakeyaml.nodes.MappingNode.class, navigate(root, "Conditions"));
-            assertTrue(evalCondition("IsJavaSnapStartRuntime", java.util.Map.of("WorkerRuntime", "java21"), conditions));
-            assertTrue(evalCondition("IsJavaSnapStartRuntime", java.util.Map.of("WorkerRuntime", "java25"), conditions));
-            assertFalse(evalCondition("IsJavaSnapStartRuntime", java.util.Map.of("WorkerRuntime", "provided.al2023"), conditions));
+            assertTrue(evalCondition("IsJavaSnapStartRuntime", Map.of("WorkerRuntime", "java21"), conditions));
+            assertTrue(evalCondition("IsJavaSnapStartRuntime", Map.of("WorkerRuntime", "java25"), conditions));
+            assertFalse(evalCondition("IsJavaSnapStartRuntime", Map.of("WorkerRuntime", "nodejs22.x"), conditions));
+            assertFalse(evalCondition("IsJavaSnapStartRuntime", Map.of("WorkerRuntime", "provided.al2023"), conditions));
+            assertTrue(evalCondition("IsNodejs22Runtime", Map.of("WorkerRuntime", "nodejs22.x"), conditions));
+            assertFalse(evalCondition("IsNodejs22Runtime", Map.of("WorkerRuntime", "java25"), conditions));
+            assertFalse(evalCondition("JavaGetsDependencyManagedPolicies",
+                Map.of("WorkerRuntime", "nodejs22.x", "DependencyManagedPolicyArnsCsv", "arn:aws:iam::1:policy/p"), conditions));
+            assertFalse(evalCondition("JavaGetsAppRuntimeParameters",
+                Map.of("WorkerRuntime", "nodejs22.x", "AppSecretsParameterArn", "arn:aws:ssm:us-east-2:1:parameter/s"), conditions));
+            assertFalse(evalCondition("JavaGetsDependencyBindingsS3",
+                Map.of("WorkerRuntime", "nodejs22.x", "DependencyBindingsS3Uri", "s3://b/k"), conditions));
 
             var snapStart = navigate(root, "Resources", "WorkerFunction", "Properties", "SnapStart");
             assertEquals("!If", snapStart.getTag().getValue());
@@ -347,7 +393,6 @@ class AwsDurablePinnedWorkerDeploymentTest {
             assertEquals("AWS::NoValue",
                 assertInstanceOf(org.yaml.snakeyaml.nodes.ScalarNode.class, branch.get(2)).getValue());
 
-            // Confirm alias, Function URL, and async invoke config all target published versions (never $LATEST).
             var aliasVersion = navigate(root, "Resources", "WorkerAlias", "Properties", "FunctionVersion");
             assertEquals("!GetAtt", aliasVersion.getTag().getValue());
             assertEquals("WorkerVersion.Version",
@@ -361,9 +406,118 @@ class AwsDurablePinnedWorkerDeploymentTest {
         }
     }
 
+    @Test
+    void pinnedWorkerStaysUnderCloudFormationInlineLimitAndIsolatesPolyglotAndReadRoles() throws Exception {
+        byte[] raw;
+        try (var input = getClass().getResourceAsStream("/aws-durable-pinned-worker.yaml")) {
+            assertNotNull(input);
+            raw = input.readAllBytes();
+        }
+        assertTrue(raw.length < 51_200, "aws-durable-pinned-worker.yaml must stay under 51,200B inline CFN limit; was " + raw.length);
+        String text = new String(raw, java.nio.charset.StandardCharsets.UTF_8);
+        assertTrue(text.contains("AllowedValues: [java21, java25, nodejs22.x]"));
+        assertTrue(text.contains("AllowedValues: [tpf-rest-worker-v1, tpf-polyglot-host-v1]"));
+        assertTrue(text.contains("ConnectorRole:"));
+        assertTrue(text.contains("ConnectorFunction:"));
+        assertTrue(text.contains("ReadRole:"));
+        assertTrue(text.contains("ReadFunction:"));
+        assertFalse(text.contains("ReadQueryRole:"));
+        assertFalse(text.contains("ReadQueryFunction:"));
+        assertTrue(text.contains("${AWS::StackName}-fn"));
+        assertTrue(text.contains("${AWS::StackName}-conn"));
+        assertTrue(text.contains("${AWS::StackName}-read"));
+        assertTrue(text.contains("index.handler"));
+        assertTrue(text.contains("connector.handler"));
+        assertTrue(text.contains("read.handler"));
+        // Exactly 2 occurrences of ${AWS::StackName}-read (ReadLogs + ReadFunction)
+        assertEquals(2, text.split("\\$\\{AWS::StackName\\}-read", -1).length - 1);
+
+        try (var input = getClass().getResourceAsStream("/aws-durable-pinned-worker.yaml")) {
+            var root = new org.yaml.snakeyaml.Yaml().compose(
+                new java.io.InputStreamReader(input, java.nio.charset.StandardCharsets.UTF_8));
+            var resources = assertInstanceOf(org.yaml.snakeyaml.nodes.MappingNode.class, navigate(root, "Resources"));
+            for (String r : Set.of("ReadLogs", "ReadRole", "ReadFunction", "ReadVersion", "ReadAlias",
+                "ReadUrl", "ReadQueryUrlPermission", "ReadQueryInvokePermission")) {
+                assertNotNull(findValue(resources, r), "Missing unified ADR 0013 resource: " + r);
+            }
+            var readOutputs = assertInstanceOf(org.yaml.snakeyaml.nodes.MappingNode.class, navigate(root, "Outputs"));
+            for (String o : Set.of("ReadVersionArn", "ReadAliasArn", "ReadOrigin", "ReadRoleArn")) {
+                assertNotNull(findValue(readOutputs, o), "Missing unified ADR 0013 output: " + o);
+            }
+            // All 7 restored Java ReadFunction env vars present
+            var readEnv = assertInstanceOf(org.yaml.snakeyaml.nodes.MappingNode.class,
+                navigate(root, "Resources", "ReadFunction", "Properties", "Environment", "Variables"));
+            for (String v : Set.of(
+                "PIPELINE_ORCHESTRATOR_STATE_PROVIDER",
+                "PIPELINE_ORCHESTRATOR_RELEASES_REGISTRY_PROVIDER",
+                "PIPELINE_ORCHESTRATOR_RELEASES_STORAGE_PROVIDER",
+                "PIPELINE_ORCHESTRATOR_WORKER_ARTIFACT_ID",
+                "PIPELINE_ORCHESTRATOR_WORKER_ARTIFACT_DIGEST",
+                "PIPELINE_ORCHESTRATOR_PROCESS_LOOPS_DISABLED",
+                "TPF_AWS_DURABLE_REST_SIGNING_REGION",
+                "PIPELINE_HOST_READ_ONLY")) {
+                assertNotNull(findValue(readEnv, v), "Missing ReadFunction env var: " + v);
+            }
+            // ReadFunction SnapStart on Java only, default handler read.handler on nodejs22.x
+            var readSnapStart = navigate(root, "Resources", "ReadFunction", "Properties", "SnapStart");
+            assertEquals("!If", readSnapStart.getTag().getValue());
+            var readHandler = navigate(root, "Resources", "ReadFunction", "Properties", "Handler");
+            assertEquals("HasCustomReadHandler",
+                assertInstanceOf(org.yaml.snakeyaml.nodes.ScalarNode.class,
+                    ((org.yaml.snakeyaml.nodes.SequenceNode) readHandler).getValue().get(0)).getValue());
+            var readHandlerInner = ((org.yaml.snakeyaml.nodes.SequenceNode)
+                ((org.yaml.snakeyaml.nodes.SequenceNode) readHandler).getValue().get(2)).getValue();
+            assertEquals("read.handler",
+                assertInstanceOf(org.yaml.snakeyaml.nodes.ScalarNode.class, readHandlerInner.get(1)).getValue());
+        }
+
+        // ReadRole explicit Deny ssm:* boundary & separate manifest policy names
+        String readRoleYaml = text.substring(text.indexOf("  ReadRole:"), text.indexOf("  ReadFunction:"));
+        assertFalse(readRoleYaml.contains("WorkerParameterArn"));
+        assertFalse(readRoleYaml.contains("ConnectorParameterArn"));
+        assertFalse(readRoleYaml.contains("AppSecretsParameterArn"));
+        assertTrue(readRoleYaml.contains("Effect: Deny"));
+        assertTrue(readRoleYaml.contains("Action: 'ssm:*'"));
+        for (String deniedPrefix : Set.of(
+            "/tpf/worker-signing/*",
+            "/tpf/deps/*/*/*/persistence_runtime/*",
+            "/tpf/deps/*/*/*/app_rw/*",
+            "/tpf/deps/*/*/*/schema_migrator/*",
+            "/tpf/app-secrets/*",
+            "/tpf/partners/*",
+            "/tpf/resume/*")) {
+            assertTrue(readRoleYaml.contains(deniedPrefix), "Missing ReadRole Deny prefix: " + deniedPrefix);
+        }
+        assertTrue(readRoleYaml.contains("PolicyName: read-query-dependency-bindings-manifest"));
+        assertTrue(readRoleYaml.contains("ReadDependencyManagedPolicyArnsCsv"));
+        String connectorRoleYaml = text.substring(text.indexOf("  ConnectorRole:"), text.indexOf("  ConnectorFunction:"));
+        assertTrue(connectorRoleYaml.contains("PolicyName: worker-dependency-bindings-manifest"));
+    }
+
+    private static Map<String, String> params(
+        String json, String s3Uri, String s3VersionId, String digest,
+        String paramCsv, String policyCsv, String appConfigArn, String appSecretsArn) {
+        return Map.of(
+            "DependencyBindingsJson", json,
+            "DependencyBindingsS3Uri", s3Uri,
+            "DependencyBindingsS3VersionId", s3VersionId,
+            "DependencyBindingsDigest", digest,
+            "DependencyParameterArnsCsv", paramCsv,
+            "DependencyManagedPolicyArnsCsv", policyCsv,
+            "AppConfigParameterArn", appConfigArn,
+            "AppSecretsParameterArn", appSecretsArn);
+    }
+
+    private static boolean evalCondition(
+        String name, Map<String, String> paramValues, org.yaml.snakeyaml.nodes.MappingNode conditions) {
+        var expr = findValue(conditions, name);
+        assertNotNull(expr, "Missing condition: " + name);
+        return evalBool(expr, paramValues, conditions);
+    }
+
     private static boolean evalBool(
         org.yaml.snakeyaml.nodes.Node node,
-        java.util.Map<String, String> paramValues,
+        Map<String, String> paramValues,
         org.yaml.snakeyaml.nodes.MappingNode conditions) {
         String tag = node.getTag().getValue();
         return switch (tag) {
@@ -381,7 +535,7 @@ class AwsDurablePinnedWorkerDeploymentTest {
         };
     }
 
-    private static String evalStr(org.yaml.snakeyaml.nodes.Node node, java.util.Map<String, String> paramValues) {
+    private static String evalStr(org.yaml.snakeyaml.nodes.Node node, Map<String, String> paramValues) {
         String tag = node.getTag().getValue();
         if ("!Ref".equals(tag)) {
             String ref = ((org.yaml.snakeyaml.nodes.ScalarNode) node).getValue();

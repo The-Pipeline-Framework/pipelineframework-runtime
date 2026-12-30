@@ -870,10 +870,20 @@ public interface PipelineOrchestratorConfig {
         /** Supported transition transport. */
         @WithDefault("rest")
         String protocol();
+        /** Optional additive worker protocol discriminator ({@code tpf-rest-worker-v1} default vs {@code tpf-polyglot-host-v1}). */
+        @WithName("worker-protocol")
+        @WithDefault("tpf-rest-worker-v1")
+        String workerProtocol();
         /** Trusted worker origin, never supplied by an execution caller. */
         String endpoint();
         /** Environment-owned request signing secret reference. */
         String sharedSecretRef();
+        /** Optional HTTPS Function URL of the isolated sibling Tier-2 polyglot connector host ({@code *-conn}). */
+        @WithName("connector-endpoint")
+        Optional<String> connectorEndpoint();
+        /** Optional pinned SSM parameter reference for the isolated sibling Tier-2 connector host. */
+        @WithName("connector-shared-secret-ref")
+        Optional<String> connectorSharedSecretRef();
         /** Deployable whole-bundle artifact identifier. */
         String artifactId();
         /** Exact deployable artifact digest. */

@@ -107,16 +107,36 @@ public final class CanonicalFunctionHostManyToOneStep extends ConfigurableStep
 
     private final Spec spec;
     private final HttpClient httpClient;
+    private final WorkerRestRequestSigner requestSigner;
 
     public CanonicalFunctionHostManyToOneStep(Spec spec, boolean allowLoopbackHttp) {
         this(spec, allowLoopbackHttp, CanonicalFunctionHostSupport.newHttpClient(
-            Objects.requireNonNull(spec, "spec").requestTimeout()));
+            Objects.requireNonNull(spec, "spec").requestTimeout()), null);
+    }
+
+    public CanonicalFunctionHostManyToOneStep(
+        Spec spec,
+        boolean allowLoopbackHttp,
+        WorkerRestRequestSigner requestSigner
+    ) {
+        this(spec, allowLoopbackHttp, CanonicalFunctionHostSupport.newHttpClient(
+            Objects.requireNonNull(spec, "spec").requestTimeout()), requestSigner);
     }
 
     CanonicalFunctionHostManyToOneStep(Spec spec, boolean allowLoopbackHttp, HttpClient httpClient) {
+        this(spec, allowLoopbackHttp, httpClient, null);
+    }
+
+    CanonicalFunctionHostManyToOneStep(
+        Spec spec,
+        boolean allowLoopbackHttp,
+        HttpClient httpClient,
+        WorkerRestRequestSigner requestSigner
+    ) {
         this.spec = Objects.requireNonNull(spec, "spec");
         RegisteredRestWorkerTargets.normalizeOrigin(spec.baseUri().toString(), allowLoopbackHttp);
         this.httpClient = Objects.requireNonNull(httpClient, "httpClient");
+        this.requestSigner = requestSigner;
     }
 
     public Spec spec() {
@@ -163,6 +183,9 @@ public final class CanonicalFunctionHostManyToOneStep extends ConfigurableStep
                 .POST(HttpRequest.BodyPublishers.fromPublisher(ndjsonBody));
             CanonicalFunctionHostSupport.signHeaders(
                 requestBuilder, spec.sharedSecret(), path, sentinelBytes, spec.stepId(), spec.stepIndex());
+            if (requestSigner != null) {
+                requestSigner.sign(requestBuilder, sentinelBytes);
+            }
 
             return Uni.createFrom().completionStage(() -> httpClient.sendAsync(
                     requestBuilder.build(),

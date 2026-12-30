@@ -1,5 +1,5 @@
 AWSTemplateFormatVersion: '2010-09-09'
-Description: Immutable typed REST worker attached to a shared TPF coordination installation
+Description: Immutable typed REST worker or Node.js 22 polyglot host and optional process-isolated Read-Only Query Lambda attached to a shared TPF coordination installation (ADR 0013)
 Parameters:
   CodeBucket: {Type: String}
   CodeKey: {Type: String}
@@ -24,13 +24,22 @@ Parameters:
   AppSecretsParameterArn: {Type: String, Default: ''}
   AppSecretsParameterVersion: {Type: String, Default: '', AllowedPattern: '^$|^[1-9][0-9]*$'}
   DependencyBindingsJson: {Type: String, Default: ''}
-  DependencyBindingsS3Bucket: {Type: String, Default: ''}
-  DependencyBindingsS3Key: {Type: String, Default: ''}
+  DependencyBindingsS3Uri:
+    Type: String
+    Default: ''
+    AllowedPattern: '^$|^s3://[a-z0-9][a-z0-9-]{1,61}[a-z0-9]/tpf/dependency-bindings/[0-9a-f]{24}/(worker|conn)-[0-9a-f]{64}\.json$'
   DependencyBindingsS3VersionId: {Type: String, Default: ''}
   DependencyBindingsDigest: {Type: String, Default: ''}
   DependencyParameterArnsCsv: {Type: String, Default: ''}
   DependencyManagedPolicyArnsCsv: {Type: String, Default: ''}
-  WorkerRuntime: {Type: String, Default: java25, AllowedValues: [java21, java25]}
+  WorkerRuntime: {Type: String, Default: java25, AllowedValues: [java21, java25, nodejs22.x]}
+  WorkerHandler: {Type: String, Default: ''}
+  WorkerProtocol: {Type: String, Default: tpf-rest-worker-v1, AllowedValues: [tpf-rest-worker-v1, tpf-polyglot-host-v1]}
+  EnableConnectorHost: {Type: String, Default: 'false', AllowedValues: ['true', 'false']}
+  ConnectorHandler: {Type: String, Default: connector.handler}
+  ConnectorParameterArn: {Type: String, Default: ''}
+  ConnectorParameterVersion: {Type: String, Default: '', AllowedPattern: '^$|^[1-9][0-9]*$'}
+  ConnectorMemorySize: {Type: Number, Default: 512, MinValue: 128, MaxValue: 10240}
   WorkerArchitecture: {Type: String, Default: arm64, AllowedValues: [arm64, x86_64]}
   WorkerMemorySize: {Type: Number, Default: 1024, MinValue: 128, MaxValue: 10240}
   WorkerTimeoutSeconds: {Type: Number, Default: 300, MinValue: 5, MaxValue: 900}
@@ -39,6 +48,27 @@ Parameters:
     Default: 30
     AllowedValues: [1, 3, 5, 7, 14, 30, 60, 90, 120, 150, 180, 365, 400, 545, 731, 1096, 1827, 2192, 2557, 2922, 3288, 3653]
   WorkerMaxLogBytesPerInvoke: {Type: Number, Default: 65536, MinValue: 0}
+  EnableReadQueries: {Type: String, Default: 'false', AllowedValues: ['true', 'false']}
+  ReadHandler: {Type: String, Default: ''}
+  ReadQueryInvokerRoleArn: {Type: String, Default: ''}
+  QueryParameterArn: {Type: String, Default: ''}
+  QueryParameterVersion: {Type: String, Default: '', AllowedPattern: '^$|^[1-9][0-9]*$'}
+  ReadMemorySize: {Type: Number, Default: 1024, MinValue: 256, MaxValue: 10240}
+  ReadTimeoutSeconds: {Type: Number, Default: 10, MinValue: 1, MaxValue: 10}
+  ReadLogRetentionDays:
+    Type: Number
+    Default: 7
+    AllowedValues: [1, 3, 5, 7, 14, 30, 60, 90, 120, 150, 180, 365, 400, 545, 731, 1096, 1827, 2192, 2557, 2922, 3288, 3653]
+  ReadMaxLogBytesPerInvoke: {Type: Number, Default: 65536, MinValue: 1024, MaxValue: 65536}
+  ReadDependencyBindingsJson: {Type: String, Default: ''}
+  ReadDependencyBindingsS3Uri:
+    Type: String
+    Default: ''
+    AllowedPattern: '^$|^s3://[a-z0-9][a-z0-9-]{1,61}[a-z0-9]/tpf/dependency-bindings/[0-9a-f]{24}/read-[0-9a-f]{64}\.json$'
+  ReadDependencyBindingsS3VersionId: {Type: String, Default: ''}
+  ReadDependencyBindingsDigest: {Type: String, Default: ''}
+  ReadDependencyParameterArnsCsv: {Type: String, Default: ''}
+  ReadDependencyManagedPolicyArnsCsv: {Type: String, Default: ''}
 Rules:
   ExactWorkerSigningSource:
     Assertions:
@@ -70,16 +100,14 @@ Rules:
       - Assert: !Or
           - !And
               - !Equals [!Ref DependencyBindingsJson, '']
-              - !Equals [!Ref DependencyBindingsS3Bucket, '']
-              - !Equals [!Ref DependencyBindingsS3Key, '']
+              - !Equals [!Ref DependencyBindingsS3Uri, '']
               - !Equals [!Ref DependencyBindingsS3VersionId, '']
               - !Equals [!Ref DependencyBindingsDigest, '']
               - !Equals [!Ref DependencyParameterArnsCsv, '']
               - !Equals [!Ref DependencyManagedPolicyArnsCsv, '']
           - !And
               - !Not [!Equals [!Ref DependencyBindingsJson, '']]
-              - !Equals [!Ref DependencyBindingsS3Bucket, '']
-              - !Equals [!Ref DependencyBindingsS3Key, '']
+              - !Equals [!Ref DependencyBindingsS3Uri, '']
               - !Equals [!Ref DependencyBindingsS3VersionId, '']
               - !Not [!Equals [!Ref DependencyBindingsDigest, '']]
               - !Or
@@ -87,39 +115,171 @@ Rules:
                   - !Not [!Equals [!Ref DependencyManagedPolicyArnsCsv, '']]
           - !And
               - !Equals [!Ref DependencyBindingsJson, '']
-              - !Not [!Equals [!Ref DependencyBindingsS3Bucket, '']]
-              - !Not [!Equals [!Ref DependencyBindingsS3Key, '']]
+              - !Not [!Equals [!Ref DependencyBindingsS3Uri, '']]
               - !Not [!Equals [!Ref DependencyBindingsS3VersionId, '']]
+              - !Not [!Equals [!Ref DependencyBindingsS3VersionId, 'null']]
               - !Not [!Equals [!Ref DependencyBindingsDigest, '']]
               - !Or
                   - !Not [!Equals [!Ref DependencyParameterArnsCsv, '']]
                   - !Not [!Equals [!Ref DependencyManagedPolicyArnsCsv, '']]
-        AssertDescription: Supply either inline DependencyBindingsJson or version-pinned DependencyBindingsS3Bucket/Key/VersionId together with DependencyBindingsDigest and at least one of DependencyParameterArnsCsv or DependencyManagedPolicyArnsCsv, or omit all dependency binding parameters
+        AssertDescription: Supply mutually exclusive inline DependencyBindingsJson or version-pinned DependencyBindingsS3Uri/VersionId together with DependencyBindingsDigest and at least one of DependencyParameterArnsCsv or DependencyManagedPolicyArnsCsv, or omit all
+  PolyglotRequiresNodejs22:
+    RuleCondition: !Equals [!Ref WorkerProtocol, tpf-polyglot-host-v1]
+    Assertions:
+      - Assert: !Equals [!Ref WorkerRuntime, nodejs22.x]
+        AssertDescription: WorkerProtocol tpf-polyglot-host-v1 requires WorkerRuntime nodejs22.x
+  Nodejs22UsesPolyglotProtocol:
+    RuleCondition: !Equals [!Ref WorkerRuntime, nodejs22.x]
+    Assertions:
+      - Assert: !Equals [!Ref WorkerProtocol, tpf-polyglot-host-v1]
+        AssertDescription: WorkerRuntime nodejs22.x requires WorkerProtocol tpf-polyglot-host-v1
+  PureFunctionZeroSecretsWithoutConnector:
+    RuleCondition: !And
+      - !Equals [!Ref WorkerProtocol, tpf-polyglot-host-v1]
+      - !Equals [!Ref EnableConnectorHost, 'false']
+    Assertions:
+      - Assert: !And
+          - !Equals [!Ref AppConfigParameterArn, '']
+          - !Equals [!Ref AppConfigParameterVersion, '']
+          - !Equals [!Ref AppSecretsParameterArn, '']
+          - !Equals [!Ref AppSecretsParameterVersion, '']
+          - !Equals [!Ref DependencyBindingsJson, '']
+          - !Equals [!Ref DependencyBindingsS3Uri, '']
+          - !Equals [!Ref DependencyBindingsS3VersionId, '']
+          - !Equals [!Ref DependencyBindingsDigest, '']
+          - !Equals [!Ref DependencyParameterArnsCsv, '']
+          - !Equals [!Ref DependencyManagedPolicyArnsCsv, '']
+        AssertDescription: Pure nodejs22.x function host without ConnectorHost cannot receive app config, app secrets, or dependency bindings
+  ConnectorHostDisabledOmitsParams:
+    RuleCondition: !Equals [!Ref EnableConnectorHost, 'false']
+    Assertions:
+      - Assert: !And
+          - !Equals [!Ref ConnectorParameterArn, '']
+          - !Equals [!Ref ConnectorParameterVersion, '']
+        AssertDescription: Omit ConnectorParameterArn and ConnectorParameterVersion when EnableConnectorHost is false
+  ConnectorHostRequiresCompleteConfig:
+    RuleCondition: !Equals [!Ref EnableConnectorHost, 'true']
+    Assertions:
+      - Assert: !Equals [!Ref WorkerProtocol, tpf-polyglot-host-v1]
+        AssertDescription: EnableConnectorHost requires WorkerProtocol tpf-polyglot-host-v1
+      - Assert: !And
+          - !Not [!Equals [!Ref ConnectorParameterArn, '']]
+          - !Not [!Equals [!Ref ConnectorParameterVersion, '']]
+          - !Not [!Equals [!Ref ConnectorParameterArn, !Ref WorkerParameterArn]]
+          - !Not [!Equals [!Ref ConnectorParameterArn, !Ref AppConfigParameterArn]]
+          - !Not [!Equals [!Ref ConnectorParameterArn, !Ref AppSecretsParameterArn]]
+        AssertDescription: EnableConnectorHost requires distinct ConnectorParameterArn and numeric ConnectorParameterVersion
+  CompleteReadQuerySource:
+    Assertions:
+      - Assert: !Or
+          - !And
+              - !Equals [!Ref EnableReadQueries, 'false']
+              - !Equals [!Ref ReadHandler, '']
+              - !Equals [!Ref ReadQueryInvokerRoleArn, '']
+              - !Equals [!Ref QueryParameterArn, '']
+              - !Equals [!Ref QueryParameterVersion, '']
+              - !Equals [!Ref ReadDependencyBindingsJson, '']
+              - !Equals [!Ref ReadDependencyBindingsS3Uri, '']
+              - !Equals [!Ref ReadDependencyBindingsS3VersionId, '']
+              - !Equals [!Ref ReadDependencyBindingsDigest, '']
+              - !Equals [!Ref ReadDependencyParameterArnsCsv, '']
+              - !Equals [!Ref ReadDependencyManagedPolicyArnsCsv, '']
+          - !And
+              - !Equals [!Ref EnableReadQueries, 'true']
+              - !Not [!Equals [!Ref ReadQueryInvokerRoleArn, '']]
+              - !Not [!Equals [!Ref ReadQueryInvokerRoleArn, !Ref CoordinatorInvokerRoleArn]]
+              - !Not [!Equals [!Ref QueryParameterArn, '']]
+              - !Not [!Equals [!Ref QueryParameterVersion, '']]
+              - !Not [!Equals [!Ref QueryParameterArn, !Ref WorkerParameterArn]]
+              - !Not [!Equals [!Ref QueryParameterArn, !Ref AppConfigParameterArn]]
+              - !Not [!Equals [!Ref QueryParameterArn, !Ref AppSecretsParameterArn]]
+              - !Not [!Equals [!Ref QueryParameterArn, !Ref ConnectorParameterArn]]
+        AssertDescription: When EnableReadQueries is true, supply distinct ReadQueryInvokerRoleArn and version-pinned QueryParameterArn/Version; when false, omit all read-query parameters
+  CompleteReadDependencyBindingsSource:
+    Assertions:
+      - Assert: !Or
+          - !And
+              - !Equals [!Ref ReadDependencyBindingsJson, '']
+              - !Equals [!Ref ReadDependencyBindingsS3Uri, '']
+              - !Equals [!Ref ReadDependencyBindingsS3VersionId, '']
+              - !Equals [!Ref ReadDependencyBindingsDigest, '']
+              - !Equals [!Ref ReadDependencyParameterArnsCsv, '']
+              - !Equals [!Ref ReadDependencyManagedPolicyArnsCsv, '']
+          - !And
+              - !Equals [!Ref EnableReadQueries, 'true']
+              - !Not [!Equals [!Ref ReadDependencyBindingsJson, '']]
+              - !Equals [!Ref ReadDependencyBindingsS3Uri, '']
+              - !Equals [!Ref ReadDependencyBindingsS3VersionId, '']
+              - !Not [!Equals [!Ref ReadDependencyBindingsDigest, '']]
+              - !Or
+                  - !Not [!Equals [!Ref ReadDependencyParameterArnsCsv, '']]
+                  - !Not [!Equals [!Ref ReadDependencyManagedPolicyArnsCsv, '']]
+          - !And
+              - !Equals [!Ref EnableReadQueries, 'true']
+              - !Equals [!Ref ReadDependencyBindingsJson, '']
+              - !Not [!Equals [!Ref ReadDependencyBindingsS3Uri, '']]
+              - !Not [!Equals [!Ref ReadDependencyBindingsS3VersionId, '']]
+              - !Not [!Equals [!Ref ReadDependencyBindingsS3VersionId, 'null']]
+              - !Not [!Equals [!Ref ReadDependencyBindingsDigest, '']]
+              - !Or
+                  - !Not [!Equals [!Ref ReadDependencyParameterArnsCsv, '']]
+                  - !Not [!Equals [!Ref ReadDependencyManagedPolicyArnsCsv, '']]
+        AssertDescription: Supply mutually exclusive inline ReadDependencyBindingsJson or version-pinned ReadDependencyBindingsS3Uri/VersionId together with ReadDependencyBindingsDigest and at least one of ReadDependencyParameterArnsCsv or ReadDependencyManagedPolicyArnsCsv only when EnableReadQueries is true
 Conditions:
-  IsJava25: !Equals [!Ref WorkerRuntime, java25]
-  IsJavaSnapStartRuntime: !Or
-    - !Equals [!Ref WorkerRuntime, java21]
-    - !Equals [!Ref WorkerRuntime, java25]
   WorkerUsesParameter: !Not [!Equals [!Ref WorkerParameterArn, '']]
   HasAppConfigParameter: !Not [!Equals [!Ref AppConfigParameterArn, '']]
   HasAppSecretsParameter: !Not [!Equals [!Ref AppSecretsParameterArn, '']]
-  HasDependencyBindingsInline: !Not [!Equals [!Ref DependencyBindingsJson, '']]
-  HasDependencyBindingsS3: !Not [!Equals [!Ref DependencyBindingsS3Bucket, '']]
+  HasInlineDependencyBindings: !Not [!Equals [!Ref DependencyBindingsJson, '']]
+  WorkerUsesDependencyBindingsS3: !Not [!Equals [!Ref DependencyBindingsS3Uri, '']]
   HasDependencyBindings: !Or
-    - !Condition HasDependencyBindingsInline
-    - !Condition HasDependencyBindingsS3
+    - !Condition HasInlineDependencyBindings
+    - !Condition WorkerUsesDependencyBindingsS3
   HasDependencyParameters: !Not [!Equals [!Ref DependencyParameterArnsCsv, '']]
   HasDependencyManagedPolicies: !Not [!Equals [!Ref DependencyManagedPolicyArnsCsv, '']]
   HasAppRuntimeParameters: !Or
     - !Condition HasAppConfigParameter
     - !Condition HasAppSecretsParameter
     - !Condition HasDependencyParameters
-    - !Condition HasDependencyBindingsS3
+  IsJava25: !Equals [!Ref WorkerRuntime, java25]
+  IsNodejs22Runtime: !Equals [!Ref WorkerRuntime, nodejs22.x]
+  IsJavaSnapStartRuntime: !Or
+    - !Equals [!Ref WorkerRuntime, java21]
+    - !Equals [!Ref WorkerRuntime, java25]
+  HasCustomWorkerHandler: !Not [!Equals [!Ref WorkerHandler, '']]
+  HasCustomReadHandler: !Not [!Equals [!Ref ReadHandler, '']]
+  JavaGetsDependencyManagedPolicies: !And
+    - !Condition IsJavaSnapStartRuntime
+    - !Condition HasDependencyManagedPolicies
+  JavaGetsAppRuntimeParameters: !And
+    - !Condition IsJavaSnapStartRuntime
+    - !Condition HasAppRuntimeParameters
+  JavaGetsDependencyBindingsS3: !And
+    - !Condition IsJavaSnapStartRuntime
+    - !Condition WorkerUsesDependencyBindingsS3
+  DeployConnectorHost: !And
+    - !Condition IsNodejs22Runtime
+    - !Equals [!Ref EnableConnectorHost, 'true']
+  IsReadQueriesEnabled: !Equals [!Ref EnableReadQueries, 'true']
+  HasInlineReadDependencyBindings: !And
+    - !Condition IsReadQueriesEnabled
+    - !Not [!Equals [!Ref ReadDependencyBindingsJson, '']]
+  ReadUsesDependencyBindingsS3: !And
+    - !Condition IsReadQueriesEnabled
+    - !Not [!Equals [!Ref ReadDependencyBindingsS3Uri, '']]
+  HasReadDependencyParameters: !And
+    - !Condition IsReadQueriesEnabled
+    - !Not [!Equals [!Ref ReadDependencyParameterArnsCsv, '']]
+  HasReadDependencyManagedPolicies: !And
+    - !Condition IsReadQueriesEnabled
+    - !Not [!Equals [!Ref ReadDependencyManagedPolicyArnsCsv, '']]
+  HasReadDependencyBindings: !Or
+    - !Condition HasInlineReadDependencyBindings
+    - !Condition ReadUsesDependencyBindingsS3
 Resources:
   WorkerLogs:
     Type: AWS::Logs::LogGroup
     Properties:
-      LogGroupName: !Sub '/aws/lambda/${AWS::StackName}-worker'
+      LogGroupName: !If [IsNodejs22Runtime, !Sub '/aws/lambda/${AWS::StackName}-fn', !Sub '/aws/lambda/${AWS::StackName}-worker']
       RetentionInDays: !Ref LogRetentionDays
   WorkerRole:
     Type: AWS::IAM::Role
@@ -131,7 +291,7 @@ Resources:
             Principal: {Service: lambda.amazonaws.com}
             Action: sts:AssumeRole
       ManagedPolicyArns: !If
-        - HasDependencyManagedPolicies
+        - JavaGetsDependencyManagedPolicies
         - !Split [',', !Ref DependencyManagedPolicyArnsCsv]
         - !Ref 'AWS::NoValue'
       Policies:
@@ -149,91 +309,99 @@ Resources:
               - Effect: Allow
                 Action: logs:PutLogEvents
                 Resource: !GetAtt WorkerLogs.Arn
-              - Effect: Allow
-                Action: lambda:InvokeFunctionUrl
-                Resource: !Ref CoordinatorLifecycleAliasArn
-                Condition:
-                  StringEquals: {lambda:FunctionUrlAuthType: AWS_IAM}
-              - Effect: Allow
-                Action: lambda:InvokeFunction
-                Resource: !Ref CoordinatorLifecycleAliasArn
-                Condition:
-                  Bool: {lambda:InvokedViaFunctionUrl: 'true'}
+              - !If
+                - IsJavaSnapStartRuntime
+                - Effect: Allow
+                  Action: lambda:InvokeFunctionUrl
+                  Resource: !Ref CoordinatorLifecycleAliasArn
+                  Condition:
+                    StringEquals: {'lambda:FunctionUrlAuthType': AWS_IAM}
+                - !Ref 'AWS::NoValue'
+              - !If
+                - IsJavaSnapStartRuntime
+                - Effect: Allow
+                  Action: lambda:InvokeFunction
+                  Resource: !Ref CoordinatorLifecycleAliasArn
+                  Condition:
+                    Bool: {'lambda:InvokedViaFunctionUrl': 'true'}
+                - !Ref 'AWS::NoValue'
         - !If
-          - HasAppRuntimeParameters
+          - JavaGetsAppRuntimeParameters
           - PolicyName: worker-app-runtime-parameters
             PolicyDocument:
               Version: '2012-10-17'
               Statement:
-                - !If
-                  - HasAppConfigParameter
-                  - {Effect: Allow, Action: 'ssm:GetParameter', Resource: !Ref AppConfigParameterArn}
-                  - !Ref 'AWS::NoValue'
-                - !If
-                  - HasAppSecretsParameter
-                  - {Effect: Allow, Action: 'ssm:GetParameter', Resource: !Ref AppSecretsParameterArn}
-                  - !Ref 'AWS::NoValue'
-                - !If
-                  - HasDependencyParameters
-                  - {Effect: Allow, Action: 'ssm:GetParameter', Resource: !Split [',', !Ref DependencyParameterArnsCsv]}
-                  - !Ref 'AWS::NoValue'
-                - !If
-                  - HasDependencyBindingsS3
-                  - Effect: Allow
-                    Action:
-                      - s3:GetObject
-                      - s3:GetObjectVersion
-                    Resource: !Sub 'arn:${AWS::Partition}:s3:::${DependencyBindingsS3Bucket}/${DependencyBindingsS3Key}'
-                  - !Ref 'AWS::NoValue'
+                - !If [HasAppConfigParameter, {Effect: Allow, Action: 'ssm:GetParameter', Resource: !Ref AppConfigParameterArn}, !Ref 'AWS::NoValue']
+                - !If [HasAppSecretsParameter, {Effect: Allow, Action: 'ssm:GetParameter', Resource: !Ref AppSecretsParameterArn}, !Ref 'AWS::NoValue']
+                - !If [HasDependencyParameters, {Effect: Allow, Action: 'ssm:GetParameter', Resource: !Split [',', !Ref DependencyParameterArnsCsv]}, !Ref 'AWS::NoValue']
+          - !Ref 'AWS::NoValue'
+        - !If
+          - JavaGetsDependencyBindingsS3
+          - PolicyName: worker-dependency-bindings-manifest
+            PolicyDocument:
+              Version: '2012-10-17'
+              Statement:
+                - Effect: Allow
+                  Action:
+                    - s3:GetObject
+                    - s3:GetObjectVersion
+                  Resource: !Join ['', ['arn:aws:s3:::', !Select [1, !Split ['s3://', !Sub '${DependencyBindingsS3Uri}s3://placeholder']]]]
           - !Ref 'AWS::NoValue'
   WorkerFunction:
     Type: AWS::Lambda::Function
     Properties:
-      FunctionName: !Sub '${AWS::StackName}-worker'
+      FunctionName: !If [IsNodejs22Runtime, !Sub '${AWS::StackName}-fn', !Sub '${AWS::StackName}-worker']
       Runtime: !Ref WorkerRuntime
+      Architectures: [!Ref WorkerArchitecture]
+      Handler: !If
+        - HasCustomWorkerHandler
+        - !Ref WorkerHandler
+        - !If
+          - IsNodejs22Runtime
+          - index.handler
+          - org.pipelineframework.aws.durable.AwsDurableBoundedWorkerStreamHandler::handleRequest
+      Role: !GetAtt WorkerRole.Arn
+      Timeout: !Ref WorkerTimeoutSeconds
+      MemorySize: !Ref WorkerMemorySize
       SnapStart: !If
         - IsJavaSnapStartRuntime
         - ApplyOn: PublishedVersions
         - !Ref 'AWS::NoValue'
-      Architectures: [!Ref WorkerArchitecture]
-      Handler: org.pipelineframework.aws.durable.AwsDurableBoundedWorkerStreamHandler::handleRequest
-      Role: !GetAtt WorkerRole.Arn
-      Timeout: !Ref WorkerTimeoutSeconds
-      MemorySize: !Ref WorkerMemorySize
       Code:
         S3Bucket: !Ref CodeBucket
         S3Key: !Ref CodeKey
         S3ObjectVersion: !Ref CodeObjectVersion
       Environment:
         Variables:
-          PIPELINE_ORCHESTRATOR_MODE: SYNC
+          PIPELINE_ORCHESTRATOR_MODE: !If [IsNodejs22Runtime, !Ref 'AWS::NoValue', SYNC]
           PIPELINE_ORCHESTRATOR_PIPELINE_ID: !Ref PipelineId
           PIPELINE_ORCHESTRATOR_RELEASE_VERSION: !Ref ReleaseVersion
-          PIPELINE_ORCHESTRATOR_STATE_PROVIDER: memory
-          PIPELINE_ORCHESTRATOR_RELEASES_REGISTRY_PROVIDER: memory
-          PIPELINE_ORCHESTRATOR_RELEASES_STORAGE_PROVIDER: local
+          PIPELINE_ORCHESTRATOR_STATE_PROVIDER: !If [IsNodejs22Runtime, !Ref 'AWS::NoValue', memory]
+          PIPELINE_ORCHESTRATOR_RELEASES_REGISTRY_PROVIDER: !If [IsNodejs22Runtime, !Ref 'AWS::NoValue', memory]
+          PIPELINE_ORCHESTRATOR_RELEASES_STORAGE_PROVIDER: !If [IsNodejs22Runtime, !Ref 'AWS::NoValue', local]
           PIPELINE_ORCHESTRATOR_WORKER_ARTIFACT_ID: !Ref ArtifactId
           PIPELINE_ORCHESTRATOR_WORKER_ARTIFACT_DIGEST: !Ref ArtifactDigest
-          PIPELINE_ORCHESTRATOR_PROCESS_LOOPS_DISABLED: 'true'
-          PIPELINE_ORCHESTRATOR_WORKER_REST_SERVER_ENABLED: 'true'
-          PIPELINE_ORCHESTRATOR_WORKER_REST_SHARED_SECRET_REF: config:tpf.aws.durable.worker-signing-key
-          PIPELINE_ORCHESTRATOR_WORKER_AWAIT_AUTHORITY_BASE_URL: !Ref CoordinatorLifecycleOrigin
-          PIPELINE_ORCHESTRATOR_WORKER_AWAIT_AUTHORITY_WORKER_ID: !Ref WorkerId
-          PIPELINE_ORCHESTRATOR_WORKER_AWAIT_AUTHORITY_ENTRY_ID: !Ref EntryId
+          PIPELINE_ORCHESTRATOR_PROCESS_LOOPS_DISABLED: !If [IsNodejs22Runtime, !Ref 'AWS::NoValue', 'true']
+          PIPELINE_ORCHESTRATOR_WORKER_REST_SERVER_ENABLED: !If [IsNodejs22Runtime, !Ref 'AWS::NoValue', 'true']
+          PIPELINE_ORCHESTRATOR_WORKER_REST_SHARED_SECRET_REF: !If [IsNodejs22Runtime, !Ref 'AWS::NoValue', 'config:tpf.aws.durable.worker-signing-key']
+          PIPELINE_ORCHESTRATOR_WORKER_AWAIT_AUTHORITY_BASE_URL: !If [IsNodejs22Runtime, !Ref 'AWS::NoValue', !Ref CoordinatorLifecycleOrigin]
+          PIPELINE_ORCHESTRATOR_WORKER_AWAIT_AUTHORITY_WORKER_ID: !If [IsNodejs22Runtime, !Ref 'AWS::NoValue', !Ref WorkerId]
+          PIPELINE_ORCHESTRATOR_WORKER_AWAIT_AUTHORITY_ENTRY_ID: !If [IsNodejs22Runtime, !Ref 'AWS::NoValue', !Ref EntryId]
           TPF_AWS_DURABLE_REST_SIGNING_REGION: !Ref AWS::Region
-          TPF_AWS_DURABLE_PINNED_REST_WORKER: 'true'
+          TPF_AWS_DURABLE_PINNED_REST_WORKER: !If [IsNodejs22Runtime, !Ref 'AWS::NoValue', 'true']
+          TPF_AWS_DURABLE_WORKER_PROTOCOL: !Ref WorkerProtocol
           TPF_AWS_DURABLE_WORKER_SECRET_ARN: !If [WorkerUsesParameter, !Ref 'AWS::NoValue', !Ref WorkerSecretArn]
           TPF_AWS_DURABLE_WORKER_SECRET_VERSION: !If [WorkerUsesParameter, !Ref 'AWS::NoValue', !Ref WorkerSecretVersion]
           TPF_AWS_DURABLE_WORKER_PARAMETER_ARN: !If [WorkerUsesParameter, !Ref WorkerParameterArn, !Ref 'AWS::NoValue']
           TPF_AWS_DURABLE_WORKER_PARAMETER_VERSION: !If [WorkerUsesParameter, !Ref WorkerParameterVersion, !Ref 'AWS::NoValue']
-          TPF_AWS_DURABLE_APP_CONFIG_PARAMETER_ARN: !If [HasAppConfigParameter, !Ref AppConfigParameterArn, !Ref 'AWS::NoValue']
-          TPF_AWS_DURABLE_APP_CONFIG_PARAMETER_VERSION: !If [HasAppConfigParameter, !Ref AppConfigParameterVersion, !Ref 'AWS::NoValue']
-          TPF_AWS_DURABLE_APP_SECRETS_PARAMETER_ARN: !If [HasAppSecretsParameter, !Ref AppSecretsParameterArn, !Ref 'AWS::NoValue']
-          TPF_AWS_DURABLE_APP_SECRETS_PARAMETER_VERSION: !If [HasAppSecretsParameter, !Ref AppSecretsParameterVersion, !Ref 'AWS::NoValue']
-          TPF_DEPENDENCY_BINDINGS_JSON: !If [HasDependencyBindingsInline, !Ref DependencyBindingsJson, !Ref 'AWS::NoValue']
-          TPF_DEPENDENCY_BINDINGS_S3_URI: !If [HasDependencyBindingsS3, !Sub 's3://${DependencyBindingsS3Bucket}/${DependencyBindingsS3Key}', !Ref 'AWS::NoValue']
-          TPF_DEPENDENCY_BINDINGS_S3_VERSION_ID: !If [HasDependencyBindingsS3, !Ref DependencyBindingsS3VersionId, !Ref 'AWS::NoValue']
-          TPF_DEPENDENCY_BINDINGS_DIGEST: !If [HasDependencyBindings, !Ref DependencyBindingsDigest, !Ref 'AWS::NoValue']
+          TPF_AWS_DURABLE_APP_CONFIG_PARAMETER_ARN: !If [JavaGetsAppRuntimeParameters, !If [HasAppConfigParameter, !Ref AppConfigParameterArn, !Ref 'AWS::NoValue'], !Ref 'AWS::NoValue']
+          TPF_AWS_DURABLE_APP_CONFIG_PARAMETER_VERSION: !If [JavaGetsAppRuntimeParameters, !If [HasAppConfigParameter, !Ref AppConfigParameterVersion, !Ref 'AWS::NoValue'], !Ref 'AWS::NoValue']
+          TPF_AWS_DURABLE_APP_SECRETS_PARAMETER_ARN: !If [JavaGetsAppRuntimeParameters, !If [HasAppSecretsParameter, !Ref AppSecretsParameterArn, !Ref 'AWS::NoValue'], !Ref 'AWS::NoValue']
+          TPF_AWS_DURABLE_APP_SECRETS_PARAMETER_VERSION: !If [JavaGetsAppRuntimeParameters, !If [HasAppSecretsParameter, !Ref AppSecretsParameterVersion, !Ref 'AWS::NoValue'], !Ref 'AWS::NoValue']
+          TPF_DEPENDENCY_BINDINGS_JSON: !If [JavaGetsAppRuntimeParameters, !If [HasInlineDependencyBindings, !Ref DependencyBindingsJson, !Ref 'AWS::NoValue'], !Ref 'AWS::NoValue']
+          TPF_DEPENDENCY_BINDINGS_S3_URI: !If [JavaGetsDependencyBindingsS3, !Ref DependencyBindingsS3Uri, !Ref 'AWS::NoValue']
+          TPF_DEPENDENCY_BINDINGS_S3_VERSION_ID: !If [JavaGetsDependencyBindingsS3, !Ref DependencyBindingsS3VersionId, !Ref 'AWS::NoValue']
+          TPF_DEPENDENCY_BINDINGS_DIGEST: !If [IsJavaSnapStartRuntime, !If [HasDependencyBindings, !Ref DependencyBindingsDigest, !Ref 'AWS::NoValue'], !Ref 'AWS::NoValue']
           TPF_WORKER_MAX_LOG_BYTES_PER_INVOKE: !Sub '${WorkerMaxLogBytesPerInvoke}'
           JAVA_TOOL_OPTIONS: !If [IsJava25, '--add-opens=java.base/java.lang=ALL-UNNAMED', !Ref 'AWS::NoValue']
   WorkerVersion:
@@ -284,6 +452,289 @@ Resources:
       Qualifier: release
       MaximumRetryAttempts: 0
     DependsOn: WorkerAlias
+  # Optional isolated Tier-2 custom polyglot connector Lambda (*-conn)
+  ConnectorLogs:
+    Type: AWS::Logs::LogGroup
+    Condition: DeployConnectorHost
+    Properties:
+      LogGroupName: !Sub '/aws/lambda/${AWS::StackName}-conn'
+      RetentionInDays: !Ref LogRetentionDays
+  ConnectorRole:
+    Type: AWS::IAM::Role
+    Condition: DeployConnectorHost
+    Properties:
+      AssumeRolePolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          - Effect: Allow
+            Principal: {Service: lambda.amazonaws.com}
+            Action: sts:AssumeRole
+      ManagedPolicyArns: !If
+        - HasDependencyManagedPolicies
+        - !Split [',', !Ref DependencyManagedPolicyArnsCsv]
+        - !Ref 'AWS::NoValue'
+      Policies:
+        - PolicyName: connector-attachment
+          PolicyDocument:
+            Version: '2012-10-17'
+            Statement:
+              - {Effect: Allow, Action: 'ssm:GetParameter', Resource: !Ref ConnectorParameterArn}
+              - Effect: Allow
+                Action: logs:CreateLogStream
+                Resource: !GetAtt ConnectorLogs.Arn
+              - Effect: Allow
+                Action: logs:PutLogEvents
+                Resource: !GetAtt ConnectorLogs.Arn
+        - !If
+          - HasAppRuntimeParameters
+          - PolicyName: connector-app-runtime-parameters
+            PolicyDocument:
+              Version: '2012-10-17'
+              Statement:
+                - !If [HasAppConfigParameter, {Effect: Allow, Action: 'ssm:GetParameter', Resource: !Ref AppConfigParameterArn}, !Ref 'AWS::NoValue']
+                - !If [HasAppSecretsParameter, {Effect: Allow, Action: 'ssm:GetParameter', Resource: !Ref AppSecretsParameterArn}, !Ref 'AWS::NoValue']
+                - !If [HasDependencyParameters, {Effect: Allow, Action: 'ssm:GetParameter', Resource: !Split [',', !Ref DependencyParameterArnsCsv]}, !Ref 'AWS::NoValue']
+          - !Ref 'AWS::NoValue'
+        - !If
+          - WorkerUsesDependencyBindingsS3
+          - PolicyName: worker-dependency-bindings-manifest
+            PolicyDocument:
+              Version: '2012-10-17'
+              Statement:
+                - Effect: Allow
+                  Action:
+                    - s3:GetObject
+                    - s3:GetObjectVersion
+                  Resource: !Join ['', ['arn:aws:s3:::', !Select [1, !Split ['s3://', !Sub '${DependencyBindingsS3Uri}s3://placeholder']]]]
+          - !Ref 'AWS::NoValue'
+  ConnectorFunction:
+    Type: AWS::Lambda::Function
+    Condition: DeployConnectorHost
+    Properties:
+      FunctionName: !Sub '${AWS::StackName}-conn'
+      Runtime: nodejs22.x
+      Architectures: [!Ref WorkerArchitecture]
+      Handler: !Ref ConnectorHandler
+      Role: !GetAtt ConnectorRole.Arn
+      Timeout: !Ref WorkerTimeoutSeconds
+      MemorySize: !Ref ConnectorMemorySize
+      Code:
+        S3Bucket: !Ref CodeBucket
+        S3Key: !Ref CodeKey
+        S3ObjectVersion: !Ref CodeObjectVersion
+      Environment:
+        Variables:
+          PIPELINE_ORCHESTRATOR_PIPELINE_ID: !Ref PipelineId
+          PIPELINE_ORCHESTRATOR_RELEASE_VERSION: !Ref ReleaseVersion
+          TPF_AWS_DURABLE_REST_SIGNING_REGION: !Ref AWS::Region
+          TPF_AWS_DURABLE_WORKER_PROTOCOL: tpf-polyglot-host-v1
+          TPF_AWS_DURABLE_WORKER_PARAMETER_ARN: !Ref ConnectorParameterArn
+          TPF_AWS_DURABLE_WORKER_PARAMETER_VERSION: !Ref ConnectorParameterVersion
+          TPF_AWS_DURABLE_APP_CONFIG_PARAMETER_ARN: !If [HasAppConfigParameter, !Ref AppConfigParameterArn, !Ref 'AWS::NoValue']
+          TPF_AWS_DURABLE_APP_CONFIG_PARAMETER_VERSION: !If [HasAppConfigParameter, !Ref AppConfigParameterVersion, !Ref 'AWS::NoValue']
+          TPF_AWS_DURABLE_APP_SECRETS_PARAMETER_ARN: !If [HasAppSecretsParameter, !Ref AppSecretsParameterArn, !Ref 'AWS::NoValue']
+          TPF_AWS_DURABLE_APP_SECRETS_PARAMETER_VERSION: !If [HasAppSecretsParameter, !Ref AppSecretsParameterVersion, !Ref 'AWS::NoValue']
+          TPF_DEPENDENCY_BINDINGS_JSON: !If [HasInlineDependencyBindings, !Ref DependencyBindingsJson, !Ref 'AWS::NoValue']
+          TPF_DEPENDENCY_BINDINGS_S3_URI: !If [WorkerUsesDependencyBindingsS3, !Ref DependencyBindingsS3Uri, !Ref 'AWS::NoValue']
+          TPF_DEPENDENCY_BINDINGS_S3_VERSION_ID: !If [WorkerUsesDependencyBindingsS3, !Ref DependencyBindingsS3VersionId, !Ref 'AWS::NoValue']
+          TPF_DEPENDENCY_BINDINGS_DIGEST: !If [HasDependencyBindings, !Ref DependencyBindingsDigest, !Ref 'AWS::NoValue']
+          TPF_WORKER_MAX_LOG_BYTES_PER_INVOKE: !Sub '${WorkerMaxLogBytesPerInvoke}'
+  ConnectorVersion:
+    Type: AWS::Lambda::Version
+    Condition: DeployConnectorHost
+    DeletionPolicy: Retain
+    UpdateReplacePolicy: Retain
+    Properties:
+      FunctionName: !Ref ConnectorFunction
+      CodeSha256: !Ref CodeSha256
+      Description: !Ref ConfigurationDigest
+  ConnectorAlias:
+    Type: AWS::Lambda::Alias
+    Condition: DeployConnectorHost
+    Properties:
+      Name: release
+      FunctionName: !Ref ConnectorFunction
+      FunctionVersion: !GetAtt ConnectorVersion.Version
+  ConnectorUrl:
+    Type: AWS::Lambda::Url
+    Condition: DeployConnectorHost
+    Properties:
+      AuthType: AWS_IAM
+      TargetFunctionArn: !Ref ConnectorFunction
+      Qualifier: release
+    DependsOn: ConnectorAlias
+  CoordinatorConnectorUrlPermission:
+    Type: AWS::Lambda::Permission
+    Condition: DeployConnectorHost
+    Properties:
+      FunctionName: !Ref ConnectorAlias
+      Action: lambda:InvokeFunctionUrl
+      FunctionUrlAuthType: AWS_IAM
+      Principal: !Ref CoordinatorInvokerRoleArn
+  CoordinatorConnectorInvokePermission:
+    Type: AWS::Lambda::Permission
+    Condition: DeployConnectorHost
+    Properties:
+      FunctionName: !Ref ConnectorAlias
+      Action: lambda:InvokeFunction
+      InvokedViaFunctionUrl: true
+      Principal: !Ref CoordinatorInvokerRoleArn
+  # Unified ADR 0013 process-isolated Read-Only Query Lambda (*-read) for Java 25 and Node.js 22
+  ReadLogs:
+    Type: AWS::Logs::LogGroup
+    Condition: IsReadQueriesEnabled
+    Properties:
+      LogGroupName: !Sub '/aws/lambda/${AWS::StackName}-read'
+      RetentionInDays: !Ref ReadLogRetentionDays
+  ReadRole:
+    Type: AWS::IAM::Role
+    Condition: IsReadQueriesEnabled
+    Properties:
+      AssumeRolePolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          - Effect: Allow
+            Principal: {Service: lambda.amazonaws.com}
+            Action: sts:AssumeRole
+      ManagedPolicyArns: !If
+        - HasReadDependencyManagedPolicies
+        - !Split [',', !Ref ReadDependencyManagedPolicyArnsCsv]
+        - !Ref 'AWS::NoValue'
+      Policies:
+        - PolicyName: read-query-attachment
+          PolicyDocument:
+            Version: '2012-10-17'
+            Statement:
+              - Effect: Allow
+                Action: ssm:GetParameter
+                Resource: !Ref QueryParameterArn
+              - Effect: Allow
+                Action: logs:CreateLogStream
+                Resource: !GetAtt ReadLogs.Arn
+              - Effect: Allow
+                Action: logs:PutLogEvents
+                Resource: !GetAtt ReadLogs.Arn
+              - Effect: Deny
+                Action: 'ssm:*'
+                Resource:
+                  - !Sub 'arn:aws:ssm:${AWS::Region}:${AWS::AccountId}:parameter/tpf/worker-signing/*'
+                  - !Sub 'arn:aws:ssm:${AWS::Region}:${AWS::AccountId}:parameter/tpf/deps/*/*/*/persistence_runtime/*'
+                  - !Sub 'arn:aws:ssm:${AWS::Region}:${AWS::AccountId}:parameter/tpf/deps/*/*/*/app_rw/*'
+                  - !Sub 'arn:aws:ssm:${AWS::Region}:${AWS::AccountId}:parameter/tpf/deps/*/*/*/schema_migrator/*'
+                  - !Sub 'arn:aws:ssm:${AWS::Region}:${AWS::AccountId}:parameter/tpf/app-secrets/*'
+                  - !Sub 'arn:aws:ssm:${AWS::Region}:${AWS::AccountId}:parameter/tpf/partners/*'
+                  - !Sub 'arn:aws:ssm:${AWS::Region}:${AWS::AccountId}:parameter/tpf/resume/*'
+        - !If
+          - HasReadDependencyParameters
+          - PolicyName: read-query-dependency-parameters
+            PolicyDocument:
+              Version: '2012-10-17'
+              Statement:
+                - Effect: Allow
+                  Action: ssm:GetParameter
+                  Resource: !Split [',', !Ref ReadDependencyParameterArnsCsv]
+          - !Ref 'AWS::NoValue'
+        - !If
+          - ReadUsesDependencyBindingsS3
+          - PolicyName: read-query-dependency-bindings-manifest
+            PolicyDocument:
+              Version: '2012-10-17'
+              Statement:
+                - Effect: Allow
+                  Action:
+                    - s3:GetObject
+                    - s3:GetObjectVersion
+                  Resource: !Join ['', ['arn:aws:s3:::', !Select [1, !Split ['s3://', !Sub '${ReadDependencyBindingsS3Uri}s3://placeholder']]]]
+          - !Ref 'AWS::NoValue'
+  ReadFunction:
+    Type: AWS::Lambda::Function
+    Condition: IsReadQueriesEnabled
+    Properties:
+      FunctionName: !Sub '${AWS::StackName}-read'
+      Runtime: !Ref WorkerRuntime
+      Architectures: [!Ref WorkerArchitecture]
+      Handler: !If
+        - HasCustomReadHandler
+        - !Ref ReadHandler
+        - !If
+          - IsNodejs22Runtime
+          - read.handler
+          - org.pipelineframework.aws.durable.AwsDurableBoundedWorkerStreamHandler::handleRequest
+      Role: !GetAtt ReadRole.Arn
+      Timeout: !Ref ReadTimeoutSeconds
+      MemorySize: !Ref ReadMemorySize
+      SnapStart: !If
+        - IsJavaSnapStartRuntime
+        - ApplyOn: PublishedVersions
+        - !Ref 'AWS::NoValue'
+      Code:
+        S3Bucket: !Ref CodeBucket
+        S3Key: !Ref CodeKey
+        S3ObjectVersion: !Ref CodeObjectVersion
+      Environment:
+        Variables:
+          PIPELINE_ORCHESTRATOR_MODE: !If [IsNodejs22Runtime, !Ref 'AWS::NoValue', SYNC]
+          PIPELINE_ORCHESTRATOR_PIPELINE_ID: !Ref PipelineId
+          PIPELINE_ORCHESTRATOR_RELEASE_VERSION: !Ref ReleaseVersion
+          PIPELINE_ORCHESTRATOR_STATE_PROVIDER: !If [IsNodejs22Runtime, !Ref 'AWS::NoValue', memory]
+          PIPELINE_ORCHESTRATOR_RELEASES_REGISTRY_PROVIDER: !If [IsNodejs22Runtime, !Ref 'AWS::NoValue', memory]
+          PIPELINE_ORCHESTRATOR_RELEASES_STORAGE_PROVIDER: !If [IsNodejs22Runtime, !Ref 'AWS::NoValue', local]
+          PIPELINE_ORCHESTRATOR_WORKER_ARTIFACT_ID: !Ref ArtifactId
+          PIPELINE_ORCHESTRATOR_WORKER_ARTIFACT_DIGEST: !Ref ArtifactDigest
+          PIPELINE_ORCHESTRATOR_PROCESS_LOOPS_DISABLED: !If [IsNodejs22Runtime, !Ref 'AWS::NoValue', 'true']
+          PIPELINE_ORCHESTRATOR_WORKER_REST_SERVER_ENABLED: !If [IsNodejs22Runtime, !Ref 'AWS::NoValue', 'false']
+          TPF_AWS_DURABLE_PINNED_REST_WORKER: !If [IsNodejs22Runtime, !Ref 'AWS::NoValue', 'false']
+          # Track A OSS read-only host mode seam (ADR 0013 PAC-13A.2: pipeline.host.read-only).
+          PIPELINE_HOST_READ_ONLY: 'true'
+          TPF_AWS_DURABLE_REST_SIGNING_REGION: !Ref AWS::Region
+          TPF_AWS_QUERY_SIGNING_PARAMETER_ARN: !Ref QueryParameterArn
+          TPF_AWS_QUERY_SIGNING_PARAMETER_VERSION: !Ref QueryParameterVersion
+          TPF_DEPENDENCY_BINDINGS_JSON: !If [HasInlineReadDependencyBindings, !Ref ReadDependencyBindingsJson, !Ref 'AWS::NoValue']
+          TPF_DEPENDENCY_BINDINGS_S3_URI: !If [ReadUsesDependencyBindingsS3, !Ref ReadDependencyBindingsS3Uri, !Ref 'AWS::NoValue']
+          TPF_DEPENDENCY_BINDINGS_S3_VERSION_ID: !If [ReadUsesDependencyBindingsS3, !Ref ReadDependencyBindingsS3VersionId, !Ref 'AWS::NoValue']
+          TPF_DEPENDENCY_BINDINGS_DIGEST: !If [HasReadDependencyBindings, !Ref ReadDependencyBindingsDigest, !Ref 'AWS::NoValue']
+          TPF_WORKER_MAX_LOG_BYTES_PER_INVOKE: !Sub '${ReadMaxLogBytesPerInvoke}'
+          JAVA_TOOL_OPTIONS: !If [IsJava25, '--add-opens=java.base/java.lang=ALL-UNNAMED', !Ref 'AWS::NoValue']
+  ReadVersion:
+    Type: AWS::Lambda::Version
+    Condition: IsReadQueriesEnabled
+    DeletionPolicy: Retain
+    UpdateReplacePolicy: Retain
+    Properties:
+      FunctionName: !Ref ReadFunction
+      CodeSha256: !Ref CodeSha256
+      Description: !Ref ConfigurationDigest
+  ReadAlias:
+    Type: AWS::Lambda::Alias
+    Condition: IsReadQueriesEnabled
+    Properties:
+      Name: release
+      FunctionName: !Ref ReadFunction
+      FunctionVersion: !GetAtt ReadVersion.Version
+  ReadUrl:
+    Type: AWS::Lambda::Url
+    Condition: IsReadQueriesEnabled
+    Properties:
+      AuthType: AWS_IAM
+      TargetFunctionArn: !Ref ReadFunction
+      Qualifier: release
+    DependsOn: ReadAlias
+  ReadQueryUrlPermission:
+    Type: AWS::Lambda::Permission
+    Condition: IsReadQueriesEnabled
+    Properties:
+      FunctionName: !Ref ReadAlias
+      Action: lambda:InvokeFunctionUrl
+      FunctionUrlAuthType: AWS_IAM
+      Principal: !Ref ReadQueryInvokerRoleArn
+  ReadQueryInvokePermission:
+    Type: AWS::Lambda::Permission
+    Condition: IsReadQueriesEnabled
+    Properties:
+      FunctionName: !Ref ReadAlias
+      Action: lambda:InvokeFunction
+      InvokedViaFunctionUrl: true
+      Principal: !Ref ReadQueryInvokerRoleArn
 Outputs:
   WorkerVersionArn:
     Value: !Ref WorkerVersion
@@ -293,3 +744,27 @@ Outputs:
     Value: !GetAtt WorkerUrl.FunctionUrl
   WorkerRoleArn:
     Value: !GetAtt WorkerRole.Arn
+  ConnectorVersionArn:
+    Condition: DeployConnectorHost
+    Value: !Ref ConnectorVersion
+  ConnectorAliasArn:
+    Condition: DeployConnectorHost
+    Value: !Ref ConnectorAlias
+  ConnectorOrigin:
+    Condition: DeployConnectorHost
+    Value: !GetAtt ConnectorUrl.FunctionUrl
+  ConnectorRoleArn:
+    Condition: DeployConnectorHost
+    Value: !GetAtt ConnectorRole.Arn
+  ReadVersionArn:
+    Condition: IsReadQueriesEnabled
+    Value: !Ref ReadVersion
+  ReadAliasArn:
+    Condition: IsReadQueriesEnabled
+    Value: !Ref ReadAlias
+  ReadOrigin:
+    Condition: IsReadQueriesEnabled
+    Value: !GetAtt ReadUrl.FunctionUrl
+  ReadRoleArn:
+    Condition: IsReadQueriesEnabled
+    Value: !GetAtt ReadRole.Arn

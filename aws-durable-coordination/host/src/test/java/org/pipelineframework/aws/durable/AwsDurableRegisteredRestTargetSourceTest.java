@@ -160,6 +160,39 @@ class AwsDurableRegisteredRestTargetSourceTest {
     }
 
     @Test
+    void parsesPolyglotHostTargetsWithOptionalIsolatedConnectorAndRejectsInvalidCombinations() throws Exception {
+        String connCred = "config:tpf.aws.durable.rest-parameter." + PREFIX + "conn@3";
+        byte[] polyglot = (new String(data(), StandardCharsets.UTF_8)
+            + PROPERTY_PREFIX + "worker-protocol=tpf-polyglot-host-v1\n"
+            + PROPERTY_PREFIX + "connector-endpoint=https://conn.example\n"
+            + PROPERTY_PREFIX + "connector-shared-secret-ref=" + connCred + "\n")
+            .getBytes(StandardCharsets.UTF_8);
+        var targets = AwsDurableRegisteredRestTargetSource.parse(polyglot, "S3Version", digest(polyglot), PREFIX);
+        assertEquals("tpf-polyglot-host-v1", targets.get("release1").workerProtocol());
+        assertEquals(Optional.of("https://conn.example"), targets.get("release1").connectorEndpoint());
+        assertEquals(Optional.of(connCred), targets.get("release1").connectorSharedSecretRef());
+
+        // Legacy Java targets default to tpf-rest-worker-v1.
+        byte[] legacy = data();
+        var legacyTargets = AwsDurableRegisteredRestTargetSource.parse(legacy, "S3Version", digest(legacy), PREFIX);
+        assertEquals("tpf-rest-worker-v1", legacyTargets.get("release1").workerProtocol());
+        assertTrue(legacyTargets.get("release1").connectorEndpoint().isEmpty());
+
+        // Reject unsupported worker-protocol.
+        byte[] badProtocol = (new String(data(), StandardCharsets.UTF_8)
+            + PROPERTY_PREFIX + "worker-protocol=unknown-v9\n").getBytes(StandardCharsets.UTF_8);
+        assertThrows(IllegalArgumentException.class,
+            () -> AwsDurableRegisteredRestTargetSource.parse(badProtocol, "S3Version", digest(badProtocol), PREFIX));
+
+        // Reject connector-endpoint on Java target.
+        byte[] connOnJava = (new String(data(), StandardCharsets.UTF_8)
+            + PROPERTY_PREFIX + "connector-endpoint=https://conn.example\n"
+            + PROPERTY_PREFIX + "connector-shared-secret-ref=" + connCred + "\n").getBytes(StandardCharsets.UTF_8);
+        assertThrows(IllegalArgumentException.class,
+            () -> AwsDurableRegisteredRestTargetSource.parse(connOnJava, "S3Version", digest(connOnJava), PREFIX));
+    }
+
+    @Test
     void abortsOversizedRoutingReadBeforeClosingTheStream() throws Exception {
         var s3 = mock(S3Client.class);
         var source = new AwsDurableRegisteredRestTargetSource(s3, null, System::nanoTime);

@@ -38,6 +38,7 @@ public class RegisteredRestWorkerTargets implements PipelineTransitionWorker {
     @Inject RestPipelineTransitionWorker rest;
     @Inject PipelineContractDescriptorLoader contractLoader;
     @Inject jakarta.enterprise.inject.Instance<RestWorkerBindingVerifier> bindingVerifier;
+    @Inject jakarta.enterprise.inject.Instance<PolyglotDirectTransitionDispatcher> polyglotDispatchers;
 
     @Inject jakarta.enterprise.inject.Instance<RegisteredRestWorkerTargetSource> targetSources;
     private volatile Map<String, PipelineOrchestratorConfig.RegisteredRestTargetConfig> validatedSnapshot;
@@ -113,6 +114,21 @@ public class RegisteredRestWorkerTargets implements PipelineTransitionWorker {
             if (serializedCoordination()) text(target.entryId().orElseThrow(() ->
                 new IllegalArgumentException("Serialized coordination requires a declared Release entry")));
             if (!"rest".equals(target.protocol())) throw new IllegalArgumentException("Registered targeting supports REST only");
+            String wp = target.workerProtocol() == null || target.workerProtocol().isBlank()
+                ? org.pipelineframework.orchestrator.release.PipelineReleaseDeployment.WORKER_PROTOCOL_REST_V1
+                : target.workerProtocol();
+            if (!org.pipelineframework.orchestrator.release.PipelineReleaseDeployment.isAllowedWorkerProtocol(wp)) {
+                throw new IllegalArgumentException("Unsupported registered worker-protocol: " + wp);
+            }
+            if (target.connectorEndpoint().isPresent() != target.connectorSharedSecretRef().isPresent()) {
+                throw new IllegalArgumentException("connector-endpoint and connector-shared-secret-ref must be paired");
+            }
+            if (target.connectorEndpoint().isPresent()) {
+                if (!org.pipelineframework.orchestrator.release.PipelineReleaseDeployment.WORKER_PROTOCOL_POLYGLOT_HOST_V1.equals(wp)) {
+                    throw new IllegalArgumentException("connector-endpoint requires worker-protocol=tpf-polyglot-host-v1");
+                }
+                endpoint(target.connectorEndpoint().orElseThrow());
+            }
             endpoint(target.endpoint());
         }
     }
@@ -262,13 +278,32 @@ public class RegisteredRestWorkerTargets implements PipelineTransitionWorker {
             command.contractVersion(), command.releaseVersion(), "", "");
         // Never recover an execution failure by dispatching to another replica: the remote outcome may be unknown.
         // Capability encodings describe the wire envelope, not the command's encoded application payload.
-        return resolveExecution(request, command.executionId()).chain(selected ->
-            rest.executeTransition(
+        return resolveExecution(request, command.executionId()).chain(selected -> {
+            if (org.pipelineframework.orchestrator.release.PipelineReleaseDeployment.WORKER_PROTOCOL_POLYGLOT_HOST_V1
+                .equals(selected.target().workerProtocol())) {
+                if (polyglotDispatchers == null || polyglotDispatchers.isUnsatisfied()) {
+                    return Uni.createFrom().failure(new IllegalStateException(
+                        "PolyglotDirectTransitionDispatcher is required for worker-protocol=tpf-polyglot-host-v1"));
+                }
+                return releases.get(command.tenantId(), command.pipelineId(), command.releaseVersion())
+                    .map(opt -> opt.orElseThrow(() -> new IllegalStateException("Pinned Release is unavailable")))
+                    .chain(release -> polyglotDispatchers.get().executeTransition(
+                        command,
+                        release,
+                        endpoint(selected.target().endpoint()),
+                        selected.target().sharedSecretRef(),
+                        selected.target().connectorEndpoint().map(this::endpoint),
+                        selected.target().connectorSharedSecretRef(),
+                        onWorkerDispatchStart))
+                    .onFailure().invoke(failure -> invalidateVerifiedTarget(selected.cacheKey(), selected.binding()));
+            }
+            return rest.executeTransition(
                     command,
                     endpoint(selected.target().endpoint()),
                     selected.target().sharedSecretRef(),
                     onWorkerDispatchStart)
-                .onFailure().invoke(failure -> invalidateVerifiedTarget(selected.cacheKey(), selected.binding())));
+                .onFailure().invoke(failure -> invalidateVerifiedTarget(selected.cacheKey(), selected.binding()));
+        });
     }
 
     /** Uses the same scoped Release/worker binding for pure typed Await operations. */
@@ -753,8 +788,29 @@ public class RegisteredRestWorkerTargets implements PipelineTransitionWorker {
                 return Optional.of(binding);
             });
 
-        return bindingUni.chain(binding -> prepareCredential(target.sharedSecretRef())
-            .chain(() -> rest.capabilities(endpoint(target.endpoint()), target.sharedSecretRef())).chain(capability -> {
+        return bindingUni.chain(binding -> {
+            boolean polyglotTarget = org.pipelineframework.orchestrator.release.PipelineReleaseDeployment
+                .WORKER_PROTOCOL_POLYGLOT_HOST_V1.equals(target.workerProtocol());
+            Uni<Void> prep = prepareCredential(target.sharedSecretRef());
+            if (polyglotTarget && target.connectorSharedSecretRef().isPresent()) {
+                prep = prep.chain(() -> prepareCredential(target.connectorSharedSecretRef().orElseThrow()));
+            }
+            if (polyglotTarget) {
+                PipelineWorkerCapability synthesized = new PipelineWorkerCapability(
+                    PipelineWorkerCapability.PROTOCOL_VERSION,
+                    "rest",
+                    target.pipelineId(),
+                    target.contractVersion(),
+                    target.releaseVersion(),
+                    target.artifactId(),
+                    target.artifactDigest(),
+                    List.of(TransitionPayloadEncoding.JSON),
+                    List.of("rest", "canonical-transition-values-v1",
+                        org.pipelineframework.orchestrator.release.PipelineReleaseDeployment.WORKER_PROTOCOL_POLYGLOT_HOST_V1));
+                return prep.replaceWith(synthesized);
+            }
+            return prep.chain(() -> rest.capabilities(endpoint(target.endpoint()), target.sharedSecretRef()));
+        }).chain(capability -> {
             if ((serialized && !capability.workerProtocols().contains("canonical-transition-values-v1"))
                 || (required.awaitAuthority() && !capability.workerProtocols().contains("await-authority-v1"))
                 || (required.commandAuthority() && !capability.workerProtocols().contains(
@@ -770,15 +826,16 @@ public class RegisteredRestWorkerTargets implements PipelineTransitionWorker {
             return workers.list(target.tenantId(), target.pipelineId(), System.currentTimeMillis(),
                 PipelineReleaseRuntimeBeans.workerStaleAfter(config)).map(records -> {
                     if (records.stream().noneMatch(record -> eligibleRecord(record, target))) throw new IllegalStateException("Registered worker became unavailable");
-                    if (cacheKey != null && binding.isPresent()) {
+                    PipelineReleaseEntryBinding resolved = resolvedBinding.get();
+                    if (cacheKey != null && resolved != null) {
                         if (verifiedTargets.size() >= MAX_CACHE_ENTRIES) {
                             verifiedTargets.clear();
                         }
-                        verifiedTargets.put(cacheKey, new VerifiedPinnedTarget(binding.get(), capability, clock.getAsLong()));
+                        verifiedTargets.put(cacheKey, new VerifiedPinnedTarget(resolved, capability, clock.getAsLong()));
                     }
-                    return new Selection(target, capability, binding, Optional.ofNullable(cacheKey));
+                    return new Selection(target, capability, Optional.ofNullable(resolved), Optional.ofNullable(cacheKey));
                 });
-        })).onFailure().invoke(failure -> {
+        }).onFailure().invoke(failure -> {
             LOG.warnf("Registered REST capability probe failed for tenant=%s worker=%s (%s)",
                 target.tenantId(), target.workerId(), failure.getClass().getName());
             if (!(failure instanceof ExecutionPinMismatchException)) {
