@@ -204,10 +204,15 @@ class QueueAsyncMaintenanceHoldFlow {
                     || current.status() == ExecutionStatus.REMOTE_OUTCOME_UNKNOWN) {
                     return Uni.createFrom().voidItem();
                 }
-                if (current.status() == ExecutionStatus.RUNNING
-                    && current.leaseOwner() != null && !current.leaseOwner().isBlank()
-                    && current.leaseExpiresEpochMs() > now) {
-                    return Uni.createFrom().voidItem();
+                if (current.status() == ExecutionStatus.RUNNING) {
+                    if (current.leaseOwner() != null && !current.leaseOwner().isBlank()
+                        && current.leaseExpiresEpochMs() > now) {
+                        return Uni.createFrom().voidItem();
+                    }
+                    // Route expired-lease RUNNING records through claimLease -> guardPostClaim so
+                    // deferCircuit only refunds the transition charged by the new claim, never the
+                    // prior crashed worker's transition.
+                    return proceed.get();
                 }
                 if (current.status() == ExecutionStatus.WAIT_RETRY && current.nextDueEpochMs() > now) {
                     return Uni.createFrom().voidItem();
@@ -371,13 +376,17 @@ class QueueAsyncMaintenanceHoldFlow {
                         .map(postSnapshot -> {
                             Instant finalObservedAt = clock.instant();
                             MaintenanceHoldObservation candidate = MaintenanceHoldObservation.from(
-                                target.value(), postSnapshot, inFlight, finalObservedAt, cachePropagationFence());
+                                target.value(), postSnapshot, inFlight, observedAt, finalObservedAt,
+                                cachePropagationFence());
                             boolean sameActiveHold = postSnapshot.status()
                                     == org.pipelineframework.runtime.core.resilience.SharedCircuitStatus.HELD
+                                && postSnapshot.epoch() == snapshot.epoch()
                                 && snapshot.hold().isPresent()
                                 && postSnapshot.hold().isPresent()
                                 && snapshot.hold().orElseThrow().holdId()
-                                    .equals(postSnapshot.hold().orElseThrow().holdId());
+                                    .equals(postSnapshot.hold().orElseThrow().holdId())
+                                && snapshot.hold().orElseThrow().heldAt()
+                                    .equals(postSnapshot.hold().orElseThrow().heldAt());
                             if (!sameActiveHold && candidate.drained()) {
                                 return new MaintenanceHoldObservation(
                                     candidate.circuitIdentity(),
@@ -394,7 +403,7 @@ class QueueAsyncMaintenanceHoldFlow {
                         });
                 }
                 return Uni.createFrom().item(MaintenanceHoldObservation.from(
-                    target.value(), snapshot, inFlight, observedAt, cachePropagationFence()));
+                    target.value(), snapshot, inFlight, observedAt, observedAt, cachePropagationFence()));
             });
     }
 

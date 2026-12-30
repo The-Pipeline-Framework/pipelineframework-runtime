@@ -263,9 +263,9 @@ class ExecutionFailureHandler {
       DeadLetterPublisher deadLetterPublisher,
       long now) {
     Duration maximum = orchestratorConfig.maxCircuitDeferral().orElse(Duration.ZERO);
-    long firstDeferredAt = record.firstCircuitDeferredAtEpochMs() > 0
+    long firstDeferredAt = circuitDeferral.maintenanceHold()
         ? record.firstCircuitDeferredAtEpochMs()
-        : now;
+        : (record.firstCircuitDeferredAtEpochMs() > 0 ? record.firstCircuitDeferredAtEpochMs() : now);
     if (!circuitDeferral.maintenanceHold()
         && (maximum.isZero() || maximum.isNegative() || now - firstDeferredAt >= maximum.toMillis())) {
       return terminalCircuitDeferral(record, transitionKey, circuitDeferral, executionStateStore, deadLetterPublisher, now);

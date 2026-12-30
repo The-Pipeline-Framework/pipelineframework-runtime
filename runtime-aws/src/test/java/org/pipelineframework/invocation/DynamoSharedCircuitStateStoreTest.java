@@ -216,6 +216,54 @@ class DynamoSharedCircuitStateStoreTest {
             "Drain fence must not elapse while a pre-commit CLOSED replica cache entry can still be fresh");
     }
 
+    @Test
+    void anchorRetryNeverWidensTighterCeilingStoredByConcurrentRenewal() {
+        MutableClock clock = new MutableClock(Instant.parse("2026-12-30T15:00:00Z"));
+        DynamoDbClient client = mock(DynamoDbClient.class);
+        AtomicReference<Map<String, AttributeValue>> storedItem = new AtomicReference<>(Map.of());
+        java.util.concurrent.atomic.AtomicInteger putCount = new java.util.concurrent.atomic.AtomicInteger();
+        Instant t0 = clock.instant();
+        Instant tighterCeiling = t0.plusSeconds(90);
+
+        when(client.getItem(any(GetItemRequest.class))).thenAnswer(call ->
+            GetItemResponse.builder().item(storedItem.get()).build());
+        when(client.putItem(any(PutItemRequest.class))).thenAnswer(call -> {
+            PutItemRequest req = call.getArgument(0);
+            int attempt = putCount.incrementAndGet();
+            if (attempt == 1) {
+                // Slow initial commit advances clock by 800ms so anchoring will run.
+                clock.advance(Duration.ofMillis(800));
+                storedItem.set(req.item());
+                return PutItemResponse.builder().build();
+            }
+            if (attempt == 2) {
+                // Simulate concurrent renewal tightening hold_max_expires_ms to t0 + 90s and bumping version to 2.
+                Map<String, AttributeValue> tightened = new java.util.HashMap<>(storedItem.get());
+                tightened.put("version", AttributeValue.builder().n("2").build());
+                tightened.put("hold_max_expires_ms",
+                    AttributeValue.builder().n(Long.toString(tighterCeiling.toEpochMilli())).build());
+                storedItem.set(Map.copyOf(tightened));
+                throw software.amazon.awssdk.services.dynamodb.model.ConditionalCheckFailedException.builder()
+                    .message("version mismatch").build();
+            }
+            storedItem.set(req.item());
+            return PutItemResponse.builder().build();
+        });
+
+        DynamoSharedCircuitStateStore store = new DynamoSharedCircuitStateStore(client, sharedConfig(), clock);
+        CircuitIdentity id = new CircuitIdentity("orders-db");
+        store.placeMaintenanceHold(
+            id,
+            new SharedCircuitHoldRequest("hold-tighten", "ops", "cutover", Duration.ofSeconds(60),
+                Optional.of(Duration.ofSeconds(300))),
+            t0).toCompletableFuture().join();
+
+        // Reloaded item must preserve the concurrent renewal's tighter t0+90s ceiling (not widen to commit+300s).
+        assertEquals(
+            Long.toString(tighterCeiling.toEpochMilli()),
+            storedItem.get().get("hold_max_expires_ms").n());
+    }
+
     private static final class MutableClock extends Clock {
         private Instant instant;
 

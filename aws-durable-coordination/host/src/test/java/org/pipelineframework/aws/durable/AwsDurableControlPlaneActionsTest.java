@@ -300,7 +300,19 @@ class AwsDurableControlPlaneActionsTest {
             0,
             false);
 
-        when(controlPlane.placeMaintenanceHold(any())).thenReturn(Uni.createFrom().item(heldObservation));
+        var busyObservation = new org.pipelineframework.orchestrator.MaintenanceHoldObservation(
+            "execution:tenant-1:orders",
+            org.pipelineframework.runtime.core.resilience.SharedCircuitStatus.HELD,
+            Optional.of(new org.pipelineframework.runtime.core.resilience.SharedCircuitHold(
+                "hold-1", "cutover-bot", "pg-upgrade", heldAt, expiresAt)),
+            heldAt.plusMillis(200),
+            Optional.of(heldAt.plusMillis(1500)),
+            false,
+            3,
+            2,
+            false);
+
+        when(controlPlane.placeMaintenanceHold(any())).thenReturn(Uni.createFrom().item(busyObservation));
         when(controlPlane.observeMaintenanceHold(any())).thenReturn(Uni.createFrom().item(heldObservation));
         when(controlPlane.releaseMaintenanceHold(any())).thenReturn(Uni.createFrom().item(closedObservation));
 
@@ -317,15 +329,26 @@ class AwsDurableControlPlaneActionsTest {
         assertThat(placeView.circuitIdentity()).isEqualTo("execution:tenant-1:orders");
         assertThat(placeView.status()).isEqualTo("HELD");
         assertThat(placeView.holdId()).contains("hold-1");
-        assertThat(placeView.drained()).isTrue();
+        assertThat(placeView.heldAt()).contains(heldAt);
+        assertThat(placeView.expiresAt()).contains(expiresAt);
+        assertThat(placeView.cacheFenceExpiresAt()).contains(heldAt.plusMillis(1500));
+        assertThat(placeView.cacheFenceSatisfied()).isFalse();
+        assertThat(placeView.activeInFlightExecutions()).isEqualTo(3);
+        assertThat(placeView.expiredLeaseExecutions()).isEqualTo(2);
+        assertThat(placeView.drained()).isFalse();
 
         var readResp = actions(controlPlane).invoke(
             AwsDurableActionRequest.readMaintenanceHold("tenant-1", Optional.of("orders"), Optional.empty()));
         var readView = json.readValue(
             readResp.resultJson().orElseThrow(),
             org.pipelineframework.aws.durable.model.AwsDurableMaintenanceHoldView.class);
-        assertThat(readView.drained()).isTrue();
+        assertThat(readView.heldAt()).contains(heldAt);
+        assertThat(readView.expiresAt()).contains(expiresAt);
+        assertThat(readView.cacheFenceExpiresAt()).contains(heldAt.plusMillis(1500));
+        assertThat(readView.cacheFenceSatisfied()).isTrue();
         assertThat(readView.activeInFlightExecutions()).isZero();
+        assertThat(readView.expiredLeaseExecutions()).isZero();
+        assertThat(readView.drained()).isTrue();
 
         var queryWire = new org.pipelineframework.aws.durable.model.AwsDurableMaintenanceHoldQueryRequest(
             Optional.of("execution:tenant-1:orders"));

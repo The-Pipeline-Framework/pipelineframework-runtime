@@ -288,9 +288,9 @@ final class DynamoSharedCircuitStateStore implements SharedCircuitStateStore, Sh
             Instant newExpiry = adjustedExpiry.isAfter(active.expiresAt()) ? adjustedExpiry : active.expiresAt();
             Optional<Instant> adjustedMaxExpiresAt = request.maxCumulativeDuration()
                 .map(limit -> committedAt.plus(limit).truncatedTo(ChronoUnit.MILLIS));
-            Optional<Instant> finalMaxExpiresAt = adjustedMaxExpiresAt.isPresent()
-                ? adjustedMaxExpiresAt
-                : current.holdMaxExpiresAt;
+            Optional<Instant> finalMaxExpiresAt = current.holdMaxExpiresAt.equals(committedRecord.holdMaxExpiresAt)
+                ? (adjustedMaxExpiresAt.isPresent() ? adjustedMaxExpiresAt : current.holdMaxExpiresAt)
+                : tighterCeiling(current.holdMaxExpiresAt, adjustedMaxExpiresAt);
             if (finalMaxExpiresAt.isPresent() && newExpiry.isAfter(finalMaxExpiresAt.orElseThrow())) {
                 newExpiry = finalMaxExpiresAt.orElseThrow();
             }

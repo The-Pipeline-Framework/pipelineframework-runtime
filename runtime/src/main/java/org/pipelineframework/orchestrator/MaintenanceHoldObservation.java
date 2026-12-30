@@ -51,8 +51,20 @@ public record MaintenanceHoldObservation(
         Instant observedAt,
         Duration cachePropagationFence
     ) {
+        return from(circuitIdentity, snapshot, inFlight, observedAt, observedAt, cachePropagationFence);
+    }
+
+    public static MaintenanceHoldObservation from(
+        String circuitIdentity,
+        SharedCircuitSnapshot snapshot,
+        InFlightExecutionObservation inFlight,
+        Instant countStartedAt,
+        Instant observedAt,
+        Duration cachePropagationFence
+    ) {
         Objects.requireNonNull(snapshot, "snapshot must not be null");
         Objects.requireNonNull(inFlight, "inFlight must not be null");
+        Objects.requireNonNull(countStartedAt, "countStartedAt must not be null");
         Objects.requireNonNull(observedAt, "observedAt must not be null");
         Objects.requireNonNull(cachePropagationFence, "cachePropagationFence must not be null");
         boolean activeHold = snapshot.isHeldAt(observedAt);
@@ -60,7 +72,7 @@ public record MaintenanceHoldObservation(
             ? snapshot.hold().map(h -> h.heldAt().plus(cachePropagationFence))
             : Optional.empty();
         boolean fenceSatisfied = activeHold
-            && fenceExpiresAt.filter(fence -> !observedAt.isBefore(fence)).isPresent();
+            && fenceExpiresAt.filter(fence -> !countStartedAt.isBefore(fence)).isPresent();
         boolean drained = activeHold && fenceSatisfied && inFlight.activeLeasedExecutions() == 0;
         return new MaintenanceHoldObservation(
             circuitIdentity,
