@@ -945,6 +945,61 @@ class PolyglotDirectTransitionDispatcherTest {
                     "repeated", false)))));
     }
 
+    @Test
+    void dispatchesPython313PolyglotProfileReleaseIdenticallyToNodejs22() {
+        var intentStore = new InMemoryForeignDispatchIntentStore();
+        WorkerRestRequestSigner sigV4Signer = (builder, body) -> builder.header("Authorization", "AWS4-HMAC-SHA256 test");
+        PolyglotDirectTransitionDispatcher dispatcher = new PolyglotDirectTransitionDispatcher(
+            intentStore,
+            sigV4Signer,
+            true,
+            Duration.ofSeconds(10),
+            1024 * 1024);
+
+        PipelineContractDescriptor contract = new PipelineContractDescriptor(
+            3, "poly-py-calc", "sha256:" + "9".repeat(64), "hash", "FUNCTION", "REST", null, false, "MONOLITH",
+            List.of(new PipelineBundleStepDescriptor(0, "Double Amount", "internal", "ONE_TO_ONE",
+                "Amount", "Amount", "", "", Map.of())),
+            new PipelineBundleCapabilities(true, List.of("rest")),
+            amountCanonicalTypes(),
+            "fp-cat", null, List.of(), List.of(), List.of(), Map.of(), null);
+        PipelineReleaseDescriptor descriptor = new PipelineReleaseDescriptor(
+            2, "poly-py-calc", "sha256:" + "9".repeat(64), "1.0.0", "py-worker",
+            List.of(new PipelineReleaseArtifactDescriptor(
+                "py-worker", "lambda-zip", "s3://bucket/py-worker.zip?versionId=1",
+                "sha256:" + "a".repeat(64), List.of("Double Amount"), List.of("local", "rest"))),
+            new PipelineReleaseDeployment(
+                PipelineReleaseDeployment.PROFILE_AWS_DURABLE_PYTHON313_POLYGLOT_HOST_V1,
+                List.of(new PipelineReleaseDeployment.Entry(
+                    "py-worker", "py-worker", PipelineReleaseDeployment.RUNTIME_PYTHON313,
+                    ".", "index.handler",
+                    PipelineReleaseDeployment.TRIGGER_AWS_DURABLE_POLYGLOT_HOST, List.of(), ".")),
+                List.of(), null,
+                PipelineReleaseDeployment.WORKER_PROTOCOL_POLYGLOT_HOST_V1));
+        PipelineReleaseRecord release = new PipelineReleaseRecord(
+            "tenant-1", "poly-py-calc", "sha256:" + "9".repeat(64), "1.0.0",
+            PipelineReleaseStatus.ACTIVE, descriptor,
+            "py-worker", "sha256:" + "a".repeat(64), "s3://bucket/py-worker.zip?versionId=1", 1024L,
+            "sha256:" + "a".repeat(64), contract, 1L, 1L, 1L);
+
+        TransitionCommandEnvelope cmd = new TransitionCommandEnvelope(
+            "tenant-1", "exec-py-1", "poly-py-calc", "sha256:" + "9".repeat(64), "1.0.0",
+            0, -1, 1, ExecutionResultShape.SINGLE, 1L, "tk-py-1", "trace-py-1",
+            "Amount", JsonDurablePayloadCodec.ENCODING, "{\"value\":21}");
+
+        AtomicBoolean dispatchStarted = new AtomicBoolean();
+        TransitionResultEnvelope result = dispatcher
+            .executeTransitionWithSecret(cmd, release, baseUri, SECRET, () -> dispatchStarted.set(true))
+            .await().atMost(Duration.ofSeconds(10));
+
+        assertTrue(dispatchStarted.get());
+        assertEquals(TransitionWorkerOutcome.COMPLETED, result.outcome());
+        assertEquals(1, calls.get());
+        assertTrue(sigV4HeaderSeen.get());
+        assertEquals(1, result.outputPayloads().size());
+        assertTrue(result.outputPayloads().getFirst().payload().contains("42"));
+    }
+
     private static PipelineReleaseRecord polyReleaseRecord(
         String pipelineId, String contractVersion, List<String> steps, PipelineContractDescriptor contract
     ) {

@@ -1,5 +1,5 @@
 AWSTemplateFormatVersion: '2010-09-09'
-Description: Immutable typed REST worker or Node.js 22 polyglot host and optional process-isolated Read-Only Query Lambda attached to a shared TPF coordination installation (ADR 0013)
+Description: Immutable typed REST worker or polyglot host and optional process-isolated Read-Only Query Lambda attached to a shared TPF coordination installation (ADR 0013)
 Parameters:
   CodeBucket: {Type: String}
   CodeKey: {Type: String}
@@ -32,7 +32,7 @@ Parameters:
   DependencyBindingsDigest: {Type: String, Default: ''}
   DependencyParameterArnsCsv: {Type: String, Default: ''}
   DependencyManagedPolicyArnsCsv: {Type: String, Default: ''}
-  WorkerRuntime: {Type: String, Default: java25, AllowedValues: [java21, java25, nodejs22.x]}
+  WorkerRuntime: {Type: String, Default: java25, AllowedValues: [java21, java25, nodejs22.x, python3.13]}
   WorkerHandler: {Type: String, Default: '', AllowedPattern: '^$|^[A-Za-z0-9_./:-]{1,128}$'}
   WorkerProtocol: {Type: String, Default: tpf-rest-worker-v1, AllowedValues: [tpf-rest-worker-v1, tpf-polyglot-host-v1]}
   EnableConnectorHost: {Type: String, Default: 'false', AllowedValues: ['true', 'false']}
@@ -123,16 +123,20 @@ Rules:
                   - !Not [!Equals [!Ref DependencyParameterArnsCsv, '']]
                   - !Not [!Equals [!Ref DependencyManagedPolicyArnsCsv, '']]
         AssertDescription: Supply mutually exclusive inline DependencyBindingsJson or version-pinned DependencyBindingsS3Uri/VersionId together with DependencyBindingsDigest and at least one of DependencyParameterArnsCsv or DependencyManagedPolicyArnsCsv, or omit all
-  PolyglotRequiresNodejs22:
+  PolyglotProtocolRequiresPolyglotRuntime:
     RuleCondition: !Equals [!Ref WorkerProtocol, tpf-polyglot-host-v1]
     Assertions:
-      - Assert: !Equals [!Ref WorkerRuntime, nodejs22.x]
-        AssertDescription: WorkerProtocol tpf-polyglot-host-v1 requires WorkerRuntime nodejs22.x
-  Nodejs22UsesPolyglotProtocol:
-    RuleCondition: !Equals [!Ref WorkerRuntime, nodejs22.x]
+      - Assert: !Or
+          - !Equals [!Ref WorkerRuntime, nodejs22.x]
+          - !Equals [!Ref WorkerRuntime, python3.13]
+        AssertDescription: WorkerProtocol tpf-polyglot-host-v1 requires WorkerRuntime nodejs22.x or python3.13
+  PolyglotRuntimeUsesPolyglotProtocol:
+    RuleCondition: !Or
+      - !Equals [!Ref WorkerRuntime, nodejs22.x]
+      - !Equals [!Ref WorkerRuntime, python3.13]
     Assertions:
       - Assert: !Equals [!Ref WorkerProtocol, tpf-polyglot-host-v1]
-        AssertDescription: WorkerRuntime nodejs22.x requires WorkerProtocol tpf-polyglot-host-v1
+        AssertDescription: Polyglot WorkerRuntime requires WorkerProtocol tpf-polyglot-host-v1
   PureFunctionZeroSecretsWithoutConnector:
     RuleCondition: !And
       - !Equals [!Ref WorkerProtocol, tpf-polyglot-host-v1]
@@ -149,7 +153,7 @@ Rules:
           - !Equals [!Ref DependencyBindingsDigest, '']
           - !Equals [!Ref DependencyParameterArnsCsv, '']
           - !Equals [!Ref DependencyManagedPolicyArnsCsv, '']
-        AssertDescription: Pure nodejs22.x function host without ConnectorHost cannot receive app config, app secrets, or dependency bindings
+        AssertDescription: Pure polyglot function host without ConnectorHost cannot receive app config, app secrets, or dependency bindings
   ConnectorHostDisabledOmitsParams:
     RuleCondition: !Equals [!Ref EnableConnectorHost, 'false']
     Assertions:
@@ -242,6 +246,10 @@ Conditions:
     - !Condition HasDependencyParameters
   IsJava25: !Equals [!Ref WorkerRuntime, java25]
   IsNodejs22Runtime: !Equals [!Ref WorkerRuntime, nodejs22.x]
+  IsPython313Runtime: !Equals [!Ref WorkerRuntime, python3.13]
+  IsPolyglotRuntime: !Or
+    - !Condition IsNodejs22Runtime
+    - !Condition IsPython313Runtime
   IsJavaSnapStartRuntime: !Or
     - !Equals [!Ref WorkerRuntime, java21]
     - !Equals [!Ref WorkerRuntime, java25]
@@ -257,7 +265,7 @@ Conditions:
     - !Condition IsJavaSnapStartRuntime
     - !Condition WorkerUsesDependencyBindingsS3
   DeployConnectorHost: !And
-    - !Condition IsNodejs22Runtime
+    - !Condition IsPolyglotRuntime
     - !Equals [!Ref EnableConnectorHost, 'true']
   IsReadQueriesEnabled: !Equals [!Ref EnableReadQueries, 'true']
   HasInlineReadDependencyBindings: !And
@@ -279,7 +287,7 @@ Resources:
   WorkerLogs:
     Type: AWS::Logs::LogGroup
     Properties:
-      LogGroupName: !If [IsNodejs22Runtime, !Sub '/aws/lambda/${AWS::StackName}-fn', !Sub '/aws/lambda/${AWS::StackName}-worker']
+      LogGroupName: !If [IsPolyglotRuntime, !Sub '/aws/lambda/${AWS::StackName}-fn', !Sub '/aws/lambda/${AWS::StackName}-worker']
       RetentionInDays: !Ref LogRetentionDays
   WorkerRole:
     Type: AWS::IAM::Role
@@ -350,14 +358,14 @@ Resources:
   WorkerFunction:
     Type: AWS::Lambda::Function
     Properties:
-      FunctionName: !If [IsNodejs22Runtime, !Sub '${AWS::StackName}-fn', !Sub '${AWS::StackName}-worker']
+      FunctionName: !If [IsPolyglotRuntime, !Sub '${AWS::StackName}-fn', !Sub '${AWS::StackName}-worker']
       Runtime: !Ref WorkerRuntime
       Architectures: [!Ref WorkerArchitecture]
       Handler: !If
         - HasCustomWorkerHandler
         - !Ref WorkerHandler
         - !If
-          - IsNodejs22Runtime
+          - IsPolyglotRuntime
           - index.handler
           - org.pipelineframework.aws.durable.AwsDurableBoundedWorkerStreamHandler::handleRequest
       Role: !GetAtt WorkerRole.Arn
@@ -373,22 +381,22 @@ Resources:
         S3ObjectVersion: !Ref CodeObjectVersion
       Environment:
         Variables:
-          PIPELINE_ORCHESTRATOR_MODE: !If [IsNodejs22Runtime, !Ref 'AWS::NoValue', SYNC]
+          PIPELINE_ORCHESTRATOR_MODE: !If [IsPolyglotRuntime, !Ref 'AWS::NoValue', SYNC]
           PIPELINE_ORCHESTRATOR_PIPELINE_ID: !Ref PipelineId
           PIPELINE_ORCHESTRATOR_RELEASE_VERSION: !Ref ReleaseVersion
-          PIPELINE_ORCHESTRATOR_STATE_PROVIDER: !If [IsNodejs22Runtime, !Ref 'AWS::NoValue', memory]
-          PIPELINE_ORCHESTRATOR_RELEASES_REGISTRY_PROVIDER: !If [IsNodejs22Runtime, !Ref 'AWS::NoValue', memory]
-          PIPELINE_ORCHESTRATOR_RELEASES_STORAGE_PROVIDER: !If [IsNodejs22Runtime, !Ref 'AWS::NoValue', local]
+          PIPELINE_ORCHESTRATOR_STATE_PROVIDER: !If [IsPolyglotRuntime, !Ref 'AWS::NoValue', memory]
+          PIPELINE_ORCHESTRATOR_RELEASES_REGISTRY_PROVIDER: !If [IsPolyglotRuntime, !Ref 'AWS::NoValue', memory]
+          PIPELINE_ORCHESTRATOR_RELEASES_STORAGE_PROVIDER: !If [IsPolyglotRuntime, !Ref 'AWS::NoValue', local]
           PIPELINE_ORCHESTRATOR_WORKER_ARTIFACT_ID: !Ref ArtifactId
           PIPELINE_ORCHESTRATOR_WORKER_ARTIFACT_DIGEST: !Ref ArtifactDigest
-          PIPELINE_ORCHESTRATOR_PROCESS_LOOPS_DISABLED: !If [IsNodejs22Runtime, !Ref 'AWS::NoValue', 'true']
-          PIPELINE_ORCHESTRATOR_WORKER_REST_SERVER_ENABLED: !If [IsNodejs22Runtime, !Ref 'AWS::NoValue', 'true']
-          PIPELINE_ORCHESTRATOR_WORKER_REST_SHARED_SECRET_REF: !If [IsNodejs22Runtime, !Ref 'AWS::NoValue', 'config:tpf.aws.durable.worker-signing-key']
-          PIPELINE_ORCHESTRATOR_WORKER_AWAIT_AUTHORITY_BASE_URL: !If [IsNodejs22Runtime, !Ref 'AWS::NoValue', !Ref CoordinatorLifecycleOrigin]
-          PIPELINE_ORCHESTRATOR_WORKER_AWAIT_AUTHORITY_WORKER_ID: !If [IsNodejs22Runtime, !Ref 'AWS::NoValue', !Ref WorkerId]
-          PIPELINE_ORCHESTRATOR_WORKER_AWAIT_AUTHORITY_ENTRY_ID: !If [IsNodejs22Runtime, !Ref 'AWS::NoValue', !Ref EntryId]
+          PIPELINE_ORCHESTRATOR_PROCESS_LOOPS_DISABLED: !If [IsPolyglotRuntime, !Ref 'AWS::NoValue', 'true']
+          PIPELINE_ORCHESTRATOR_WORKER_REST_SERVER_ENABLED: !If [IsPolyglotRuntime, !Ref 'AWS::NoValue', 'true']
+          PIPELINE_ORCHESTRATOR_WORKER_REST_SHARED_SECRET_REF: !If [IsPolyglotRuntime, !Ref 'AWS::NoValue', 'config:tpf.aws.durable.worker-signing-key']
+          PIPELINE_ORCHESTRATOR_WORKER_AWAIT_AUTHORITY_BASE_URL: !If [IsPolyglotRuntime, !Ref 'AWS::NoValue', !Ref CoordinatorLifecycleOrigin]
+          PIPELINE_ORCHESTRATOR_WORKER_AWAIT_AUTHORITY_WORKER_ID: !If [IsPolyglotRuntime, !Ref 'AWS::NoValue', !Ref WorkerId]
+          PIPELINE_ORCHESTRATOR_WORKER_AWAIT_AUTHORITY_ENTRY_ID: !If [IsPolyglotRuntime, !Ref 'AWS::NoValue', !Ref EntryId]
           TPF_AWS_DURABLE_REST_SIGNING_REGION: !Ref AWS::Region
-          TPF_AWS_DURABLE_PINNED_REST_WORKER: !If [IsNodejs22Runtime, !Ref 'AWS::NoValue', 'true']
+          TPF_AWS_DURABLE_PINNED_REST_WORKER: !If [IsPolyglotRuntime, !Ref 'AWS::NoValue', 'true']
           TPF_AWS_DURABLE_WORKER_PROTOCOL: !Ref WorkerProtocol
           TPF_AWS_DURABLE_WORKER_SECRET_ARN: !If [WorkerUsesParameter, !Ref 'AWS::NoValue', !Ref WorkerSecretArn]
           TPF_AWS_DURABLE_WORKER_SECRET_VERSION: !If [WorkerUsesParameter, !Ref 'AWS::NoValue', !Ref WorkerSecretVersion]
@@ -525,7 +533,7 @@ Resources:
     Condition: DeployConnectorHost
     Properties:
       FunctionName: !Sub '${AWS::StackName}-conn'
-      Runtime: nodejs22.x
+      Runtime: !Ref WorkerRuntime
       Architectures: [!Ref WorkerArchitecture]
       Handler: !Ref ConnectorHandler
       Role: !GetAtt ConnectorRole.Arn
@@ -592,7 +600,7 @@ Resources:
       Action: lambda:InvokeFunction
       InvokedViaFunctionUrl: true
       Principal: !Ref CoordinatorInvokerRoleArn
-  # Unified ADR 0013 process-isolated Read-Only Query Lambda (*-read) for Java 25 and Node.js 22
+  # Unified ADR 0013 process-isolated Read-Only Query Lambda (*-read) for Java and polyglot runtimes
   ReadLogs:
     Type: AWS::Logs::LogGroup
     Condition: IsReadQueriesEnabled
@@ -670,7 +678,7 @@ Resources:
         - HasCustomReadHandler
         - !Ref ReadHandler
         - !If
-          - IsNodejs22Runtime
+          - IsPolyglotRuntime
           - read.handler
           - org.pipelineframework.aws.durable.AwsDurableBoundedWorkerStreamHandler::handleRequest
       Role: !GetAtt ReadRole.Arn
@@ -686,20 +694,20 @@ Resources:
         S3ObjectVersion: !Ref CodeObjectVersion
       Environment:
         Variables:
-          PIPELINE_ORCHESTRATOR_MODE: !If [IsNodejs22Runtime, !Ref 'AWS::NoValue', SYNC]
+          PIPELINE_ORCHESTRATOR_MODE: !If [IsPolyglotRuntime, !Ref 'AWS::NoValue', SYNC]
           PIPELINE_ORCHESTRATOR_PIPELINE_ID: !Ref PipelineId
           PIPELINE_ORCHESTRATOR_RELEASE_VERSION: !Ref ReleaseVersion
-          PIPELINE_ORCHESTRATOR_STATE_PROVIDER: !If [IsNodejs22Runtime, !Ref 'AWS::NoValue', memory]
-          PIPELINE_ORCHESTRATOR_RELEASES_REGISTRY_PROVIDER: !If [IsNodejs22Runtime, !Ref 'AWS::NoValue', memory]
-          PIPELINE_ORCHESTRATOR_RELEASES_STORAGE_PROVIDER: !If [IsNodejs22Runtime, !Ref 'AWS::NoValue', local]
+          PIPELINE_ORCHESTRATOR_STATE_PROVIDER: !If [IsPolyglotRuntime, !Ref 'AWS::NoValue', memory]
+          PIPELINE_ORCHESTRATOR_RELEASES_REGISTRY_PROVIDER: !If [IsPolyglotRuntime, !Ref 'AWS::NoValue', memory]
+          PIPELINE_ORCHESTRATOR_RELEASES_STORAGE_PROVIDER: !If [IsPolyglotRuntime, !Ref 'AWS::NoValue', local]
           PIPELINE_ORCHESTRATOR_WORKER_ARTIFACT_ID: !Ref ArtifactId
           PIPELINE_ORCHESTRATOR_WORKER_ARTIFACT_DIGEST: !Ref ArtifactDigest
-          PIPELINE_ORCHESTRATOR_PROCESS_LOOPS_DISABLED: !If [IsNodejs22Runtime, !Ref 'AWS::NoValue', 'true']
-          PIPELINE_ORCHESTRATOR_WORKER_REST_SERVER_ENABLED: !If [IsNodejs22Runtime, !Ref 'AWS::NoValue', 'false']
-          TPF_AWS_DURABLE_PINNED_REST_WORKER: !If [IsNodejs22Runtime, !Ref 'AWS::NoValue', 'false']
+          PIPELINE_ORCHESTRATOR_PROCESS_LOOPS_DISABLED: !If [IsPolyglotRuntime, !Ref 'AWS::NoValue', 'true']
+          PIPELINE_ORCHESTRATOR_WORKER_REST_SERVER_ENABLED: !If [IsPolyglotRuntime, !Ref 'AWS::NoValue', 'false']
+          TPF_AWS_DURABLE_PINNED_REST_WORKER: !If [IsPolyglotRuntime, !Ref 'AWS::NoValue', 'false']
           # Track A OSS read-only host mode seam (ADR 0013 PAC-13A.2: pipeline.host.read-only).
           PIPELINE_HOST_READ_ONLY: 'true'
-          PIPELINE_HOST_READ_QUERY_GUARD_ENABLED: !If [IsNodejs22Runtime, 'true', !Ref 'AWS::NoValue']
+          PIPELINE_HOST_READ_QUERY_GUARD_ENABLED: !If [IsPolyglotRuntime, 'true', !Ref 'AWS::NoValue']
           TPF_AWS_DURABLE_REST_SIGNING_REGION: !Ref AWS::Region
           TPF_AWS_QUERY_SIGNING_PARAMETER_ARN: !Ref QueryParameterArn
           TPF_AWS_QUERY_SIGNING_PARAMETER_VERSION: !Ref QueryParameterVersion
